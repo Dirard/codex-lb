@@ -95,7 +95,7 @@ export const UsageMeasuresSchema = z.object({
   cancelled: z.number().int(),
 });
 
-const KeyReportPeriodSchema = z.object({
+export const KeyReportPeriodSchema = z.object({
   start: ReportDateSchema,
   end: ReportDateSchema,
   timezone: z.string(),

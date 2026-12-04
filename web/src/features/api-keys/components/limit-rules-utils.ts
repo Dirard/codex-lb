@@ -5,7 +5,7 @@ export function formatKeyLimitValue(value: number, type: LimitRuleCreate["limitT
   return type === "cost_usd" ? `$${(value / 1_000_000).toFixed(2)}` : formatCompactNumber(value);
 }
 
-type NormalizedLimitRule = {
+export type NormalizedLimitRule = {
   limitType: LimitRuleCreate["limitType"];
   limitWindow: LimitRuleCreate["limitWindow"];
   maxValue: number;
@@ -62,5 +62,47 @@ export function hasLimitRuleChanges(
       || rule.maxValue !== candidate.maxValue
       || rule.modelFilter !== candidate.modelFilter
     );
+  });
+}
+
+type RuleIdentity = Pick<LimitRuleCreate, "limitType" | "limitWindow" | "modelFilter">;
+
+/** Type, window and model filter: what an own rule shares with the group rule it tightens. */
+function ruleIdentity(rule: RuleIdentity): string {
+  const modelFilter = typeof rule.modelFilter === "string" ? rule.modelFilter.trim() : "";
+  return [rule.limitType, rule.limitWindow, modelFilter].join("::");
+}
+
+/** The group's rule with the same type, window and model filter, which caps the own rule. */
+export function ceilingRuleOf<T extends RuleIdentity>(rule: RuleIdentity, ceiling: readonly T[]): T | undefined {
+  const identity = ruleIdentity(rule);
+  return ceiling.find((candidate) => ruleIdentity(candidate) === identity);
+}
+
+type CappedRule = Pick<LimitRuleCreate, "limitType" | "limitWindow" | "modelFilter" | "maxValue">;
+
+/**
+ * Whether an own rule above its group rule is a stored one kept or lowered
+ * (R14): after the administrator lowers the group, the stored rule stays and
+ * the group's maximum applies, so saving the key again is allowed.
+ */
+export function isKeptAboveCeiling(rule: CappedRule, stored: readonly CappedRule[]): boolean {
+  const prior = ceilingRuleOf(rule, stored);
+  return prior !== undefined && rule.maxValue <= prior.maxValue;
+}
+
+/**
+ * The own rules above the group's matching rule that a save refuses (R13):
+ * a rule without a matching group rule only tightens and is never above the
+ * ceiling, and a stored rule that is kept or lowered stays allowed (R14).
+ */
+export function rulesAboveCeiling(
+  rules: LimitRuleCreate[],
+  ceiling: readonly CappedRule[],
+  stored: readonly CappedRule[] = [],
+): NormalizedLimitRule[] {
+  return normalizeLimitRules(rules).filter((rule) => {
+    const cap = ceilingRuleOf(rule, ceiling);
+    return cap !== undefined && rule.maxValue > cap.maxValue && !isKeptAboveCeiling(rule, stored);
   });
 }

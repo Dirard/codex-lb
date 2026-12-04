@@ -12,10 +12,13 @@ import { KeyLoginForm } from "@/features/auth/components/key-login-form";
 import { TotpDialog } from "@/features/auth/components/totp-dialog";
 import { useAuthStore } from "@/features/auth/hooks/use-auth";
 import { searchNamesPeriod } from "@/features/key-page/period";
-import { getKeyReportSession } from "@/features/key-reports/api";
+import { getKeyReportSession, keyReportSessionOf, type KeyReportSession } from "@/features/key-reports/api";
 
 const KeyReportsPage = lazy(() =>
   import("@/features/key-reports/key-reports-page").then((m) => ({ default: m.KeyReportsPage })),
+);
+const GroupAdminPage = lazy(() =>
+  import("@/features/group-admin/components/group-admin-page").then((m) => ({ default: m.GroupAdminPage })),
 );
 
 export function AuthGate({ children }: PropsWithChildren) {
@@ -24,7 +27,7 @@ export function AuthGate({ children }: PropsWithChildren) {
   // in never navigates, so `from` and `to` stay for the owner page to read.
   const [loginMethod, setLoginMethod] = useState<"admin" | "key">(() =>
     searchNamesPeriod(window.location.search) ? "key" : "admin");
-  const [keySession, setKeySession] = useState(false);
+  const [keySession, setKeySession] = useState<KeyReportSession | null>(null);
   const [keyLoginBusy, setKeyLoginBusy] = useState(false);
   const [restoration, setRestoration] = useState<"loading" | "ready" | "error">("loading");
   const [restoreAttempt, setRestoreAttempt] = useState(0);
@@ -42,7 +45,7 @@ export function AuthGate({ children }: PropsWithChildren) {
     const controller = new AbortController();
     void Promise.all([refreshSessionStable(), getKeyReportSession(controller.signal)]).then(([, report]) => {
       if (controller.signal.aborted) return;
-      setKeySession(report.authenticated && !useAuthStore.getState().authenticated);
+      setKeySession(useAuthStore.getState().authenticated ? null : keyReportSessionOf(report));
       setRestoration("ready");
     }).catch(() => {
       if (!controller.signal.aborted) setRestoration("error");
@@ -65,14 +68,28 @@ export function AuthGate({ children }: PropsWithChildren) {
     );
   }
 
-  // Key authentication selects only its report surface, never administrator children.
+  // Key authentication selects only its report surface, never administrator children:
+  // the group dashboard for a group administrator, otherwise the key's own page.
   if (keySession) {
-    return <Suspense fallback={<SpinnerBlock />}><KeyReportsPage onExit={(message) => {
-      setKeySession(false);
+    const exit = (message?: string) => {
+      setKeySession(null);
       setKeyLoginBusy(false);
       setLoginMethod("key");
       setKeyLoginError(message ?? null);
-    }} /></Suspense>;
+    };
+    if (keySession.role === "group_admin") {
+      // The key lost the role mid-session: re-read the session, then show the key's own page.
+      const leaveGroup = () => {
+        void getKeyReportSession().then(
+          (report) => (report.authenticated ? setKeySession({ role: "owner", group: null }) : exit(t("keyReports.invalidKey"))),
+          () => setKeySession({ role: "owner", group: null }),
+        );
+      };
+      return <Suspense fallback={<SpinnerBlock />}>
+        <GroupAdminPage group={keySession.group} onExit={exit} onRoleLost={leaveGroup} />
+      </Suspense>;
+    }
+    return <Suspense fallback={<SpinnerBlock />}><KeyReportsPage onExit={exit} /></Suspense>;
   }
 
   if (bootstrapRequired && !passwordRequired) {
@@ -116,7 +133,7 @@ export function AuthGate({ children }: PropsWithChildren) {
             </label>
           </fieldset>
           {loginMethod === "key" ? <KeyLoginForm initialError={keyLoginError} busy={keyLoginBusy}
-            onBusyChange={setKeyLoginBusy} onLogin={() => setKeySession(true)} />
+            onBusyChange={setKeyLoginBusy} onLogin={setKeySession} />
             : authMode === "trusted_header" ? (
               <div className="rounded-2xl border bg-card p-6 shadow-sm">
                 <h2 className="text-lg font-semibold tracking-tight">{t("auth.trustedHeader.title")}</h2>

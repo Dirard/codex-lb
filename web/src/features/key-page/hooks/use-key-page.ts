@@ -2,11 +2,7 @@ import { keepPreviousData, useQuery, useQueryClient } from "@tanstack/react-quer
 import { useCallback, useMemo } from "react";
 import { useSearchParams } from "react-router-dom";
 
-import {
-  fetchAdminKeyPage,
-  fetchOwnerKeyPage,
-  keyPageQueryKey,
-} from "@/features/key-page/api";
+import { fetchKeyPage, keyPageQueryKey } from "@/features/key-page/api";
 import {
   includesToday,
   periodFromSearch,
@@ -45,22 +41,25 @@ export function useKeyPage(mode: KeyPageMode, keyId: string | undefined, period:
   const live = includesToday(period);
   return useQuery({
     queryKey: keyPageQueryKey(mode, keyId, period, timezone),
-    queryFn: ({ signal }) =>
-      mode === "admin"
-        ? fetchAdminKeyPage(queryClient, keyId ?? "", period, timezone, signal)
-        : fetchOwnerKeyPage(period, timezone, signal),
+    queryFn: ({ signal }) => fetchKeyPage(queryClient, mode, keyId, period, timezone, signal),
     enabled: mode === "owner" || Boolean(keyId),
     refetchInterval: live ? KEY_PAGE_POLL_MS : false,
     refetchIntervalInBackground: false,
     refetchOnWindowFocus: live,
     placeholderData: keepPreviousData,
     staleTime: live ? 10_000 : 5 * 60_000,
-    retry: mode === "owner" ? false : retryable,
+    // A report session's failure is shown at once: 401 ends it, 403 changes its role.
+    retry: mode === "admin" ? retryable : false,
   });
 }
 
 export function isUnauthorized(error: unknown): boolean {
   return error instanceof ApiError && error.status === 401;
+}
+
+/** The report session's key is no longer its group's administrator. */
+export function isGroupAdminRequired(error: unknown): boolean {
+  return error instanceof ApiError && error.status === 403 && error.code === "group_admin_required";
 }
 
 export function isNotFound(error: unknown): boolean {

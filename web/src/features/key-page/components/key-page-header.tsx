@@ -1,9 +1,11 @@
+import { ArrowLeft } from "lucide-react";
 import type { ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import { Link } from "react-router-dom";
 
 import { Badge } from "@/components/ui/badge";
 import { Skeleton } from "@/components/ui/skeleton";
+import { GroupAdminBadge } from "@/features/api-keys/components/group-admin-badge";
 import { dateTimeLabel } from "@/features/key-page/key-page-format";
 import type { KeyPageKey, KeyPageMode } from "@/features/key-page/schemas";
 import { cn } from "@/lib/utils";
@@ -52,7 +54,8 @@ function ExpiryCountdown({ expiresAt, now }: { expiresAt: string | null; now: nu
 
 /**
  * Name, prefix, status, group, created, last used and the expiry countdown;
- * the administrator's group links to its settings. Shown from the directory
+ * the administrator's group links to its settings and the group
+ * administrator goes back to its group's keys. Shown from the directory
  * entry while the page loads.
  */
 export function KeyPageHeader({
@@ -61,12 +64,14 @@ export function KeyPageHeader({
   details,
   now,
   actions,
+  onBack,
 }: {
   mode: KeyPageMode;
   identity: KeyIdentity | null;
   details: KeyPageKey | null;
   now: number;
   actions: ReactNode;
+  onBack?: () => void;
 }) {
   const { t } = useTranslation();
   const lastUsed = parseDate(details?.lastUsedAt);
@@ -77,6 +82,11 @@ export function KeyPageHeader({
           <p className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground">
             {mode === "admin" ? (
               <Link className="hover:underline" to="/keys">{t("keyPage.header.keys")}</Link>
+            ) : mode === "group" && onBack ? (
+              <button type="button" className="inline-flex items-center gap-1 uppercase hover:underline" onClick={onBack}>
+                <ArrowLeft className="h-3 w-3" aria-hidden="true" />
+                {t("groupAdmin.backToKeys")}
+              </button>
             ) : (
               t("keyPage.header.ownerTitle")
             )}
@@ -86,6 +96,7 @@ export function KeyPageHeader({
               <h1 className="truncate text-2xl font-semibold tracking-tight" title={identity.name}>{identity.name}</h1>
               <span className="font-mono text-xs text-muted-foreground">{identity.prefix}</span>
               <KeyStatusBadge status={identity.status} />
+              {details?.groupAdmin ? <GroupAdminBadge /> : null}
             </div>
           ) : (
             <Skeleton className="mt-1 h-8 w-64" data-testid="key-page-header-skeleton" />

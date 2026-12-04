@@ -7,6 +7,7 @@ import type { LimitRuleCreate } from "@/features/api-keys/schemas";
 import { renderWithProviders } from "@/test/utils";
 
 import { LimitRulesEditor } from "./limit-rules-editor";
+import { rulesAboveCeiling } from "./limit-rules-utils";
 
 describe("LimitRulesEditor", () => {
   it("renders basic mode when rules are empty", () => {
@@ -169,5 +170,41 @@ describe("LimitRulesEditor", () => {
 
     expect(maxValueInput).toHaveFocus();
     expect(maxValueInput).toHaveValue(1234);
+  });
+});
+
+describe("LimitRulesEditor with the group's limits as ceiling (R13)", () => {
+  const ceiling: LimitRuleCreate[] = [
+    { limitType: "cost_usd", limitWindow: "weekly", maxValue: 50_000_000, modelFilter: null },
+    { limitType: "total_tokens", limitWindow: "daily", maxValue: 1_000_000, modelFilter: "gpt-5.1" },
+  ];
+
+  it("shows the group's limits and the matching maximum of each own rule", () => {
+    const rules: LimitRuleCreate[] = [
+      { limitType: "total_tokens", limitWindow: "daily", maxValue: 2_000_000, modelFilter: "gpt-5.1" },
+      { limitType: "output_tokens", limitWindow: "daily", maxValue: 10, modelFilter: null },
+    ];
+    renderWithProviders(<LimitRulesEditor rules={rules} ceiling={ceiling} modelOptions={["gpt-5.1"]} onChange={vi.fn()} />);
+
+    expect(screen.getByTestId("limit-ceiling")).toHaveTextContent("$50.00 / week · 1M tokens / day (gpt-5.1)");
+    expect(screen.getByRole("alert")).toHaveTextContent("Above the group's limit of 1M");
+    expect(screen.getAllByText(/Group limit:|Above the group's limit/)).toHaveLength(1);
+  });
+});
+
+describe("rulesAboveCeiling", () => {
+  const ceiling: LimitRuleCreate[] = [
+    { limitType: "cost_usd", limitWindow: "weekly", maxValue: 50_000_000, modelFilter: null },
+  ];
+
+  it("returns only own rules above the group's rule with the same type, window and model", () => {
+    expect(rulesAboveCeiling([
+      { limitType: "cost_usd", limitWindow: "weekly", maxValue: 50_000_000, modelFilter: null },
+      { limitType: "cost_usd", limitWindow: "weekly", maxValue: 60_000_000, modelFilter: "gpt-5.1" },
+      { limitType: "cost_usd", limitWindow: "daily", maxValue: 90_000_000, modelFilter: null },
+    ], ceiling)).toEqual([]);
+    expect(rulesAboveCeiling([
+      { limitType: "cost_usd", limitWindow: "weekly", maxValue: 80_000_000, modelFilter: " " },
+    ], ceiling)).toEqual([{ limitType: "cost_usd", limitWindow: "weekly", maxValue: 80_000_000, modelFilter: null }]);
   });
 });

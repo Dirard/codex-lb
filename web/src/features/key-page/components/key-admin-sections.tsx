@@ -8,7 +8,10 @@ import { usePrivacyStore } from "@/hooks/use-privacy";
 import { cn } from "@/lib/utils";
 import { formatNumber } from "@/utils/formatters";
 
-/** An account's label from the response, else the directory, else its id. */
+/**
+ * An account's label from the response, else the directory, else its id. The
+ * group administrator's responses carry only the label, never the id.
+ */
 export function AccountLabel({
   accountId,
   label,
@@ -22,9 +25,9 @@ export function AccountLabel({
 }) {
   const { t } = useTranslation();
   const blurred = usePrivacyStore((state) => state.blurred);
-  if (!accountId) return <span className="text-muted-foreground">{t("keyPage.accounts.none")}</span>;
-  const entry = directory?.accounts.find((account) => account.id === accountId);
-  const text = label || entry?.label || accountId;
+  if (!accountId && !label) return <span className="text-muted-foreground">{t("keyPage.accounts.none")}</span>;
+  const entry = accountId ? directory?.accounts.find((account) => account.id === accountId) : undefined;
+  const text = label || entry?.label || accountId || "";
   const sensitive = blurred && text.includes("@");
   return (
     <span className={cn("truncate", sensitive && "privacy-blur")} title={sensitive ? undefined : text}>
@@ -34,7 +37,7 @@ export function AccountLabel({
   );
 }
 
-/** Administrator: the period's cost by account (R24 section 11). */
+/** Administrator and group administrator: the period's cost by account (R24 section 11). */
 export function KeyCostByAccountSection({ rows, directory }: { rows: KeyAccountCostRow[]; directory: Directory | undefined }) {
   const { t } = useTranslation();
   return (
@@ -71,7 +74,7 @@ export function KeyCostByAccountSection({ rows, directory }: { rows: KeyAccountC
   );
 }
 
-/** Administrator: the key's lifetime totals, labelled "Lifetime" (`usage_totals`). */
+/** Administrator and group administrator: the key's lifetime totals, labelled "Lifetime" (`usage_totals`). */
 export function KeyLifetimeSection({ lifetime }: { lifetime: UsageTotals }) {
   const { t } = useTranslation();
   const usage = lifetime.usage;

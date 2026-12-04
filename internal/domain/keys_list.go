@@ -134,6 +134,7 @@ type KeyListRow struct {
 	Spend30dUSD   *float64          `json:"spend30dUsd"`
 	MaxLimit      *LimitState       `json:"maxLimit"`
 	LimitsSummary []KeyLimitSummary `json:"limitsSummary"`
+	GroupAdmin    bool              `json:"groupAdmin"`
 }
 
 // KeysPage is GET /api/keys.

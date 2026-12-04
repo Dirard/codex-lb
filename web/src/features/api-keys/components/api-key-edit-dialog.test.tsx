@@ -125,7 +125,8 @@ describe("ApiKeyEditDialog", () => {
     });
     expect(screen.queryByRole("button", { name: "All accounts" })).not.toBeInTheDocument();
     expect(await screen.findByText("primary@example.com")).toBeInTheDocument();
-    expect(screen.getAllByText("Accounts and limits are managed by the selected group.")).toHaveLength(2);
+    expect(screen.getAllByText("Accounts and limits are managed by the selected group.")).toHaveLength(1);
+    expect(screen.getByText("Own limits")).toBeInTheDocument();
     expect(screen.getByText(/Tokens \(weekly, all\)/)).toBeInTheDocument();
 
     const nameInput = screen.getByLabelText("Name");
@@ -140,6 +141,8 @@ describe("ApiKeyEditDialog", () => {
     expect("groupId" in payload).toBe(false);
     expect("assignedAccountIds" in payload).toBe(false);
     expect("limits" in payload).toBe(false);
+    expect("groupAdmin" in payload).toBe(false);
+    expect("limitOverrides" in payload).toBe(false);
   });
 
   it("switches a key to another group", async () => {
@@ -724,6 +727,164 @@ describe("ApiKeyEditDialog", () => {
     );
 
     expect(screen.getByRole("combobox", { name: /enforced service tier/i })).toHaveTextContent("Ultrafast");
+  });
+});
+
+describe("ApiKeyEditDialog group administrator and own limits (R17)", () => {
+  const weeklyCost = { limitType: "cost_usd" as const, limitWindow: "weekly" as const, maxValue: 50_000_000, modelFilter: null };
+
+  function mockGroupsWithLimits() {
+    server.use(
+      http.get("/api/accounts", () => HttpResponse.json({ accounts: [createAccountSummary()] })),
+      http.get("/api/account-groups/", () =>
+        HttpResponse.json([
+          createAccountGroup({ id: "group_1", name: "Team pool", accountIds: ["acc_primary"], limits: [weeklyCost] }),
+          createAccountGroup({ id: "group_2", name: "Pool B" }),
+        ]),
+      ),
+    );
+  }
+
+  function renderDialog(apiKey: ReturnType<typeof createApiKey>) {
+    const onSubmit = vi.fn().mockResolvedValue(undefined);
+    renderWithProviders(
+      <ApiKeyEditDialog open busy={false} apiKey={apiKey} onOpenChange={vi.fn()} onSubmit={onSubmit} />,
+    );
+    return onSubmit;
+  }
+
+  it("sends the flag and own limits of a grouped key within the group's ceiling", async () => {
+    const user = userEvent.setup();
+    mockGroupsWithLimits();
+    const onSubmit = renderDialog(createApiKey({ groupId: "group_1" }));
+
+    const ceiling = await screen.findByTestId("limit-ceiling");
+    expect(ceiling).toHaveTextContent("$50.00 / week");
+    const toggle = screen.getByRole("switch", { name: "Group admin" });
+    expect(toggle).not.toBeChecked();
+    await user.click(toggle);
+    await user.type(screen.getByLabelText("Weekly cost limit ($)"), "10");
+    expect(screen.getByText("Group limit: $50.00")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Save" }));
+
+    await waitFor(() => expect(onSubmit).toHaveBeenCalledTimes(1));
+    const payload = onSubmit.mock.calls[0][0];
+    expect(payload.groupAdmin).toBe(true);
+    expect(payload.limitOverrides).toEqual([
+      { limitType: "cost_usd", limitWindow: "weekly", maxValue: 10_000_000, modelFilter: null },
+    ]);
+    expect("limits" in payload).toBe(false);
+  });
+
+  it("blocks saving an own limit above the group's", async () => {
+    const user = userEvent.setup();
+    mockGroupsWithLimits();
+    const onSubmit = renderDialog(createApiKey({ groupId: "group_1" }));
+
+    await user.type(await screen.findByLabelText("Weekly cost limit ($)"), "80");
+    expect(screen.getByRole("alert")).toHaveTextContent("Above the group's limit of $50.00");
+    expect(screen.getByRole("button", { name: "Save" })).toBeDisabled();
+    expect(onSubmit).not.toHaveBeenCalled();
+  });
+
+  it("offers neither the flag nor own limits for an ungrouped key and never sends them", async () => {
+    const user = userEvent.setup();
+    mockGroupsWithLimits();
+    const onSubmit = renderDialog(createApiKey({ groupId: null }));
+
+    expect(screen.queryByRole("switch", { name: "Group admin" })).not.toBeInTheDocument();
+    expect(screen.queryByText("Own limits")).not.toBeInTheDocument();
+    const nameInput = screen.getByLabelText("Name");
+    await user.clear(nameInput);
+    await user.type(nameInput, "Renamed");
+    await user.click(screen.getByRole("button", { name: "Save" }));
+
+    await waitFor(() => expect(onSubmit).toHaveBeenCalledTimes(1));
+    const payload = onSubmit.mock.calls[0][0];
+    expect("groupAdmin" in payload).toBe(false);
+    expect("limitOverrides" in payload).toBe(false);
+  });
+
+  it("does not offer the flag for a fork", async () => {
+    mockGroupsWithLimits();
+    renderDialog(createApiKey({
+      groupId: "group_1",
+      fork: { parentId: "key_parent", parentName: "Parent", createdBy: "owner", updatedBy: "owner", updatedAt: new Date().toISOString() },
+    }));
+    // A fork's limits are bound to its parent: no own limits either.
+    expect(await screen.findByText("Accounts and limits are managed by the selected group.")).toBeInTheDocument();
+    expect(screen.queryByText("Own limits")).not.toBeInTheDocument();
+    expect(screen.queryByRole("switch", { name: "Group admin" })).not.toBeInTheDocument();
+  });
+
+  it("clears the flag and own limits when the group changes", async () => {
+    const user = userEvent.setup();
+    mockGroupsWithLimits();
+    const onSubmit = renderDialog(createApiKey({
+      groupId: "group_1",
+      groupAdmin: true,
+      limitOverrides: [{ ...weeklyCost, maxValue: 10_000_000 }],
+    }));
+
+    expect(await screen.findByRole("switch", { name: "Group admin" })).toBeChecked();
+    expect(await screen.findByLabelText("Weekly cost limit ($)")).toHaveValue(10);
+    await user.click(screen.getByRole("combobox", { name: "Group" }));
+    await user.click(screen.getByRole("option", { name: "Pool B" }));
+    expect(screen.getByRole("switch", { name: "Group admin" })).not.toBeChecked();
+    expect(screen.getByLabelText("Weekly cost limit ($)")).toHaveValue(null);
+    await user.click(screen.getByRole("button", { name: "Save" }));
+
+    await waitFor(() => expect(onSubmit).toHaveBeenCalledTimes(1));
+    const payload = onSubmit.mock.calls[0][0];
+    expect(payload.groupId).toBe("group_2");
+    expect("groupAdmin" in payload).toBe(false);
+    expect("limitOverrides" in payload).toBe(false);
+  });
+
+  it("keeps Save for a stored own limit above a group limit lowered since, and blocks raising it (R14)", async () => {
+    const user = userEvent.setup();
+    mockGroupsWithLimits();
+    const onSubmit = renderDialog(createApiKey({
+      groupId: "group_1",
+      limitOverrides: [{ ...weeklyCost, maxValue: 80_000_000 }],
+    }));
+
+    const cost = await screen.findByLabelText("Weekly cost limit ($)");
+    expect(cost).toHaveValue(80);
+    expect(screen.getByText("Group limit: $50.00")).toBeInTheDocument();
+    expect(screen.queryByText("Above the group's limit of $50.00")).not.toBeInTheDocument();
+    const nameInput = screen.getByLabelText("Name");
+    await user.clear(nameInput);
+    await user.type(nameInput, "Renamed");
+    const save = screen.getByRole("button", { name: "Save" });
+    expect(save).toBeEnabled();
+
+    await user.clear(cost);
+    await user.type(cost, "90");
+    expect(screen.getByText("Above the group's limit of $50.00")).toBeInTheDocument();
+    expect(save).toBeDisabled();
+    await user.clear(cost);
+    await user.type(cost, "80");
+    expect(save).toBeEnabled();
+    await user.click(save);
+
+    await waitFor(() => expect(onSubmit).toHaveBeenCalledTimes(1));
+    const payload = onSubmit.mock.calls[0][0];
+    expect(payload.name).toBe("Renamed");
+    expect("limitOverrides" in payload).toBe(false);
+  });
+
+  it("clears the flag of a key that stays in its group", async () => {
+    const user = userEvent.setup();
+    mockGroupsWithLimits();
+    const onSubmit = renderDialog(createApiKey({ groupId: "group_1", groupAdmin: true }));
+
+    await user.click(await screen.findByRole("switch", { name: "Group admin" }));
+    await user.click(screen.getByRole("button", { name: "Save" }));
+
+    await waitFor(() => expect(onSubmit).toHaveBeenCalledTimes(1));
+    expect(onSubmit.mock.calls[0][0].groupAdmin).toBe(false);
+    expect("limitOverrides" in onSubmit.mock.calls[0][0]).toBe(false);
   });
 });
 

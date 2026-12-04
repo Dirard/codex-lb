@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -134,9 +135,17 @@ func (s *KeyPageService) OwnerPage(ctx context.Context, key domain.APIKey, p Key
 	return s.page(ctx, domain.KeyPageOwner, key, p)
 }
 
+// GroupAdminPage is the key page a group administrator of groupID reads for a
+// key of its group (specs/group-admin-keys.md use case 2, R7): the snapshot
+// decides membership, so a key moved out of the group meanwhile is not found.
+func (s *KeyPageService) GroupAdminPage(ctx context.Context, groupID string, key domain.APIKey, p KeyPageParams) (domain.KeyPageResponse, error) {
+	return s.page(ctx, domain.KeyPageGroupAdmin, key, p, groupID)
+}
+
 // page is the workflow of use case 4: "read the key limits and period
 // rollups in one snapshot --> project each limit and apply the scope".
-func (s *KeyPageService) page(ctx context.Context, scope string, key domain.APIKey, p KeyPageParams) (domain.KeyPageResponse, error) {
+// groupID is the group administrator's group in scope KeyPageGroupAdmin.
+func (s *KeyPageService) page(ctx context.Context, scope string, key domain.APIKey, p KeyPageParams, groupID ...string) (domain.KeyPageResponse, error) {
 	now := s.now().UTC()
 	period, err := newKeyPagePeriod(p, now)
 	if err != nil {
@@ -151,6 +160,8 @@ func (s *KeyPageService) page(ctx context.Context, scope string, key domain.APIK
 	case !ok && scope == domain.KeyPageOwner, ok && scope == domain.KeyPageOwner && entry.Status(now) != "active":
 		// The key changed after the session check: the snapshot decides.
 		return domain.KeyPageResponse{}, ErrAuthentication
+	case scope == domain.KeyPageGroupAdmin && (!ok || len(groupID) == 0 || entry.GroupID == nil || *entry.GroupID != groupID[0]):
+		return domain.KeyPageResponse{}, domain.ErrKeyNotInGroup
 	case !ok:
 		return domain.KeyPageResponse{}, domain.ErrNotFound
 	}
@@ -164,7 +175,7 @@ func (s *KeyPageService) page(ctx context.Context, scope string, key domain.APIK
 	if err != nil {
 		return domain.KeyPageResponse{}, err
 	}
-	poolVisible := scope == domain.KeyPageAdmin
+	poolVisible := scope == domain.KeyPageAdmin || scope == domain.KeyPageGroupAdmin
 	if !poolVisible {
 		settings, err := s.repo.LoadSettings(ctx)
 		if err != nil {
@@ -183,6 +194,14 @@ func (s *KeyPageService) page(ctx context.Context, scope string, key domain.APIK
 		return domain.KeyPageResponse{}, err
 	}
 	response := buildKeyPage(scope, now, period, key, entry, entities, usage, history, poolVisible, forks)
+	if scope == domain.KeyPageGroupAdmin {
+		lifetime, err := s.repo.UsageTotals(ctx, key.ID, "")
+		if err != nil {
+			return domain.KeyPageResponse{}, err
+		}
+		response.Lifetime = &lifetime
+		return response, nil
+	}
 	if scope != domain.KeyPageAdmin {
 		return response, nil
 	}
@@ -201,10 +220,34 @@ func (s *KeyPageService) page(ctx context.Context, scope string, key domain.APIK
 	return response, nil
 }
 
+// GroupAdminRequests is one page of a group key's recent requests for the
+// group administrator of groupID, each labelled with its serving account
+// (R7, R8). The key must be in the group in the read snapshot.
+func (s *KeyPageService) GroupAdminRequests(ctx context.Context, groupID, keyID string, p KeyRequestsParams) (domain.KeyRequestsResponse, error) {
+	entities, err := s.repo.OverviewEntities(ctx, s.now().UTC())
+	if err != nil {
+		return domain.KeyRequestsResponse{Items: []domain.KeyRequestRow{}}, err
+	}
+	entry, ok := findOverviewKey(entities.Keys, keyID)
+	if !ok || entry.GroupID == nil || *entry.GroupID != groupID {
+		return domain.KeyRequestsResponse{Items: []domain.KeyRequestRow{}}, domain.ErrKeyNotInGroup
+	}
+	labels := groupAdminLabels(entities, groupID)
+	return s.requests(ctx, domain.KeyPageGroupAdmin, keyID, p, func(accountID *string) *string {
+		return groupAdminAccountLabel(labels, accountID)
+	})
+}
+
 // Requests is one page of the key's recent requests in a scope ("load more
 // requests"). The administrator's key must exist; the owner's key is the
 // authenticated one.
 func (s *KeyPageService) Requests(ctx context.Context, scope, keyID string, p KeyRequestsParams) (domain.KeyRequestsResponse, error) {
+	return s.requests(ctx, scope, keyID, p, nil)
+}
+
+// requests reads one page of requests; label, when set, names each row's
+// serving account without its id.
+func (s *KeyPageService) requests(ctx context.Context, scope, keyID string, p KeyRequestsParams, label func(*string) *string) (domain.KeyRequestsResponse, error) {
 	response := domain.KeyRequestsResponse{Items: []domain.KeyRequestRow{}}
 	q := domain.KeyRequestsQuery{KeyID: keyID, Limit: p.Limit, ErrorsOnly: p.ErrorsOnly}
 	if q.Limit == 0 {
@@ -233,7 +276,11 @@ func (s *KeyPageService) Requests(ctx context.Context, scope, keyID string, p Ke
 		return response, err
 	}
 	for _, item := range page.Items {
-		response.Items = append(response.Items, domain.KeyRequestRowOf(item, scope))
+		row := domain.KeyRequestRowOf(item, scope)
+		if label != nil {
+			row.AccountLabel = label(item.AccountID)
+		}
+		response.Items = append(response.Items, row)
 	}
 	response.NextCursor = page.NextCursor
 	return response, nil
@@ -275,9 +322,13 @@ func paceModels(limits []domain.LimitRule) []string {
 func buildKeyPage(scope string, now time.Time, period keyPagePeriod, key domain.APIKey, entry domain.OverviewKey,
 	entities domain.OverviewEntities, usage domain.KeyPageUsage, history []domain.AccountQuota, poolVisible bool, forks []domain.APIKey) domain.KeyPageResponse {
 	admin := scope == domain.KeyPageAdmin
+	groupAdmin := scope == domain.KeyPageGroupAdmin
 	labels := map[string]string{}
 	for _, account := range entities.Accounts {
 		labels[account.Account.ID] = accountLabel(account.Account)
+	}
+	if groupAdmin && entry.GroupID != nil {
+		labels = groupAdminLabels(entities, *entry.GroupID)
 	}
 	response := domain.KeyPageResponse{Scope: scope, GeneratedAt: now, Period: period.response, RollupsUsable: usage.RollupsUsable,
 		DetailsFrom: usage.DetailsFrom, Key: keyPageProperties(key, entry, entities, labels, admin, now, forks),
@@ -285,7 +336,11 @@ func buildKeyPage(scope string, now time.Time, period keyPagePeriod, key domain.
 		Daily: keyDays(period, usage), ByModel: keyModelRows(usage), ErrorsByCode: keyErrorRows(usage),
 		UserAgents: keyUserAgentRows(usage), RecentRequests: []domain.KeyRequestRow{}, NextCursor: usage.Recent.NextCursor}
 	for _, item := range usage.Recent.Items {
-		response.RecentRequests = append(response.RecentRequests, domain.KeyRequestRowOf(item, scope))
+		row := domain.KeyRequestRowOf(item, scope)
+		if groupAdmin {
+			row.AccountLabel = groupAdminAccountLabel(labels, item.AccountID)
+		}
+		response.RecentRequests = append(response.RecentRequests, row)
 	}
 	if entry.GroupID != nil {
 		group := &domain.KeyPageGroup{ID: *entry.GroupID, Keys: []domain.KeyReportGroupKey{}}
@@ -297,7 +352,7 @@ func buildKeyPage(scope string, now time.Time, period keyPagePeriod, key domain.
 		for _, member := range entities.Keys {
 			// The owner of a fork sees only the fork, and other owners do not see
 			// the group's forks: a fork's holder may not hold its parent.
-			if !admin && member.ID != key.ID && (key.Fork != nil || member.ParentID != nil) {
+			if !admin && !groupAdmin && member.ID != key.ID && (key.Fork != nil || member.ParentID != nil) {
 				continue
 			}
 			if member.GroupID != nil && *member.GroupID == group.ID {
@@ -314,7 +369,43 @@ func buildKeyPage(scope string, now time.Time, period keyPagePeriod, key domain.
 		rows := keyAccountRows(usage, labels)
 		response.ByAccount = &rows
 	}
+	if groupAdmin {
+		rows := keyAccountRows(usage, labels)
+		for i := range rows {
+			if !rows[i].Deleted {
+				rows[i].Label = groupAdminAccountLabel(labels, rows[i].AccountID)
+			}
+			rows[i].AccountID = nil
+		}
+		response.ByAccount = &rows
+	}
 	return response
+}
+
+// groupAdminLabels are the account labels a group administrator of groupID
+// sees (R8): model sources by name, the group's ChatGPT accounts masked; any
+// other account is absent and reads as "Other account".
+func groupAdminLabels(entities domain.OverviewEntities, groupID string) map[string]string {
+	labels := map[string]string{}
+	for _, entry := range entities.Accounts {
+		if entry.Account.Kind == domain.AccountExternal || slices.Contains(entry.GroupIDs, groupID) {
+			labels[entry.Account.ID] = domain.MaskedAccountLabel(entry.Account)
+		}
+	}
+	return labels
+}
+
+// groupAdminAccountLabel labels a serving account for a group administrator;
+// a request without an account has no label.
+func groupAdminAccountLabel(labels map[string]string, accountID *string) *string {
+	if accountID == nil {
+		return nil
+	}
+	label, ok := labels[*accountID]
+	if !ok {
+		label = domain.GroupAdminOtherLabel
+	}
+	return &label
 }
 
 func keyPageProperties(key domain.APIKey, entry domain.OverviewKey, entities domain.OverviewEntities, labels map[string]string,
@@ -326,7 +417,8 @@ func keyPageProperties(key domain.APIKey, entry domain.OverviewKey, entities dom
 		TrafficClass: key.TrafficClass, ServiceTier: key.EnforcedServiceTier, UsageSections: []string{},
 		AccountAssignmentScopeEnabled: key.AccountAssignmentScopeEnabled, SourceAssignmentScopeEnabled: key.SourceAssignmentScopeEnabled,
 		AssignedAccountCount: len(key.AssignedAccountIDs), AssignedSourceCount: len(key.AssignedSourceIDs),
-		RequestPool: key.RequestPool, Forks: []domain.KeyPageFork{}}
+		RequestPool: key.RequestPool, Forks: []domain.KeyPageFork{}, GroupAdmin: key.GroupAdmin,
+		LimitOverrides: nonNilRules(key.LimitOverrides)}
 	if key.Fork != nil && admin {
 		props.Parent = &domain.KeyPageKeyRef{ID: key.Fork.ParentID, Name: key.Fork.ParentName}
 	}
@@ -363,6 +455,13 @@ func keyPageProperties(key domain.APIKey, entry domain.OverviewKey, entities dom
 		props.AssignedAccounts = &assigned
 	}
 	return props
+}
+
+func nonNilRules(rules []domain.LimitRule) []domain.LimitRule {
+	if rules == nil {
+		return []domain.LimitRule{}
+	}
+	return rules
 }
 
 func nonNilStrings(values []string) []string {

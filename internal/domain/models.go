@@ -140,6 +140,12 @@ type APIKey struct {
 	RequestPool *RequestPool `json:"requestPool"`
 	// Fork is set on a fork and is server-owned.
 	Fork *KeyFork `json:"fork"`
+	// GroupAdmin marks a grouped, non-fork key as its group's administrator
+	// (specs/group-admin-keys.md R1).
+	GroupAdmin bool `json:"groupAdmin"`
+	// LimitOverrides are a grouped key's own rules, never above the group's
+	// matching rule; Limits holds the effective, merged rules (R13, R14).
+	LimitOverrides []LimitRule `json:"limitOverrides"`
 }
 
 type UsageAmount struct {

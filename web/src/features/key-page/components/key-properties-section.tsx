@@ -2,6 +2,7 @@ import type { ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import { Link } from "react-router-dom";
 
+import { limitTemplateLabel } from "@/features/groups/groups-format";
 import { AccountLabel } from "@/features/key-page/components/key-admin-sections";
 import { dateTimeLabel } from "@/features/key-page/key-page-format";
 import { CurrentBadge, SectionCard } from "@/features/key-page/components/section-card";
@@ -19,8 +20,9 @@ function Property({ label, children }: { label: string; children: ReactNode }) {
 
 /**
  * The key's current configuration. The administrator sees the assigned
- * accounts by label; the owner sees only the counts (R26). Without an
- * assignment scope the key may use every permitted account or source.
+ * accounts by label; the owner and the group administrator see only the
+ * counts (R26). Without an assignment scope the key may use every permitted
+ * account or source. A grouped key shows its own limits below the group's.
  */
 export function KeyPropertiesSection({
   mode,
@@ -90,9 +92,13 @@ export function KeyPropertiesSection({
           </Property>
           {details.parent ? (
             <Property label={t("keyPage.properties.parent")}>
-              <Link className="hover:underline" to={`/keys/${encodeURIComponent(details.parent.id)}`}>
-                {details.parent.name || details.parent.id}
-              </Link>
+              {mode === "admin" ? (
+                <Link className="hover:underline" to={`/keys/${encodeURIComponent(details.parent.id)}`}>
+                  {details.parent.name || details.parent.id}
+                </Link>
+              ) : (
+                details.parent.name || details.parent.id
+              )}
             </Property>
           ) : null}
           {details.forks.length > 0 ? (
@@ -127,6 +133,19 @@ export function KeyPropertiesSection({
                 })
               : t("keyPage.properties.noRequestPool")}
           </Property>
+          {details.groupId && mode !== "owner" ? (
+            <Property label={t("keyPage.properties.ownLimits")}>
+              {details.limitOverrides.length > 0 ? (
+                <ul className="flex flex-col items-end gap-0.5" aria-label={t("keyPage.properties.ownLimits")}>
+                  {details.limitOverrides.map((rule) => (
+                    <li key={`${rule.limitType}:${rule.limitWindow}:${rule.modelFilter ?? ""}`}>{limitTemplateLabel(rule, t)}</li>
+                  ))}
+                </ul>
+              ) : (
+                t("keyPage.properties.noOwnLimits")
+              )}
+            </Property>
+          ) : null}
         </div>
       </dl>
     </SectionCard>
