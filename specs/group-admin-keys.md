@@ -88,7 +88,7 @@ Requirements:
 A key SHALL be a group administrator only when it is non-internal, non-deleted, not a fork and belongs to a group. The administrator SHALL set or clear `groupAdmin` through `POST /api/api-keys` and `PATCH /api/api-keys/{id}`. Setting it on an ungrouped key or a fork SHALL answer 400 `invalid_group_admin`. A group may have several administrator keys.
 
   R2:
-When a key's group changes (single edit or bulk move) or is removed, its `groupAdmin` flag and its own limits SHALL be cleared unless the same single-edit request sets them again. Key lists, the key read and the administrator key page SHALL return `groupAdmin`.
+When a key's group changes (single edit or bulk move) or is removed, its `groupAdmin` flag and its own limits SHALL be cleared unless the same single-edit request sets them again. The flag and the own limits SHALL be stored with the group they were granted for and SHALL apply only while that group is the key's current group, so a group change made by older code (a rollback past the additive migration 56) also ends them. Key lists, the key read and the administrator key page SHALL return `groupAdmin`.
 
   R3:
 `GET /api/key-reports/session` SHALL return `role` (`owner` or `group_admin`) and, for a group admin, `group` `{id, name}`. The role SHALL be derived from the key on every read, so clearing the flag, disabling, expiring, deleting or rotating the key takes effect on the next request.
@@ -96,10 +96,11 @@ When a key's group changes (single edit or bulk move) or is removed, its `groupA
 Execution Logic:
 - The handler keeps the PATCH partial semantics of `saveKey`. It reads `groupAdmin` and `limitOverrides` as optional fields. When the stored group differs from the payload's group and a field is absent, the field is cleared.
 - The store validates the flag with the key in the save transaction.
+- The store keeps the flag as the group it was granted for (`group_admin_group_id`) and each own rule with its group. A key reads as a group administrator only while that group equals `group_id`, and only the own rules of its current group apply. Older code that changes `group_id` alone therefore voids both.
 
 Files And Functions:
  - existing: internal/domain/models.go#APIKey - add `GroupAdmin bool`, `LimitOverrides []LimitRule`
- - planned: internal/adapters/sqlite/group_admin_schema.go#schemaV56 - `api_keys.group_admin`, table `api_key_limit_overrides`
+ - planned: internal/adapters/sqlite/group_admin_schema.go#schemaV56 - `api_keys.group_admin_group_id`, table `api_key_limit_overrides` with the rules' group
  - existing: internal/adapters/sqlite/keys.go#SaveAPIKey - persist and validate the flag and overrides
  - existing: internal/adapters/sqlite/keys_bulk.go - bulk move clears the flag and overrides
  - existing: internal/adapters/httpapi/keys.go#Server.saveKey - optional fields and group-change clearing
@@ -107,13 +108,18 @@ Files And Functions:
 
 Tables:
 api_keys (added column)
- - group_admin: INTEGER NOT NULL DEFAULT 0
+ - group_admin_group_id: TEXT NULL # the group the role was granted for; the key administers its group only while this equals group_id
 
 Tests:
 internal/adapters/httpapi/group_admin_test.go
  - description: the administrator marks a grouped key; a fork, an ungrouped key and an internal key are refused
    requirements: R1
  - description: moving a group-admin key to another group clears the flag and its own limits
+   requirements: R2
+ - description: a move by older code (group_id alone) ends the role and the own limits, and the key still saves
+   requirements: R2, R3
+internal/adapters/sqlite/key_limit_overrides_test.go
+ - description: a key moved by a bare `group_id` update neither administers the new group nor carries the old group's own rules, and saves again
    requirements: R2
  - description: the session read reports `group_admin` with the group, and `owner` after the flag is cleared
    requirements: R3
@@ -128,9 +134,9 @@ Requirements:
 Every route under `/api/key-reports/group` SHALL authenticate with the report-session cookie exactly like the owner routes (revalidation on every read, proxy IP allowlist, `Cache-Control: no-store`, `Vary: Cookie`, compression, cross-origin protection). It SHALL answer 403 `group_admin_required` when the key is not currently a group administrator. The group SHALL be the key's current group, never a client-supplied one.
 
   R5:
-`GET /api/key-reports/group` with `start_date`, `end_date` and `timezone` (validated like the key page) SHALL return the following items.
+`GET /api/key-reports/group` with `start_date`, `end_date` and `timezone` (validated like the key page: at most 730 days, otherwise 400 `invalid_report_date_range`) SHALL return the following items.
 - the group (id, name, limit rules, account count);
-- the period summary with the previous-period comparison and daily totals;
+- the period summary with the previous-period comparison and daily totals (date and total only);
 - one row per non-deleted, non-internal key in the group, forks included. Each row has: id, name, prefix, status, parent id, `groupAdmin`, `isCurrent`, expiry, creation, last use, allowed models, allowed reasoning efforts, own limits, request pool, period measures (requests, errors, cost), maximum limit percentage, and `editable`;
 - the group's remaining pool;
 - the model ids offered by the key editor.
@@ -153,7 +159,7 @@ An account label SHALL be the account's alias when set. Otherwise it SHALL be th
 
 Execution Logic:
 - `GroupAdminService.authorize(ctx, key)` reloads nothing new. The session already revalidated the key, so it checks `key.GroupAdmin && key.GroupID != nil && key.Fork == nil`.
-- The summary reuses `KeyUsageReportService.Report` with `GroupIDs = [group]`. It adds key properties from `ListAPIKeysOfGroup`, the pool from `keyPagePool(group, entities, history)`, and the model list from the model catalog that the admin picker uses.
+- The summary validates the period with the key page's `newKeyPagePeriod`, then reuses `KeyUsageReportService.Report` with `GroupIDs = [group]` and keeps only each day's date and total. It adds key properties from `ListAPIKeysOfGroup`, the pool from `keyPagePool(group, entities, history)`, and the model list from the model catalog that the admin picker uses.
 - The accounts list is built from `OverviewEntities.Accounts`, filtered to `account_group_accounts` membership. Quotas go through the same effective-window helpers as the overview.
 - The key page adds `domain.KeyPageGroupAdmin`. `buildKeyPage` treats it like the owner, except for the group list, pool, lifetime and labelled cost-by-account rows. `KeyRequestRowOf` fills only `AccountLabel` for this scope. `KeyAccountCostRow.AccountID` stays nil.
 
@@ -169,7 +175,7 @@ GroupAdminSummary
  - period: ReportPeriod
  - summary: UsageMeasures
  - previous: UsageMeasures|null
- - daily: ReportDay[] # totals only
+ - daily: GroupAdminDay[] # {date, total}: totals only
  - keys: GroupAdminKey[]
  - pool: KeyPagePool|null
  - models: string[]
@@ -200,6 +206,8 @@ internal/adapters/httpapi/group_admin_test.go
    requirements: R6, R8
  - description: the key page of another key in the group has `accountLabel`, `byAccount` labels and `lifetime` but no `accountId`, `clientIp`, `conversationId`, `useragent` or `errorMessage`; a key of another group answers 404
    requirements: R7, R8
+ - description: a 730-day period opens the summary and a key page, a 731-day period is refused by both with the same error, and summary days carry no series
+   requirements: R5
 
 ### 3. Manage the group's keys
 
@@ -217,7 +225,7 @@ A group administrator SHALL be able to do the following.
 The write body SHALL be strict JSON and SHALL accept only `name`, `isActive`, `expiresAt`, `allowedModels`, `allowedReasoningEfforts`, `limitOverrides` and `requestPool`. Any other field SHALL answer 400 `invalid_request`. Create SHALL accept the same fields except `isActive`, and SHALL return the plaintext key once, as the administrator's create does. Regenerate SHALL also return the plaintext key once.
 
   R10:
-A key SHALL be editable by a group administrator only when it is a non-deleted, non-internal key of the same group that is neither a fork nor a group-admin key; the caller's own key is therefore never editable. Writes to any other key of the group SHALL answer 403 `key_protected`. Writes to an id outside the group SHALL answer 404 `key_not_found`.
+A key SHALL be editable by a group administrator only when it is a non-deleted, non-internal key of the same group that is neither a fork nor a group-admin key; the caller's own key is therefore never editable. Writes to any other key of the group SHALL answer 403 `key_protected`. Writes to an id outside the group SHALL answer 404 `key_not_found`. The check SHALL be repeated in the write transaction. A change or deletion of a key that left the group or became protected after it was read SHALL answer 404 or 403. A change of a key whose stored settings, secret or role changed after it was read SHALL answer 409 `conflict`. Neither SHALL change the key, so a group administrator's write never undoes a concurrent administrator change.
 
   R11:
 A key created by a group administrator SHALL belong to its group. It SHALL take the creator's source scope (`sourceAssignmentScopeEnabled`, assigned sources), usage sections, traffic class, transport policy override and enforced service tier. Every other administrator-only field SHALL keep its default. The group administrator SHALL NOT change a key's group, account or source scope, enforced model or effort, traffic class, usage sections or `groupAdmin`.
@@ -226,8 +234,8 @@ A key created by a group administrator SHALL belong to its group. It SHALL take 
 Each create, change, regeneration and deletion SHALL be logged with the acting key id, the target key id and the action, without secrets.
 
 Execution Logic:
-- The use case runs in `application.GroupAdminService` through a `GroupAdminStore` port: get a stored key, save a key, regenerate a key's secret and delete a key. It never calls the administrator handlers.
-- Validation order: strict decode → authorize the session key → load the target (404) → `editable` (403) → apply the fields onto the stored key → `SaveAPIKey`, which validates the name, rules, pool and ceiling (400 or 422 as today).
+- The use case runs in `application.GroupAdminService` through a `GroupAdminStore` port: get a stored key, create a key (`SaveAPIKey`), save a group key (`SaveGroupKey`) and delete a group key (`DeleteGroupKey`). It never calls the administrator handlers.
+- Validation order: strict decode → authorize the session key → load the target (404) → `editable` (403) → apply the fields onto a copy of the stored key → `SaveGroupKey(group, prior, key)`. In the write transaction it re-reads the key, answers 404, 403 or 409 when the key left the group, became protected or differs from `prior` (ignoring the last use and limit counters), then validates the name, rules, pool and ceiling (400 or 422 as today) and writes. `DeleteGroupKey` re-checks the key in its write transaction the same way.
 
 Files And Functions:
  - planned: internal/application/group_admin.go#GroupAdminService - authorize, Summary, Accounts, KeyPage, Requests, CreateKey, UpdateKey, RegenerateKey, DeleteKey
@@ -247,6 +255,11 @@ internal/adapters/httpapi/group_admin_test.go
    requirements: R10
  - description: disable, regenerate and delete end the target key's own report session; the history of a deleted key stays
    requirements: R9
+ - description: an administrator move, flag or new secret that lands between the group administrator's check and write is kept; the write answers 404, 403 or 409
+   requirements: R10
+internal/adapters/sqlite/key_limit_overrides_test.go
+ - description: `SaveGroupKey` and `DeleteGroupKey` on a stale copy after a move, a flag or a new secret answer `ErrKeyNotInGroup`, `ErrKeyProtected` or `ErrConflict` and change nothing
+   requirements: R10
 
 ### 4. Give a grouped key its own limits below the group's
 
@@ -255,20 +268,21 @@ key save with own limits --validate each rule against the group's matching rule-
 Requirements:
 
   R13:
-A grouped key MAY have own limit rules (`limitOverrides`), set by the administrator or a group administrator. A rule with the same type, window and model filter as a group rule SHALL have a maximum no greater than the group's; otherwise the save SHALL answer 400 `limit_above_group`. A rule without a matching group rule SHALL be accepted, because it only tightens. An ungrouped key with non-empty own limits SHALL answer 400 `invalid_limit`.
+A grouped key MAY have own limit rules (`limitOverrides`), set by the administrator or a group administrator. A rule with the same type, window and model filter as a group rule SHALL have a maximum no greater than the group's when the save adds it, raises it above its stored maximum or puts the key into another group; otherwise the save SHALL answer 400 `limit_above_group`. A rule without a matching group rule SHALL be accepted, because it only tightens. An ungrouped key with non-empty own limits SHALL answer 400 `invalid_limit`.
 
   R14:
-The key's effective rules SHALL be the group's rules, each lowered to the matching own rule's maximum, plus the own rules without a matching group rule. They SHALL be recomputed whenever the key or its group's limits are saved. When the administrator later lowers a group rule below a stored own rule, the effective maximum SHALL be the group's. The stored own rule SHALL be kept, but it SHALL NOT raise the limit. Counters of unchanged rules SHALL be kept, as today.
+The key's effective rules SHALL be the group's rules, each lowered to the matching own rule's maximum, plus the own rules without a matching group rule. They SHALL be recomputed whenever the key or its group's limits are saved. When the administrator later lowers a group rule below a stored own rule, the effective maximum SHALL be the group's. The stored own rule SHALL be kept, but it SHALL NOT raise the limit. A later save of the key that keeps or lowers that rule, such as disabling, renaming or regenerating it, SHALL succeed. Counters of unchanged rules SHALL be kept, as today.
 
 Implementation Logic:
 $$
 \mathrm{effective}(k) = \{\, (t,w,m,\min(g, o_k(t,w,m))) : (t,w,m,g) \in G \,\} \cup \{\, r \in O_k : \nexists\, (t,w,m) \in G \,\}
 $$
-Here $G$ is the group's rules and $O_k$ is the key's own rules; $o_k = +\infty$ when there is no matching own rule. `domain.EffectiveKeyRules(group, own)` returns them in the group rules' order with the extra own rules after. `syncKeyLimitsTx` receives the merged rules at all three call sites.
+Here $G$ is the group's rules and $O_k$ is the key's own rules; $o_k = +\infty$ when there is no matching own rule. `domain.EffectiveKeyRules(group, own)` returns them in the group rules' order with the extra own rules after. `syncKeyLimitsTx` receives the merged rules at all three call sites. A save in the key's unchanged group validates with `domain.CheckOwnLimitsChange(group, stored, own)`: a rule above its group rule passes only when the stored rule with the same identity is at least as high. A new key or a new group uses `domain.CheckOwnLimits`.
 
 Tables:
 api_key_limit_overrides
  - api_key_id: TEXT NOT NULL # references api_keys(id)
+ - group_id: TEXT NOT NULL # the group the rule was set for; it applies only while this equals the key's group_id
  - limit_type: TEXT NOT NULL
  - limit_window: TEXT NOT NULL
  - model_filter: TEXT NOT NULL DEFAULT ''
@@ -279,8 +293,16 @@ Tests:
 internal/domain/group_admin_test.go
  - description: merge keeps the lower maximum, adds unmatched own rules, and the group's maximum wins when it is lower than the own rule
    requirements: R14
+internal/domain/group_admin_test.go
+ - description: a stored rule kept or lowered above a lowered group passes `CheckOwnLimitsChange`; a raised or new rule above the group is refused
+   requirements: R13, R14
 internal/adapters/sqlite/key_limit_overrides_test.go
  - description: saving the group with a lower rule lowers the effective limit and keeps the stored own rule; an own rule above the group answers `limit_above_group`
+   requirements: R13, R14
+ - description: after the group is lowered below a stored own rule, disabling, rotating and renaming the key succeed; raising the rule or adding one above the group is refused
+   requirements: R13, R14
+internal/adapters/httpapi/group_admin_test.go
+ - description: after the group is lowered below a stored own rule, both administrators can disable, rename and regenerate the key; raising the rule answers `limit_above_group`
    requirements: R13, R14
 
 ### 5. Show the group dashboard and the editors
@@ -291,7 +313,7 @@ Requirements:
 
   R15:
 After key sign-in the dashboard SHALL show the group dashboard when the session role is `group_admin`, and the owner key page otherwise. The group dashboard SHALL NOT mount the administrator navigation or issue requests outside `/api/key-reports/`. It SHALL contain the following parts.
-- a group header with the sign-out action;
+- a group header with the group's current name from the polled summary and the sign-out action;
 - the Keys view: period picker, KPIs, the group remaining, the keys table with create and per-key actions for editable keys, and the created-key dialog that shows the secret once;
 - the Accounts view;
 - the key page in `group` mode.
@@ -302,7 +324,7 @@ A 401 SHALL end the session. A 403 `group_admin_required` SHALL re-read the sess
 The key page in `group` mode SHALL render the owner sections plus the account column of requests, cost by account and lifetime totals. Its header SHALL show the group-admin actions (Edit, Disable or Enable, Regenerate, Delete) only for editable keys.
 
   R17:
-The administrator key editor SHALL offer a «Group admin» switch for grouped non-fork keys. For grouped keys it SHALL offer an «Own limits» editor that shows the group's limits as the ceiling. The administrator key page and the Keys list SHALL mark group-admin keys.
+The administrator key editor SHALL offer a «Group admin» switch for grouped non-fork keys. For grouped keys it SHALL offer an «Own limits» editor that shows the group's limits as the ceiling. This editor and the group administrator's editor SHALL block saving only for new or raised own rules above the ceiling; a stored rule above a group rule lowered since SHALL show as capped. The administrator key page and the Keys list SHALL mark group-admin keys.
 
 Files And Functions:
  - existing: web/src/features/auth/components/auth-gate.tsx - route by role
@@ -318,6 +340,10 @@ Tests:
    requirements: R16
  - description: the admin editor sends `groupAdmin` and `limitOverrides` only for grouped keys
    requirements: R17
+ - description: both editors keep Save for a stored own rule above a lowered group rule and block a raised one
+   requirements: R17
+ - description: the group header shows the summary's current group name after a rename
+   requirements: R15
 web/src/__integration__/go-runtime.test.ts
  - description: the administrator marks a key; the key signs in as group admin, reads the summary, the accounts and another key's redacted page, creates a key, gets 400 for an own limit above the group and deletes the key
    requirements: R15, R16
@@ -332,7 +358,7 @@ web/src/__integration__/go-runtime.test.ts
    - `KeyPageGroupAdmin` scope and `KeyRequestRow.AccountLabel`.
    - Unit tests.
 3. [ ] SQLite (R1, R2, R13, R14).
-   - schemaV56 (additive): the `group_admin` column and the `api_key_limit_overrides` table.
+   - schemaV56 (additive): the `group_admin_group_id` column and the `api_key_limit_overrides` table, both bound to their group.
    - Key read and write of both fields; validation in `SaveAPIKey`.
    - Merged rules at the three sync sites; clearing on a group change and on bulk move.
    - Store tests and the schema version floor.
@@ -371,3 +397,6 @@ None blocking.
 - New keys inherit the creator's source scope and other administrator-only settings. A group admin can then not grant more model-source access (for example paid sources) than the administrator gave the group-admin key.
 - Own limits are stored apart from the effective rules, and merged at sync time. A later group change by the administrator caps them without rewriting what the group admin set. A group change clears them because they are relative to the old group.
 - Migration 56 is additive: older code ignores the column and the table. Rolling back drops the effect of own limits until the newer version runs again.
+- 2026-12-04 (review): the role and the own rules store the group they were granted for (`group_admin_group_id`, `api_key_limit_overrides.group_id`). Older code that moves a key changes only `group_id`, which voids both, so a rollback cannot turn a key into another group's administrator. Moving such a key back to its original group with older code restores them; only newer code clears them on a move.
+- 2026-12-04 (review): group-administrator writes re-check the target in the write transaction and refuse a stale copy with 409. A whole-row write from a copy read before an administrator change would otherwise undo a move, a flag or a new secret.
+- 2026-12-04 (review): the ceiling applies to own rules a save adds or raises. A stored rule above a group rule lowered since stays and is capped, so disabling or rotating a leaked key never needs its limits edited first.

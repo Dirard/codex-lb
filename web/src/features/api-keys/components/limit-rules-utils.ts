@@ -79,16 +79,30 @@ export function ceilingRuleOf<T extends RuleIdentity>(rule: RuleIdentity, ceilin
   return ceiling.find((candidate) => ruleIdentity(candidate) === identity);
 }
 
+type CappedRule = Pick<LimitRuleCreate, "limitType" | "limitWindow" | "modelFilter" | "maxValue">;
+
 /**
- * The own rules above the group's matching rule (R13); a rule without a
- * matching group rule only tightens and is never above the ceiling.
+ * Whether an own rule above its group rule is a stored one kept or lowered
+ * (R14): after the administrator lowers the group, the stored rule stays and
+ * the group's maximum applies, so saving the key again is allowed.
+ */
+export function isKeptAboveCeiling(rule: CappedRule, stored: readonly CappedRule[]): boolean {
+  const prior = ceilingRuleOf(rule, stored);
+  return prior !== undefined && rule.maxValue <= prior.maxValue;
+}
+
+/**
+ * The own rules above the group's matching rule that a save refuses (R13):
+ * a rule without a matching group rule only tightens and is never above the
+ * ceiling, and a stored rule that is kept or lowered stays allowed (R14).
  */
 export function rulesAboveCeiling(
   rules: LimitRuleCreate[],
-  ceiling: readonly Pick<LimitRuleCreate, "limitType" | "limitWindow" | "modelFilter" | "maxValue">[],
+  ceiling: readonly CappedRule[],
+  stored: readonly CappedRule[] = [],
 ): NormalizedLimitRule[] {
   return normalizeLimitRules(rules).filter((rule) => {
     const cap = ceilingRuleOf(rule, ceiling);
-    return cap !== undefined && rule.maxValue > cap.maxValue;
+    return cap !== undefined && rule.maxValue > cap.maxValue && !isKeptAboveCeiling(rule, stored);
   });
 }

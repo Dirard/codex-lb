@@ -17,14 +17,18 @@ function GroupAdminDashboard({ groupName, onExit }: { groupName: string | null; 
   const { t } = useTranslation();
   const [view, setView] = useState<View>("keys");
   const [selectedKeyId, setSelectedKeyId] = useState<string | null>(null);
+  // The polled summary's name wins over the sign-in's, so a rename shows
+  // without a reload.
+  const [liveName, setLiveName] = useState<string | null>(null);
+  const name = liveName ?? groupName;
   return (
     <div className="space-y-4">
       <header className="flex flex-wrap items-start justify-between gap-3 border-b pb-4">
         <div className="min-w-0">
           <p className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground">{t("groupAdmin.title")}</p>
           <div className="flex min-w-0 flex-wrap items-center gap-2">
-            <h1 className="truncate text-2xl font-semibold tracking-tight" title={groupName ?? undefined}>
-              {groupName ?? t("groupAdmin.unnamedGroup")}
+            <h1 className="truncate text-2xl font-semibold tracking-tight" title={name ?? undefined}>
+              {name ?? t("groupAdmin.unnamedGroup")}
             </h1>
             <GroupAdminBadge />
           </div>
@@ -54,7 +58,7 @@ function GroupAdminDashboard({ groupName, onExit }: { groupName: string | null; 
       </div>
       <div role="tabpanel" id={`group-admin-panel-${view}`} aria-labelledby={`group-admin-tab-${view}`}>
         {view === "keys" ? (
-          <GroupKeysView selectedKeyId={selectedKeyId} onSelect={setSelectedKeyId} onExit={onExit} />
+          <GroupKeysView selectedKeyId={selectedKeyId} onSelect={setSelectedKeyId} onExit={onExit} onGroupName={setLiveName} />
         ) : (
           <GroupAccountsView />
         )}

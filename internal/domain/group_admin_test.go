@@ -36,6 +36,36 @@ func TestCheckOwnLimitsRefusesRulesAboveTheGroup(t *testing.T) {
 	}
 }
 
+func TestCheckOwnLimitsChangeKeepsAStoredRuleAboveALoweredGroup(t *testing.T) {
+	weekly := func(max int64) LimitRule { return LimitRule{Type: LimitCostUSD, Window: WindowWeekly, MaxValue: max} }
+	daily := func(max int64) LimitRule { return LimitRule{Type: LimitCostUSD, Window: WindowDaily, MaxValue: max} }
+	group := []LimitRule{weekly(5), daily(50)}
+	stored := []LimitRule{weekly(10)}
+	for name, own := range map[string][]LimitRule{
+		"kept":            {weekly(10)},
+		"lowered":         {weekly(8)},
+		"within":          {weekly(4), daily(20)},
+		"unmatched rule":  {weekly(10), {Type: LimitTotalTokens, Window: WindowDaily, MaxValue: 1 << 40}},
+		"removed":         nil,
+		"stored is equal": {weekly(10), daily(50)},
+	} {
+		if err := CheckOwnLimitsChange(group, stored, own); err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+	}
+	for name, own := range map[string][]LimitRule{
+		"raised":   {weekly(11)},
+		"new rule": {weekly(10), daily(60)},
+	} {
+		if err := CheckOwnLimitsChange(group, stored, own); !errors.Is(err, ErrLimitAboveGroup) {
+			t.Fatalf("%s: %v", name, err)
+		}
+	}
+	if err := CheckOwnLimitsChange(group, stored, []LimitRule{weekly(1), weekly(2)}); !errors.Is(err, ErrInvalidLimit) {
+		t.Fatalf("duplicate own rules: %v", err)
+	}
+}
+
 func TestMaskedAccountLabels(t *testing.T) {
 	for _, tc := range []struct {
 		account Account

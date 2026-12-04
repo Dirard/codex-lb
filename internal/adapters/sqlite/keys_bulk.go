@@ -76,10 +76,10 @@ func (s *Store) MoveAPIKeyToGroup(ctx context.Context, id string, groupID *strin
 		// the own limits, which belong to the old group (R2).
 		moved := !prior.Valid || groupID == nil || prior.String != *groupID
 		if moved {
-			if _, err := tx.ExecContext(ctx, `UPDATE api_keys SET group_admin=0 WHERE id=?`, id); err != nil {
+			if _, err := tx.ExecContext(ctx, `UPDATE api_keys SET group_admin_group_id=NULL WHERE id=?`, id); err != nil {
 				return err
 			}
-			if err := replaceOwnLimitsTx(ctx, tx, id, nil); err != nil {
+			if err := replaceOwnLimitsTx(ctx, tx, id, "", nil); err != nil {
 				return err
 			}
 		}

@@ -35,5 +35,5 @@ Owner decisions (2026-12-04):
 
 ## Impact
 
-- Schema 56 is additive: the `api_keys.group_admin` column and the `api_key_limit_overrides` table. Older code ignores both, but after a rollback the own limits have no effect.
+- Schema 56 is additive: the `api_keys.group_admin_group_id` column and the `api_key_limit_overrides` table, both holding the group they were granted for. Older code ignores both, but after a rollback the own limits have no effect, and a key that older code moves to another group loses its role and own limits.
 - No provider traffic changes. Group administrators reach no administrator route, and report-session rules (firewall, cross-origin protection, revalidation) apply to every new route.

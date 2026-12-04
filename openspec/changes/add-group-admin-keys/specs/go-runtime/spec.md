@@ -2,7 +2,7 @@
 
 ### Requirement: API keys can be group administrators
 
-The administrator SHALL be able to mark a key as its group's administrator with `groupAdmin` on `POST /api/api-keys` and `PATCH /api/api-keys/{id}`. Only a non-internal, non-deleted key that belongs to a group and is not a fork SHALL be a group administrator; setting `groupAdmin` on an ungrouped key or a fork SHALL answer 400 `invalid_group_admin`. A group MAY have several administrator keys. When a key's group changes or is removed, by a single edit or a bulk move, its `groupAdmin` flag and its own limits SHALL be cleared unless the same single edit sets them again. Key lists, the key read and the administrator key page SHALL return `groupAdmin`, and the administrator key editor SHALL offer the switch for grouped non-fork keys.
+The administrator SHALL be able to mark a key as its group's administrator with `groupAdmin` on `POST /api/api-keys` and `PATCH /api/api-keys/{id}`. Only a non-internal, non-deleted key that belongs to a group and is not a fork SHALL be a group administrator; setting `groupAdmin` on an ungrouped key or a fork SHALL answer 400 `invalid_group_admin`. A group MAY have several administrator keys. When a key's group changes or is removed, by a single edit or a bulk move, its `groupAdmin` flag and its own limits SHALL be cleared unless the same single edit sets them again. The flag and the own limits SHALL be stored with the group they were granted for and SHALL apply only while that group is the key's current group, so a group change made by a version without them, for example after a rollback, also ends them. Key lists, the key read and the administrator key page SHALL return `groupAdmin`, and the administrator key editor SHALL offer the switch for grouped non-fork keys.
 
 `GET /api/key-reports/session` SHALL return `role` (`owner` or `group_admin`) and, for a group administrator, `group` with its id and name. The role SHALL be derived from the current key on every read, so clearing the flag, disabling, expiring, deleting or rotating the key SHALL take effect on the next request.
 
@@ -14,6 +14,10 @@ The administrator SHALL be able to mark a key as its group's administrator with 
 - **WHEN** the administrator sets `groupAdmin` on an ungrouped key or a fork
 - **THEN** the save answers 400 `invalid_group_admin` and nothing changes
 
+#### Scenario: An older version moves the key
+- **WHEN** a version without group administrators moves a group-administrator key with own limits to another group or out of every group
+- **THEN** after the upgrade the session read reports `role: owner`, every group route answers 403 `group_admin_required`, the old own limits no longer apply and the key can be saved again
+
 #### Scenario: The flag is cleared mid-session
 - **WHEN** the administrator clears the flag while the holder's group dashboard is open
 - **THEN** the next group route answers 403 `group_admin_required` and the dashboard falls back to the owner key page
@@ -22,7 +26,7 @@ The administrator SHALL be able to mark a key as its group's administrator with 
 
 Every route under `/api/key-reports/group` SHALL authenticate only with the report-session cookie like the owner key page routes: revalidation of the key on every read, the proxy IP allowlist, cross-origin protection, `Cache-Control: no-store`, `Vary: Cookie` and compression. It SHALL answer 403 `group_admin_required` when the key is not currently a group administrator, and the group SHALL always be the key's current group, never one the client selects.
 
-`GET /api/key-reports/group` with `start_date`, `end_date` and `timezone`, validated like the key page, SHALL return, in a fixed number of reads independent of the number of keys, the group with its limit rules and account count, the period summary with the previous period and daily totals, one row per non-deleted, non-internal key of the group (forks included) with its properties, own limits, request pool, period requests, errors and cost, last use, maximum limit percentage and whether the caller may change it, the group's remaining pool and the model ids of the key editor.
+`GET /api/key-reports/group` with `start_date`, `end_date` and `timezone`, validated like the key page (at most 730 days, otherwise 400 `invalid_report_date_range`), SHALL return, in a fixed number of reads independent of the number of keys, the group with its limit rules and account count, the period summary with the previous period and daily totals (each day with its date and total only), one row per non-deleted, non-internal key of the group (forks included) with its properties, own limits, request pool, period requests, errors and cost, last use, maximum limit percentage and whether the caller may change it, the group's remaining pool and the model ids of the key editor.
 
 `GET /api/key-reports/group/accounts` SHALL return each non-deleted account of the group with its label, kind (`chatgpt` or `source`), plan, effective status and the 5-hour and weekly used percentage with its reset, and SHALL NOT return account or source ids, e-mails, tokens, ChatGPT ids or base URLs.
 
@@ -50,7 +54,7 @@ An account label SHALL be the account's alias when set, otherwise its e-mail mas
 
 A group administrator SHALL create a key in its group with `POST /api/key-reports/group/keys`, change one with `PATCH /api/key-reports/group/keys/{id}`, issue a new secret with `POST /api/key-reports/group/keys/{id}/regenerate` and delete one with `DELETE /api/key-reports/group/keys/{id}`. Write bodies SHALL be strict JSON accepting only `name`, `isActive` (not on create), `expiresAt`, `allowedModels`, `allowedReasoningEfforts`, `limitOverrides` and `requestPool`; any other field SHALL answer 400 `invalid_request` and change nothing. Create and regenerate SHALL return the plaintext key once.
 
-Only a non-deleted, non-internal key of the same group that is neither a fork nor a group-administrator key SHALL be changeable; the caller's own key is therefore never changeable. Writes to other keys of the group SHALL answer 403 `key_protected`. A created key SHALL belong to the caller's group and SHALL take the caller's model-source scope, usage sections, traffic class, transport policy override and enforced service tier; other administrator-only fields SHALL keep their defaults. A group administrator SHALL NOT change a key's group, account or source scope, enforced model or effort, traffic class, usage sections or `groupAdmin`. Every write SHALL be logged with the acting key id, the target key id and the action, without secrets. Disabling, rotating or deleting a key SHALL end that key's own report sessions as today.
+Only a non-deleted, non-internal key of the same group that is neither a fork nor a group-administrator key SHALL be changeable; the caller's own key is therefore never changeable. Writes to other keys of the group SHALL answer 403 `key_protected`. The changeable check SHALL be repeated in the write transaction: a change or deletion of a key that left the group or became protected after it was read SHALL answer 404 `key_not_found` or 403 `key_protected`, and a change of a key whose stored settings, secret or role changed after it was read SHALL answer 409 `conflict`; neither SHALL change the key, so a group administrator's write never undoes a concurrent administrator change. A created key SHALL belong to the caller's group and SHALL take the caller's model-source scope, usage sections, traffic class, transport policy override and enforced service tier; other administrator-only fields SHALL keep their defaults. A group administrator SHALL NOT change a key's group, account or source scope, enforced model or effort, traffic class, usage sections or `groupAdmin`. Every write SHALL be logged with the acting key id, the target key id and the action, without secrets. Disabling, rotating or deleting a key SHALL end that key's own report sessions as today.
 
 #### Scenario: Create a key
 - **WHEN** a group administrator creates a key with a name and own limits within the group's limits
@@ -60,13 +64,17 @@ Only a non-deleted, non-internal key of the same group that is neither a fork no
 - **WHEN** a group administrator tries to disable its own key, another group-administrator key or a fork of its group
 - **THEN** the write answers 403 `key_protected` and the key is unchanged
 
+#### Scenario: A concurrent administrator change
+- **WHEN** the administrator moves a key to another group, marks it as a group administrator or regenerates it while a group administrator's change or deletion of that key is in flight
+- **THEN** the group administrator's write answers 404 `key_not_found`, 403 `key_protected` or 409 `conflict`, and the key keeps the administrator's group, flag and new secret
+
 #### Scenario: Forbidden fields
 - **WHEN** a write body contains `groupId` or `groupAdmin`
 - **THEN** it answers 400 `invalid_request` and nothing changes
 
 ### Requirement: A grouped key can have its own limits below the group's
 
-A grouped key MAY have own limit rules, `limitOverrides`, set by the administrator or a group administrator. An own rule with the same type, window and model filter as a group rule SHALL have a maximum no greater than the group rule's; otherwise the save SHALL answer 400 `limit_above_group`. An own rule without a matching group rule SHALL be accepted. An ungrouped key with own rules SHALL answer 400 `invalid_limit`. The key's effective limits SHALL be the group's rules, each lowered to the matching own rule's maximum, plus the own rules without a matching group rule; they SHALL be recomputed whenever the key or its group's limits are saved, keeping the counters of unchanged rules. When the administrator later lowers a group rule below a stored own rule, the group's maximum SHALL apply and the stored own rule SHALL be kept without raising the limit. Every key representation SHALL return `limitOverrides`, and the administrator key editor SHALL edit them for grouped keys with the group's limits shown as the ceiling.
+A grouped key MAY have own limit rules, `limitOverrides`, set by the administrator or a group administrator. An own rule with the same type, window and model filter as a group rule SHALL have a maximum no greater than the group rule's when the save adds it, raises it above its stored maximum or puts the key into another group; otherwise the save SHALL answer 400 `limit_above_group`. An own rule without a matching group rule SHALL be accepted. An ungrouped key with own rules SHALL answer 400 `invalid_limit`. The key's effective limits SHALL be the group's rules, each lowered to the matching own rule's maximum, plus the own rules without a matching group rule; they SHALL be recomputed whenever the key or its group's limits are saved, keeping the counters of unchanged rules. When the administrator later lowers a group rule below a stored own rule, the group's maximum SHALL apply and the stored own rule SHALL be kept without raising the limit; a later save of the key that keeps or lowers that rule, such as disabling, renaming or regenerating the key, SHALL succeed. The key read and key list of `/api/api-keys`, their write answers, the key page's key in every mode and the group administrator's key rows SHALL return `limitOverrides`. The administrator key editor SHALL edit them for grouped keys with the group's limits shown as the ceiling, and both key editors SHALL refuse only new or raised own rules above the ceiling.
 
 #### Scenario: Tighter own limit
 - **WHEN** the group allows $50 per week and a key's own rule allows $10 per week
@@ -79,6 +87,8 @@ A grouped key MAY have own limit rules, `limitOverrides`, set by the administrat
 #### Scenario: The group is lowered later
 - **WHEN** the administrator lowers the group's weekly cost limit to $5 while a key's own rule is $10
 - **THEN** the key's effective weekly limit is $5 and its own rule is still returned as $10
+- **AND** disabling, renaming or regenerating the key through either administrator's routes succeeds and keeps the own rule
+- **AND** raising the own rule to $11 answers 400 `limit_above_group`
 
 ## MODIFIED Requirements
 

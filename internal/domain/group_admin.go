@@ -55,6 +55,38 @@ func CheckOwnLimits(group, own []LimitRule) error {
 	return nil
 }
 
+// CheckOwnLimitsChange validates a save of a key that stays in its group
+// (R13, R14): like CheckOwnLimits, except that an own rule above the group's
+// matching rule is kept when the stored rule with the same type, window and
+// model filter is at least as high. After the administrator lowers a group
+// rule below a stored own rule, the key can still be saved (disabled,
+// renamed, rotated) without rewriting that rule; the group's maximum applies
+// through EffectiveKeyRules. A new or raised rule must stay within the group.
+func CheckOwnLimitsChange(group, stored, own []LimitRule) error {
+	if err := ValidateLimitRules(own); err != nil {
+		return err
+	}
+	ceiling := make(map[string]int64, len(group))
+	for _, rule := range group {
+		ceiling[ruleIdentity(rule)] = rule.MaxValue
+	}
+	kept := make(map[string]int64, len(stored))
+	for _, rule := range stored {
+		kept[ruleIdentity(rule)] = rule.MaxValue
+	}
+	for _, rule := range own {
+		id := ruleIdentity(rule)
+		max, capped := ceiling[id]
+		if !capped || rule.MaxValue <= max {
+			continue
+		}
+		if prior, ok := kept[id]; !ok || rule.MaxValue > prior {
+			return ErrLimitAboveGroup
+		}
+	}
+	return nil
+}
+
 // EffectiveKeyRules is the step "merge with the group's rules" of use case 4
 // (R14): every group rule lowered to the key's matching own rule, then the own
 // rules without a matching group rule. A group rule below the own rule wins,
@@ -140,10 +172,16 @@ type GroupAdminSummary struct {
 	Period      ReportPeriod    `json:"period"`
 	Summary     UsageMeasures   `json:"summary"`
 	Previous    *UsageMeasures  `json:"previous"`
-	Daily       []ReportDay     `json:"daily"`
+	Daily       []GroupAdminDay `json:"daily"`
 	Keys        []GroupAdminKey `json:"keys"`
 	Pool        *KeyPagePool    `json:"pool"`
 	Models      []string        `json:"models"`
+}
+
+// GroupAdminDay is one local day of the summary: the group's totals only.
+type GroupAdminDay struct {
+	Date  string        `json:"date"`
+	Total UsageMeasures `json:"total"`
 }
 
 // GroupAdminGroup is the group with its limits, the ceiling of own limits.

@@ -47,7 +47,7 @@ func (s *Store) GroupKeySettings(ctx context.Context, groupID string) (map[strin
 			return err
 		}
 		rows, err = tx.QueryContext(ctx, `SELECT o.api_key_id,o.limit_type,o.limit_window,o.model_filter,o.max_value
- FROM api_key_limit_overrides o JOIN api_keys k ON k.id=o.api_key_id
+ FROM api_key_limit_overrides o JOIN api_keys k ON k.id=o.api_key_id AND k.group_id=o.group_id
  WHERE k.deleted_at IS NULL AND k.group_id=? ORDER BY o.api_key_id,o.limit_type,o.limit_window,o.model_filter`, groupID)
 		if err != nil {
 			return err

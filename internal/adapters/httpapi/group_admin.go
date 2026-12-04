@@ -58,7 +58,12 @@ func (s *Server) registerGroupAdminRoutes(mux *http.ServeMux, auth *application.
 				return
 			}
 			summary, err := service.Summary(r.Context(), key, params)
-			if err != nil {
+			switch {
+			case errors.Is(err, domain.ErrInvalid):
+				// The period is validated like the key page's (R5).
+				s.failKeyPage(w, err, "invalid_report_date_range")
+				return
+			case err != nil:
 				s.failKeyUsageReport(w, err)
 				return
 			}

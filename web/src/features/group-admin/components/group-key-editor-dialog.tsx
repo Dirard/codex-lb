@@ -100,7 +100,9 @@ export function GroupKeyEditorDialog({ apiKey, groupLimits, models, onClose, onC
   const [error, setError] = useState<string | null>(null);
   const ceiling = useMemo(() => ruleDrafts(groupLimits), [groupLimits]);
   const initialLimits = useMemo(() => ruleDrafts(apiKey?.limitOverrides ?? []), [apiKey]);
-  const aboveGroup = rulesAboveCeiling(draft.limits, ceiling).length > 0;
+  // Only a new or raised own rule must stay within the group; a stored rule
+  // above a group rule lowered since is capped and can be kept (R14).
+  const aboveGroup = rulesAboveCeiling(draft.limits, ceiling, initialLimits).length > 0;
   const busy = create.isPending || update.isPending;
   const change = (patch: Partial<Draft>) => setDraft((current) => ({ ...current, ...patch }));
 
@@ -210,6 +212,7 @@ export function GroupKeyEditorDialog({ apiKey, groupLimits, models, onClose, onC
                 label={t("apiKeys.ownLimits.title")}
                 rules={draft.limits}
                 ceiling={ceiling}
+                stored={initialLimits}
                 modelOptions={models}
                 onChange={(limits) => change({ limits })}
               />

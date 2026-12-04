@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"reflect"
 	"strings"
 	"time"
 
@@ -18,7 +19,7 @@ const keyColumns = `id,name,key_hash,key_prefix,group_id,allowed_models,apply_to
  traffic_class,transport_policy_override,usage_sections,account_assignment_scope_enabled,
  source_assignment_scope_enabled,expires_at,is_active,created_at,last_used_at,
  request_pool_rpm,request_pool_max_wait_seconds,parent_key_id,fork_created_by,fork_updated_by,fork_updated_at,
- group_admin`
+ ` + groupAdminColumn
 
 func encodeList(values []string) (any, error) {
 	if values == nil {
@@ -100,6 +101,103 @@ func scanKey(row scanner) (domain.APIKey, error) {
 }
 
 func (s *Store) SaveAPIKey(ctx context.Context, k domain.APIKey, now time.Time) error {
+	return s.saveAPIKey(ctx, k, now, nil)
+}
+
+// SaveGroupKey is a group administrator's write of an existing key of its
+// group (specs/group-admin-keys.md R10). In the write transaction the key
+// must still be a plain key of groupID, or the write answers
+// domain.ErrKeyNotInGroup or domain.ErrKeyProtected. Its settings must also
+// still be prior's, the stored copy the change was applied to, or the write
+// answers ErrConflict. A stale copy therefore never undoes a concurrent
+// administrator change such as a move, the group-admin flag or a new secret.
+func (s *Store) SaveGroupKey(ctx context.Context, groupID string, prior, k domain.APIKey, now time.Time) error {
+	if groupID == "" || k.ID == "" || k.ID != prior.ID || k.GroupID == nil || *k.GroupID != groupID {
+		return domain.ErrKeyNotInGroup
+	}
+	return s.saveAPIKey(ctx, k, now, func(ctx context.Context, tx *sql.Tx) error {
+		current, err := editableGroupKeyTx(ctx, tx, groupID, k.ID)
+		if err != nil {
+			return err
+		}
+		if current.AssignedAccountIDs, err = keyAssignments(ctx, tx, "api_key_accounts", k.ID); err != nil {
+			return err
+		}
+		if current.AssignedSourceIDs, err = keyAssignments(ctx, tx, "api_key_sources", k.ID); err != nil {
+			return err
+		}
+		if current.LimitOverrides, err = ownLimits(ctx, tx, k.ID); err != nil {
+			return err
+		}
+		if !sameKeySettings(current, prior) {
+			return ErrConflict
+		}
+		return nil
+	})
+}
+
+// DeleteGroupKey is a group administrator's delete (R9, R10): in one write
+// transaction the key must still be a plain key of groupID; it then goes
+// with its forks, as DeleteAPIKey.
+func (s *Store) DeleteGroupKey(ctx context.Context, groupID, id string) error {
+	if groupID == "" || id == "" || domain.IsInternalKey(id) {
+		return domain.ErrKeyNotInGroup
+	}
+	deletedAt := time.Now().UTC().UnixMilli()
+	return s.write(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		if _, err := editableGroupKeyTx(ctx, tx, groupID, id); err != nil {
+			return err
+		}
+		_, err := tx.ExecContext(ctx, `UPDATE api_keys SET is_active=0,deleted_at=?
+ WHERE (id=? OR parent_key_id=?) AND deleted_at IS NULL`, deletedAt, id, id)
+		return err
+	})
+}
+
+// editableGroupKeyTx reads a key in the write transaction and checks that a
+// group administrator of groupID may change it (R10): a non-deleted key of
+// the group that is neither a fork nor a group administrator.
+func editableGroupKeyTx(ctx context.Context, tx *sql.Tx, groupID, id string) (domain.APIKey, error) {
+	key, err := scanKey(tx.QueryRowContext(ctx, "SELECT "+keyColumns+" FROM api_keys WHERE id=? AND deleted_at IS NULL", id))
+	if errors.Is(err, sql.ErrNoRows) {
+		return domain.APIKey{}, domain.ErrKeyNotInGroup
+	}
+	if err != nil {
+		return domain.APIKey{}, err
+	}
+	if key.Fork != nil {
+		var parentGroup sql.NullString
+		err := tx.QueryRowContext(ctx, "SELECT group_id FROM api_keys WHERE id=? AND deleted_at IS NULL", key.Fork.ParentID).Scan(&parentGroup)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return domain.APIKey{}, err
+		}
+		if parentGroup.Valid && parentGroup.String == groupID {
+			return domain.APIKey{}, domain.ErrKeyProtected
+		}
+		return domain.APIKey{}, domain.ErrKeyNotInGroup
+	}
+	if key.GroupID == nil || *key.GroupID != groupID {
+		return domain.APIKey{}, domain.ErrKeyNotInGroup
+	}
+	if key.GroupAdmin {
+		return domain.APIKey{}, domain.ErrKeyProtected
+	}
+	return key, nil
+}
+
+// sameKeySettings compares two stored copies of a key as an editor writes
+// them back: every setting, the secret, the group role, the assignments and
+// the own limits, but not the last use or the limit counters, which serving
+// changes all the time.
+func sameKeySettings(a, b domain.APIKey) bool {
+	a.LastUsedAt, b.LastUsedAt = nil, nil
+	a.Limits, b.Limits = nil, nil
+	return reflect.DeepEqual(a, b)
+}
+
+// saveAPIKey validates and upserts a key; precondition, when set, runs first
+// in the write transaction and refuses the write with its error.
+func (s *Store) saveAPIKey(ctx context.Context, k domain.APIKey, now time.Time, precondition func(context.Context, *sql.Tx) error) error {
 	if domain.IsInternalKey(k.ID) {
 		return ErrInvalid
 	}
@@ -156,13 +254,32 @@ func (s *Store) SaveAPIKey(ctx context.Context, k domain.APIKey, now time.Time) 
 	if len(k.LimitOverrides) != 0 && k.GroupID == nil {
 		return domain.ErrOwnLimitsUngrouped
 	}
+	// The role is stored with the group it was granted for (schemaV56).
+	var groupAdminGroup any
+	if k.GroupAdmin {
+		groupAdminGroup = *k.GroupID
+	}
 	return s.write(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		if precondition != nil {
+			if err := precondition(ctx, tx); err != nil {
+				return err
+			}
+		}
 		var priorGroup, priorParent sql.NullString
 		err := tx.QueryRowContext(ctx, "SELECT group_id,parent_key_id FROM api_keys WHERE id=? AND deleted_at IS NULL", k.ID).Scan(&priorGroup, &priorParent)
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return err
 		}
 		inserting := errors.Is(err, sql.ErrNoRows)
+		// The own rules stored for the key's unchanged group: a save may keep
+		// them although the group was lowered below them since (R14).
+		var priorOwn []domain.LimitRule
+		sameGroup := !inserting && k.GroupID != nil && priorGroup.Valid && priorGroup.String == *k.GroupID
+		if sameGroup {
+			if priorOwn, err = ownLimits(ctx, tx, k.ID); err != nil {
+				return err
+			}
+		}
 		// No key changes its parent, becomes a fork or stops being one.
 		if !inserting && (priorParent.Valid != (k.Fork != nil) || k.Fork != nil && priorParent.String != k.Fork.ParentID) {
 			return fmt.Errorf("API key parent cannot change: %w", ErrInvalid)
@@ -193,7 +310,7 @@ func (s *Store) SaveAPIKey(ctx context.Context, k domain.APIKey, now time.Time) 
  transport_policy_override,usage_sections,account_assignment_scope_enabled,
  source_assignment_scope_enabled,expires_at,is_active,created_at,last_used_at,
  request_pool_rpm,request_pool_max_wait_seconds,parent_key_id,fork_created_by,fork_updated_by,fork_updated_at,
- group_admin
+ group_admin_group_id
 ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET
  name=excluded.name,key_hash=excluded.key_hash,key_prefix=excluded.key_prefix,group_id=excluded.group_id,
  allowed_models=excluded.allowed_models,apply_to_codex_model=excluded.apply_to_codex_model,
@@ -206,14 +323,14 @@ func (s *Store) SaveAPIKey(ctx context.Context, k domain.APIKey, now time.Time) 
  expires_at=excluded.expires_at,is_active=excluded.is_active,last_used_at=excluded.last_used_at,
  request_pool_rpm=excluded.request_pool_rpm,request_pool_max_wait_seconds=excluded.request_pool_max_wait_seconds,
  fork_updated_by=excluded.fork_updated_by,fork_updated_at=excluded.fork_updated_at,
- group_admin=excluded.group_admin
+ group_admin_group_id=excluded.group_admin_group_id
  WHERE api_keys.deleted_at IS NULL`, k.ID, k.Name, k.KeyHash, k.KeyPrefix, nullableString(k.GroupID),
 			allowed, boolInt(k.ApplyToCodexModel), nullableString(k.EnforcedModel), efforts,
 			nullableString(k.EnforcedReasoningEffort), nullableString(k.EnforcedServiceTier), k.TrafficClass,
 			nullableString(k.TransportPolicyOverride), k.UsageSections,
 			boolInt(k.AccountAssignmentScopeEnabled), boolInt(k.SourceAssignmentScopeEnabled),
 			optionalMillis(k.ExpiresAt), boolInt(k.IsActive), millis(k.CreatedAt), optionalMillis(k.LastUsedAt),
-			poolRPM, poolWait, parentID, forkCreatedBy, forkUpdatedBy, forkUpdatedAt, boolInt(k.GroupAdmin))
+			poolRPM, poolWait, parentID, forkCreatedBy, forkUpdatedBy, forkUpdatedAt, groupAdminGroup)
 		if err != nil {
 			return err
 		}
@@ -240,16 +357,22 @@ func (s *Store) SaveAPIKey(ctx context.Context, k domain.APIKey, now time.Time) 
 			if err != nil {
 				return err
 			}
-			if err := domain.CheckOwnLimits(rules, k.LimitOverrides); err != nil {
-				return err
+			// In the same group only a new or raised own rule meets the
+			// ceiling; a new group checks every rule (R13, R14).
+			check := domain.CheckOwnLimits(rules, k.LimitOverrides)
+			if sameGroup {
+				check = domain.CheckOwnLimitsChange(rules, priorOwn, k.LimitOverrides)
 			}
-			if err := replaceOwnLimitsTx(ctx, tx, k.ID, k.LimitOverrides); err != nil {
+			if check != nil {
+				return check
+			}
+			if err := replaceOwnLimitsTx(ctx, tx, k.ID, *k.GroupID, k.LimitOverrides); err != nil {
 				return err
 			}
 			return syncKeyLimitsTx(ctx, tx, k.ID, domain.EffectiveKeyRules(rules, k.LimitOverrides), now)
 		}
 		// Own limits are relative to a group; an ungrouped key has none.
-		if err := replaceOwnLimitsTx(ctx, tx, k.ID, nil); err != nil {
+		if err := replaceOwnLimitsTx(ctx, tx, k.ID, "", nil); err != nil {
 			return err
 		}
 		if priorGroup.Valid { // Leaving a group keeps its last effective per-key limits.
@@ -372,10 +495,13 @@ type queryer interface {
 	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
 }
 
-// ownLimits reads a grouped key's own rules (R13) in rule order.
+// ownLimits reads a grouped key's own rules (R13) in rule order: only those
+// stored for the key's current group, so rules left behind by a move that
+// did not clear them never apply to another group (R2).
 func ownLimits(ctx context.Context, db queryer, keyID string) ([]domain.LimitRule, error) {
-	rows, err := db.QueryContext(ctx, `SELECT limit_type,limit_window,model_filter,max_value FROM api_key_limit_overrides
- WHERE api_key_id=? ORDER BY limit_type,limit_window,model_filter`, keyID)
+	rows, err := db.QueryContext(ctx, `SELECT o.limit_type,o.limit_window,o.model_filter,o.max_value
+ FROM api_key_limit_overrides o JOIN api_keys k ON k.id=o.api_key_id AND k.group_id=o.group_id
+ WHERE o.api_key_id=? ORDER BY o.limit_type,o.limit_window,o.model_filter`, keyID)
 	if err != nil {
 		return nil, err
 	}
@@ -393,14 +519,15 @@ func ownLimits(ctx context.Context, db queryer, keyID string) ([]domain.LimitRul
 	return rules, rows.Err()
 }
 
-// replaceOwnLimitsTx stores a key's own rules, replacing the previous ones.
-func replaceOwnLimitsTx(ctx context.Context, tx *sql.Tx, keyID string, rules []domain.LimitRule) error {
+// replaceOwnLimitsTx stores a key's own rules for groupID, replacing the
+// previous ones; no rules clears them.
+func replaceOwnLimitsTx(ctx context.Context, tx *sql.Tx, keyID, groupID string, rules []domain.LimitRule) error {
 	if _, err := tx.ExecContext(ctx, "DELETE FROM api_key_limit_overrides WHERE api_key_id=?", keyID); err != nil {
 		return err
 	}
 	for _, rule := range rules {
-		if _, err := tx.ExecContext(ctx, `INSERT INTO api_key_limit_overrides(api_key_id,limit_type,limit_window,model_filter,max_value)
- VALUES(?,?,?,?,?)`, keyID, rule.Type, rule.Window, modelFilter(rule.ModelFilter), rule.MaxValue); err != nil {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO api_key_limit_overrides(api_key_id,group_id,limit_type,limit_window,model_filter,max_value)
+ VALUES(?,?,?,?,?,?)`, keyID, groupID, rule.Type, rule.Window, modelFilter(rule.ModelFilter), rule.MaxValue); err != nil {
 			return err
 		}
 	}
@@ -408,7 +535,12 @@ func replaceOwnLimitsTx(ctx context.Context, tx *sql.Tx, keyID string, rules []d
 }
 
 func (s *Store) keyAssignments(ctx context.Context, table, id string) ([]string, error) {
-	rows, err := s.readDB.QueryContext(ctx, "SELECT account_id FROM "+table+" WHERE api_key_id=? ORDER BY account_id", id)
+	return keyAssignments(ctx, s.readDB, table, id)
+}
+
+// keyAssignments reads a key's assigned accounts or sources in id order.
+func keyAssignments(ctx context.Context, db queryer, table, id string) ([]string, error) {
+	rows, err := db.QueryContext(ctx, "SELECT account_id FROM "+table+" WHERE api_key_id=? ORDER BY account_id", id)
 	if err != nil {
 		return nil, err
 	}

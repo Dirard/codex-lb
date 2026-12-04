@@ -11,6 +11,7 @@ import {
   createGroupAdminSummary,
   createGroupKeyPage,
   createUsageMeasures,
+  GROUP_WEEKLY_COST,
 } from "@/test/mocks/group-admin-factories";
 import { createOwnerKeyPage } from "@/test/mocks/key-page-factories";
 import { renderWithProviders } from "@/test/utils";
@@ -318,6 +319,52 @@ describe("group dashboard", () => {
     const patches = calls.filter((call) => call.method === "PATCH");
     expect(patches.map((call) => call.path)).toEqual(["/api/key-reports/group/keys/key_bob", "/api/key-reports/group/keys/key_bob"]);
     expect(patches.map((call) => call.body)).toEqual([{ name: "Bobby" }, { name: "Bobby" }]);
+  });
+
+  it("saves a key whose stored own limit is above a group limit lowered since, but not a raised one (R14)", async () => {
+    const keys = groupKeys().map((key) =>
+      key.id === "key_bob" ? { ...key, limitOverrides: [{ ...GROUP_WEEKLY_COST, maxValue: 80_000_000 }] } : key,
+    );
+    const calls = mockGroupPortal({
+      summary: () => response(createGroupAdminSummary(keys)),
+      write: (method) => (method === "PATCH" ? response({ id: "key_bob" }) : refusal(500, "server_error")),
+    });
+    const user = await openDashboard();
+    await user.click(within(row("Bob")).getByRole("button", { name: "Actions for Bob" }));
+    await user.click(await screen.findByRole("menuitem", { name: "Edit" }));
+    const dialog = await screen.findByRole("dialog", { name: "Edit Bob" });
+    const cost = within(dialog).getByLabelText("Weekly cost limit ($)");
+    expect(cost).toHaveValue(80);
+    expect(within(dialog).getByText("Group limit: $50.00")).toBeInTheDocument();
+    const save = within(dialog).getByRole("button", { name: "Save" });
+    expect(save).toBeEnabled();
+
+    await user.clear(cost);
+    await user.type(cost, "90");
+    expect(within(dialog).getByText("Above the group's limit of $50.00")).toBeInTheDocument();
+    expect(save).toBeDisabled();
+    await user.clear(cost);
+    await user.type(cost, "80");
+    const name = within(dialog).getByLabelText("Name");
+    await user.clear(name);
+    await user.type(name, "Bobby");
+    await user.click(save);
+
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Edit Bob" })).not.toBeInTheDocument());
+    expect(calls.filter((call) => call.method === "PATCH").map((call) => call.body)).toEqual([{ name: "Bobby" }]);
+  });
+
+  it("shows the group's current name from the summary after a rename", async () => {
+    const renamed = createGroupAdminSummary(groupKeys());
+    renamed.group = { ...renamed.group, name: "Team B" };
+    mockGroupPortal({ summary: () => response(renamed) });
+    const user = userEvent.setup();
+    openPage();
+    expect(await screen.findByRole("heading", { name: "Team B" })).toBeInTheDocument();
+    await user.click(screen.getByRole("tab", { name: "Accounts" }));
+    await screen.findAllByTestId("group-account-row");
+    expect(screen.getByRole("heading", { name: "Team B" })).toBeInTheDocument();
+    expect(screen.queryByRole("heading", { name: "Team A" })).not.toBeInTheDocument();
   });
 
   it("regenerates a key after confirmation and shows the new secret once", async () => {

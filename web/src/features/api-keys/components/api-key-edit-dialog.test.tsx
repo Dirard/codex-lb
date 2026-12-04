@@ -811,7 +811,9 @@ describe("ApiKeyEditDialog group administrator and own limits (R17)", () => {
       groupId: "group_1",
       fork: { parentId: "key_parent", parentName: "Parent", createdBy: "owner", updatedBy: "owner", updatedAt: new Date().toISOString() },
     }));
-    expect(await screen.findByText("Own limits")).toBeInTheDocument();
+    // A fork's limits are bound to its parent: no own limits either.
+    expect(await screen.findByText("Accounts and limits are managed by the selected group.")).toBeInTheDocument();
+    expect(screen.queryByText("Own limits")).not.toBeInTheDocument();
     expect(screen.queryByRole("switch", { name: "Group admin" })).not.toBeInTheDocument();
   });
 
@@ -836,6 +838,39 @@ describe("ApiKeyEditDialog group administrator and own limits (R17)", () => {
     const payload = onSubmit.mock.calls[0][0];
     expect(payload.groupId).toBe("group_2");
     expect("groupAdmin" in payload).toBe(false);
+    expect("limitOverrides" in payload).toBe(false);
+  });
+
+  it("keeps Save for a stored own limit above a group limit lowered since, and blocks raising it (R14)", async () => {
+    const user = userEvent.setup();
+    mockGroupsWithLimits();
+    const onSubmit = renderDialog(createApiKey({
+      groupId: "group_1",
+      limitOverrides: [{ ...weeklyCost, maxValue: 80_000_000 }],
+    }));
+
+    const cost = await screen.findByLabelText("Weekly cost limit ($)");
+    expect(cost).toHaveValue(80);
+    expect(screen.getByText("Group limit: $50.00")).toBeInTheDocument();
+    expect(screen.queryByText("Above the group's limit of $50.00")).not.toBeInTheDocument();
+    const nameInput = screen.getByLabelText("Name");
+    await user.clear(nameInput);
+    await user.type(nameInput, "Renamed");
+    const save = screen.getByRole("button", { name: "Save" });
+    expect(save).toBeEnabled();
+
+    await user.clear(cost);
+    await user.type(cost, "90");
+    expect(screen.getByText("Above the group's limit of $50.00")).toBeInTheDocument();
+    expect(save).toBeDisabled();
+    await user.clear(cost);
+    await user.type(cost, "80");
+    expect(save).toBeEnabled();
+    await user.click(save);
+
+    await waitFor(() => expect(onSubmit).toHaveBeenCalledTimes(1));
+    const payload = onSubmit.mock.calls[0][0];
+    expect(payload.name).toBe("Renamed");
     expect("limitOverrides" in payload).toBe(false);
   });
 

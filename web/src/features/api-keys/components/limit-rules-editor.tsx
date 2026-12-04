@@ -6,7 +6,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
 import { LimitRuleCard } from "@/features/api-keys/components/limit-rule-card";
-import { ceilingRuleOf, formatKeyLimitValue } from "@/features/api-keys/components/limit-rules-utils";
+import { ceilingRuleOf, formatKeyLimitValue, isKeptAboveCeiling } from "@/features/api-keys/components/limit-rules-utils";
 import type { LimitRuleCreate } from "@/features/api-keys/schemas";
 import { limitTemplateLabel } from "@/features/groups/groups-format";
 import { cn } from "@/lib/utils";
@@ -19,6 +19,11 @@ export type LimitRulesEditorProps = {
   onChange: (rules: LimitRuleCreate[]) => void;
   /** The group's rules when the rules are a grouped key's own limits (R13). */
   ceiling?: readonly CeilingRule[];
+  /**
+   * The key's stored own rules in this group: one kept or lowered stays
+   * allowed above a group rule lowered since (R14).
+   */
+  stored?: readonly CeilingRule[];
   /** Model ids of the model filter instead of the administrator's model catalog. */
   modelOptions?: string[];
   label?: string;
@@ -37,13 +42,24 @@ function basicRule(limitType: "total_tokens" | "cost_usd"): LimitRuleCreate {
   return { limitType, limitWindow: "weekly", maxValue: 0, modelFilter: null };
 }
 
-/** The group's maximum for a rule, and an error when the rule exceeds it. */
-function CeilingHint({ rule, ceiling }: { rule: LimitRuleCreate; ceiling?: readonly CeilingRule[] }) {
+/**
+ * The group's maximum for a rule, and an error when a new or raised rule
+ * exceeds it; a stored rule above a lowered group rule is capped, not refused.
+ */
+function CeilingHint({
+  rule,
+  ceiling,
+  stored = [],
+}: {
+  rule: LimitRuleCreate;
+  ceiling?: readonly CeilingRule[];
+  stored?: readonly CeilingRule[];
+}) {
   const { t } = useTranslation();
   const cap = ceiling ? ceilingRuleOf(rule, ceiling) : undefined;
   if (!cap) return null;
   const value = formatKeyLimitValue(cap.maxValue, cap.limitType);
-  const above = rule.maxValue > cap.maxValue;
+  const above = rule.maxValue > cap.maxValue && !isKeptAboveCeiling(rule, stored);
   return (
     <p role={above ? "alert" : undefined} className={cn("text-[11px]", above ? "text-destructive" : "text-muted-foreground")}>
       {above ? t("apiKeys.ownLimits.aboveGroup", { value }) : t("apiKeys.ownLimits.groupCeiling", { value })}
@@ -51,7 +67,7 @@ function CeilingHint({ rule, ceiling }: { rule: LimitRuleCreate; ceiling?: reado
   );
 }
 
-export function LimitRulesEditor({ rules, onChange, ceiling, modelOptions, label }: LimitRulesEditorProps) {
+export function LimitRulesEditor({ rules, onChange, ceiling, stored, modelOptions, label }: LimitRulesEditorProps) {
   const { t } = useTranslation();
   const [ruleKeys, setRuleKeys] = useState(() =>
     rules.map((_, index) => `limit-rule-${index}`),
@@ -165,7 +181,7 @@ export function LimitRulesEditor({ rules, onChange, ceiling, modelOptions, label
               onChange={(e) => handleBasicTokenChange(e.target.value)}
               placeholder={t("apiKeys.limitRules.noLimit")}
             />
-            <CeilingHint rule={weeklyTokenRule ?? basicRule("total_tokens")} ceiling={ceiling} />
+            <CeilingHint rule={weeklyTokenRule ?? basicRule("total_tokens")} ceiling={ceiling} stored={stored} />
           </div>
           <div>
             <label htmlFor="weekly-cost-limit" className="text-xs text-muted-foreground">{t("apiKeys.limitRules.weeklyCostLimit")}</label>
@@ -182,7 +198,7 @@ export function LimitRulesEditor({ rules, onChange, ceiling, modelOptions, label
               onChange={(e) => handleBasicCostChange(e.target.value)}
               placeholder={t("apiKeys.limitRules.noLimit")}
             />
-            <CeilingHint rule={weeklyCostRule ?? basicRule("cost_usd")} ceiling={ceiling} />
+            <CeilingHint rule={weeklyCostRule ?? basicRule("cost_usd")} ceiling={ceiling} stored={stored} />
           </div>
         </div>
       ) : (
@@ -195,7 +211,7 @@ export function LimitRulesEditor({ rules, onChange, ceiling, modelOptions, label
                 onChange={(updated) => updateRule(index, updated)}
                 onRemove={() => removeRule(index)}
               />
-              <CeilingHint rule={rule} ceiling={ceiling} />
+              <CeilingHint rule={rule} ceiling={ceiling} stored={stored} />
             </div>
           ))}
           <Button

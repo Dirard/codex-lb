@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"codex-lb/internal/adapters/sqlite"
 	"codex-lb/internal/domain"
 )
 
@@ -295,5 +296,211 @@ func TestGroupAdminManagesPlainKeys(t *testing.T) {
 	}
 	if _, err := f.store.GetStoredAPIKey(ctx, "c"); err == nil {
 		t.Fatal("deleted key still stored")
+	}
+}
+
+// interceptedStore runs before once, right after the next stored-key read:
+// an administrator change that lands between a group administrator's check
+// and its write.
+type interceptedStore struct {
+	*sqlite.Store
+	before func()
+}
+
+func (s *interceptedStore) GetStoredAPIKey(ctx context.Context, id string) (domain.APIKey, error) {
+	key, err := s.Store.GetStoredAPIKey(ctx, id)
+	if before := s.before; before != nil {
+		s.before = nil
+		before()
+	}
+	return key, err
+}
+
+// A group administrator's write that races an administrator's move, flag or
+// new secret is refused in the write transaction and never undoes it (R10).
+func TestGroupAdminWritesNeverUndoAConcurrentAdministratorChange(t *testing.T) {
+	type change struct{ method, path, body string }
+	for _, tc := range []struct {
+		name   string
+		admin  change
+		write  change
+		status int
+		code   string
+	}{
+		{"move then change", change{"PATCH", "/api/api-keys/c", `{"groupId":"grp-b"}`}, change{"PATCH", "/api/key-reports/group/keys/c", `{"name":"x"}`}, 404, "key_not_found"},
+		{"move then delete", change{"PATCH", "/api/api-keys/c", `{"groupId":"grp-b"}`}, change{"DELETE", "/api/key-reports/group/keys/c", ""}, 404, "key_not_found"},
+		{"flag then change", change{"PATCH", "/api/api-keys/c", `{"groupAdmin":true}`}, change{"PATCH", "/api/key-reports/group/keys/c", `{"name":"x"}`}, 403, "key_protected"},
+		{"flag then delete", change{"PATCH", "/api/api-keys/c", `{"groupAdmin":true}`}, change{"DELETE", "/api/key-reports/group/keys/c", ""}, 403, "key_protected"},
+		{"new secret then change", change{"POST", "/api/api-keys/c/regenerate", ""}, change{"PATCH", "/api/key-reports/group/keys/c", `{"name":"x"}`}, 409, "conflict"},
+		{"new secret then new secret", change{"POST", "/api/api-keys/c/regenerate", ""}, change{"POST", "/api/key-reports/group/keys/c/regenerate", ""}, 409, "conflict"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newGroupAdminFixture(t)
+			f.markGroupAdmin(t, "a")
+			store := &interceptedStore{Store: f.store}
+			handler := New(store, f.server.cipher, Config{BootstrapToken: "synthetic-bootstrap-token-0123456789abcdef"}, nil).Handler(nil, nil)
+			cookie := ownerLogin(t, handler, "synthetic-a")
+			var adminChange string
+			store.before = func() {
+				got := f.call(tc.admin.method, tc.admin.path, tc.admin.body, f.admin)
+				if got.Code != 200 {
+					t.Errorf("administrator change %d %s", got.Code, got.Body.String())
+				}
+				var secret struct {
+					Key string `json:"key"`
+				}
+				_ = json.Unmarshal(got.Body.Bytes(), &secret)
+				adminChange = secret.Key
+			}
+			r := httptest.NewRequest(tc.write.method, "http://localhost"+tc.write.path, strings.NewReader(tc.write.body))
+			r.RemoteAddr = "127.0.0.1:1234"
+			r.Header.Set("Content-Type", "application/json")
+			r.AddCookie(cookie)
+			got := serve(handler, r)
+			if got.Code != tc.status || !strings.Contains(got.Body.String(), tc.code) {
+				t.Fatalf("group admin write %d %s", got.Code, got.Body.String())
+			}
+			key, err := f.store.GetStoredAPIKey(context.Background(), "c")
+			if err != nil || key.Name != "Key c" {
+				t.Fatalf("the key was deleted or renamed: %+v %v", key, err)
+			}
+			switch {
+			case strings.Contains(tc.admin.body, "groupId"):
+				if key.GroupID == nil || *key.GroupID != "grp-b" {
+					t.Fatalf("the move was undone: %+v", key)
+				}
+			case strings.Contains(tc.admin.body, "groupAdmin"):
+				if !key.GroupAdmin {
+					t.Fatalf("the flag was undone: %+v", key)
+				}
+			default:
+				if adminChange == "" || key.KeyHash != domain.APIKeyHash(adminChange) {
+					t.Fatalf("the administrator's new secret was undone")
+				}
+				if login := reportSessionRequest(f.handler, "POST", "/api/key-reports/session", "synthetic-c", nil); login.Code == 200 {
+					t.Fatal("the old secret signs in again")
+				}
+			}
+		})
+	}
+}
+
+// After the administrator lowers a group rule below a key's own rule, the
+// key can still be disabled, rotated and renamed by both administrators; only
+// raising the own rule is refused (R13, R14).
+func TestKeySavesAfterTheGroupIsLoweredBelowAnOwnRule(t *testing.T) {
+	f := newGroupAdminFixture(t)
+	f.markGroupAdmin(t, "a")
+	cookie := ownerLogin(t, f.handler, "synthetic-a")
+	if got := f.call("PATCH", "/api/api-keys/c", `{"limitOverrides":[{"limitType":"cost_usd","limitWindow":"daily","maxValue":10000000}]}`, f.admin); got.Code != 200 {
+		t.Fatalf("own limit %d %s", got.Code, got.Body.String())
+	}
+	lowered := `{"name":"Team A","accountIds":["acct-shared"],"limits":[{"limitType":"cost_usd","limitWindow":"daily","maxValue":5000000}]}`
+	if got := f.call("PUT", "/api/account-groups/grp-a", lowered, f.admin); got.Code != 200 {
+		t.Fatalf("lower the group %d %s", got.Code, got.Body.String())
+	}
+	for _, write := range []struct{ method, path, body string }{
+		{"PATCH", "/api/key-reports/group/keys/c", `{"isActive":false}`},
+		{"POST", "/api/key-reports/group/keys/c/regenerate", ""},
+		{"PATCH", "/api/api-keys/c", `{"name":"Key c renamed","isActive":true}`},
+		{"POST", "/api/api-keys/c/regenerate", ""},
+	} {
+		session := cookie
+		if strings.HasPrefix(write.path, "/api/api-keys/") {
+			session = f.admin
+		}
+		if got := f.call(write.method, write.path, write.body, session); got.Code != 200 {
+			t.Fatalf("%s %s: %d %s", write.method, write.path, got.Code, got.Body.String())
+		}
+	}
+	key, err := f.store.GetStoredAPIKey(context.Background(), "c")
+	if err != nil || len(key.LimitOverrides) != 1 || key.LimitOverrides[0].MaxValue != 10_000_000 ||
+		len(key.Limits) != 1 || key.Limits[0].MaxValue != 5_000_000 || key.Name != "Key c renamed" || !key.IsActive {
+		t.Fatalf("key after the saves %+v %v", key, err)
+	}
+	raised := `{"limitOverrides":[{"limitType":"cost_usd","limitWindow":"daily","maxValue":11000000}]}`
+	for _, write := range []struct {
+		path   string
+		cookie *http.Cookie
+	}{{"/api/key-reports/group/keys/c", cookie}, {"/api/api-keys/c", f.admin}} {
+		if got := f.call("PATCH", write.path, raised, write.cookie); got.Code != 400 || !strings.Contains(got.Body.String(), "limit_above_group") {
+			t.Fatalf("raised own limit on %s: %d %s", write.path, got.Code, got.Body.String())
+		}
+	}
+}
+
+// Older code moves a key by changing its group alone (a rollback past the
+// additive migration 56). The role and own limits stay with the group they
+// were granted for: the key no longer administers any group and still saves
+// (R2, R3).
+func TestGroupRoleEndsWhenOlderCodeMovesTheKey(t *testing.T) {
+	f := newGroupAdminFixture(t)
+	f.markGroupAdmin(t, "a")
+	if got := f.call("PATCH", "/api/api-keys/a", `{"limitOverrides":[{"limitType":"cost_usd","limitWindow":"daily","maxValue":10000000}]}`, f.admin); got.Code != 200 {
+		t.Fatalf("own limit %d %s", got.Code, got.Body.String())
+	}
+	cookie := ownerLogin(t, f.handler, "synthetic-a")
+	if state := sessionState(t, f, cookie); state.Role != "group_admin" {
+		t.Fatalf("state before the move %+v", state)
+	}
+	// What go-v1.20 MoveAPIKeyToGroup writes, unaware of the role.
+	if _, err := f.raw.Exec(`UPDATE api_keys SET group_id='grp-b',account_assignment_scope_enabled=1 WHERE id='a'`); err != nil {
+		t.Fatal(err)
+	}
+	if state := sessionState(t, f, cookie); state.Role != "owner" || state.Group != nil {
+		t.Fatalf("state after the move %+v", state)
+	}
+	for _, path := range []string{"/api/key-reports/group", "/api/key-reports/group/accounts", "/api/key-reports/group/keys/d/page"} {
+		if got := f.call("GET", path, "", cookie); got.Code != 403 || !strings.Contains(got.Body.String(), "group_admin_required") {
+			t.Fatalf("%s after the move: %d %s", path, got.Code, got.Body.String())
+		}
+	}
+	read := f.call("GET", "/api/api-keys/a", "", f.admin)
+	if read.Code != 200 || !strings.Contains(read.Body.String(), `"groupAdmin":false`) || !strings.Contains(read.Body.String(), `"limitOverrides":[]`) {
+		t.Fatalf("moved key %d %s", read.Code, read.Body.String())
+	}
+	if _, err := f.raw.Exec(`UPDATE api_keys SET group_id=NULL WHERE id='a'`); err != nil {
+		t.Fatal(err)
+	}
+	for _, write := range []struct{ method, path, body string }{
+		{"PATCH", "/api/api-keys/a", `{"name":"Key a renamed"}`},
+		{"POST", "/api/api-keys/a/regenerate", ""},
+	} {
+		if got := f.call(write.method, write.path, write.body, f.admin); got.Code != 200 {
+			t.Fatalf("%s %s on the ungrouped key: %d %s", write.method, write.path, got.Code, got.Body.String())
+		}
+	}
+}
+
+// The summary takes the key page's period: the same ranges open both, and
+// its days carry totals only (R5).
+func TestGroupSummaryPeriodIsTheKeyPagePeriod(t *testing.T) {
+	f := newGroupAdminFixture(t)
+	f.markGroupAdmin(t, "a")
+	cookie := ownerLogin(t, f.handler, "synthetic-a")
+	end := time.Now().UTC()
+	period := func(days int) string {
+		return fmt.Sprintf("?start_date=%s&end_date=%s&timezone=UTC", end.AddDate(0, 0, 1-days).Format(time.DateOnly), end.Format(time.DateOnly))
+	}
+	for _, path := range []string{"/api/key-reports/group", "/api/key-reports/group/keys/c/page"} {
+		if got := f.call("GET", path+period(730), "", cookie); got.Code != 200 {
+			t.Fatalf("%s 730 days: %d %s", path, got.Code, got.Body.String())
+		}
+		got := f.call("GET", path+period(731), "", cookie)
+		if got.Code != 400 || !strings.Contains(got.Body.String(), "invalid_report_date_range") || !strings.Contains(got.Body.String(), "Invalid key page parameters") {
+			t.Fatalf("%s 731 days: %d %s", path, got.Code, got.Body.String())
+		}
+	}
+	got := f.call("GET", "/api/key-reports/group?timezone=UTC", "", cookie)
+	var summary struct {
+		Daily []map[string]json.RawMessage `json:"daily"`
+	}
+	if got.Code != 200 || json.Unmarshal(got.Body.Bytes(), &summary) != nil || len(summary.Daily) != 7 {
+		t.Fatalf("summary %d %s", got.Code, got.Body.String())
+	}
+	for _, day := range summary.Daily {
+		if _, ok := day["series"]; ok || len(day) != 2 || day["date"] == nil || day["total"] == nil {
+			t.Fatalf("summary day %v", day)
+		}
 	}
 }

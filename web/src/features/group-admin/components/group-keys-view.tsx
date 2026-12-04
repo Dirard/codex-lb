@@ -1,5 +1,5 @@
 import { Plus } from "lucide-react";
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 
 import { AlertMessage } from "@/components/alert-message";
@@ -105,10 +105,13 @@ export function GroupKeysView({
   selectedKeyId,
   onSelect,
   onExit,
+  onGroupName,
 }: {
   selectedKeyId: string | null;
   onSelect: (keyId: string | null) => void;
   onExit: (message?: string) => void;
+  /** The group's current name from each summary read, for the header. */
+  onGroupName?: (name: string) => void;
 }) {
   const { t } = useTranslation();
   const { period, setPeriod } = useKeyPagePeriod();
@@ -119,6 +122,10 @@ export function GroupKeysView({
   const data = query.data;
   const groupLimits = data?.group.limits ?? [];
   const models = data?.models ?? [];
+  const groupName = data?.group.name;
+  useEffect(() => {
+    if (groupName !== undefined) onGroupName?.(groupName);
+  }, [groupName, onGroupName]);
 
   if (selectedKeyId) {
     const row = data?.keys.find((key) => key.id === selectedKeyId);

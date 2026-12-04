@@ -190,8 +190,12 @@ function ApiKeyEditForm({ apiKey, busy, onSubmit, onClose }: ApiKeyEditFormProps
   const selectedGroup = grouped
     ? (groupsQuery.data ?? []).find((group) => group.id === draft.groupId) ?? null
     : null;
-  // The group's rules cap the key's own limits (R13).
-  const overridesAboveGroup = selectedGroup !== null && rulesAboveCeiling(draft.limitOverrides, selectedGroup.limits).length > 0;
+  // The group's rules cap the key's own limits (R13). In the key's own group a
+  // stored rule above a group rule lowered since is capped and can be kept;
+  // only a new or raised rule must stay within the group (R14).
+  const storedOverrides = groupChanged ? [] : initialLimitOverrides;
+  const overridesAboveGroup =
+    selectedGroup !== null && rulesAboveCeiling(draft.limitOverrides, selectedGroup.limits, storedOverrides).length > 0;
   const inheritedAccountLabels = selectedGroup
     ? selectedGroup.accountIds.map(
         (accountId) =>
@@ -544,6 +548,7 @@ function ApiKeyEditForm({ apiKey, busy, onSubmit, onClose }: ApiKeyEditFormProps
                   label={t("apiKeys.ownLimits.title")}
                   rules={draft.limitOverrides}
                   ceiling={selectedGroup.limits}
+                  stored={storedOverrides}
                   onChange={(limitOverrides) => updateDraft({ limitOverrides })}
                 />
               ) : (
