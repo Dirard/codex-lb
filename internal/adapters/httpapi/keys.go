@@ -60,6 +60,12 @@ func (s *Server) saveKey(w http.ResponseWriter, r *http.Request) {
 		key = domain.APIKey{ID: newID("key_"), IsActive: true, CreatedAt: time.Now().UTC(), TrafficClass: "foreground", UsageSections: "upstream_limits,account_pool_usage"}
 		plain, key.KeyHash, key.KeyPrefix = issueKey()
 	}
+	// Decoding writes through the stored key's pointers, so keep its group.
+	var priorGroup *string
+	if key.GroupID != nil {
+		group := *key.GroupID
+		priorGroup = &group
+	}
 	payload := struct {
 		domain.APIKey
 		WeeklyTokenLimit json.RawMessage `json:"weeklyTokenLimit"`
@@ -67,6 +73,9 @@ func (s *Server) saveKey(w http.ResponseWriter, r *http.Request) {
 		AssignedAccounts *[]string       `json:"assignedAccountIds"`
 		AssignedSources  *[]string       `json:"assignedSourceIds"`
 		RequestPool      json.RawMessage `json:"requestPool"`
+		// Present-or-absent group role and own limits (R2).
+		GroupAdmin     *bool               `json:"groupAdmin"`
+		LimitOverrides *[]domain.LimitRule `json:"limitOverrides"`
 	}{APIKey: key}
 	if !decodeJSON(w, r, &payload) {
 		return
@@ -115,6 +124,21 @@ func (s *Server) saveKey(w http.ResponseWriter, r *http.Request) {
 	}
 	if payload.GroupID != nil {
 		payload.AccountAssignmentScopeEnabled = true
+	}
+	// A group role and own limits belong to the key's group: a group change
+	// clears them unless this request sets them again (R2).
+	groupChanged := id != "" && !sameGroup(priorGroup, payload.APIKey.GroupID)
+	switch {
+	case payload.GroupAdmin != nil:
+		payload.APIKey.GroupAdmin = *payload.GroupAdmin
+	case groupChanged:
+		payload.APIKey.GroupAdmin = false
+	}
+	switch {
+	case payload.LimitOverrides != nil:
+		payload.APIKey.LimitOverrides = *payload.LimitOverrides
+	case groupChanged:
+		payload.APIKey.LimitOverrides = nil
 	}
 	if err := s.store.SaveAPIKey(r.Context(), payload.APIKey, time.Now().UTC()); err != nil {
 		s.fail(w, err)
@@ -199,4 +223,12 @@ func (s *Server) regenerateKey(w http.ResponseWriter, r *http.Request) {
 		domain.APIKey
 		Key string `json:"key"`
 	}{key, plain})
+}
+
+// sameGroup reports whether two optional group ids name the same group.
+func sameGroup(a, b *string) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	return *a == *b
 }

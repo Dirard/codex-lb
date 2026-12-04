@@ -7,6 +7,10 @@ import "time"
 const (
 	KeyPageAdmin = "admin"
 	KeyPageOwner = "owner"
+	// KeyPageGroupAdmin is a group administrator's view of a key of its group:
+	// the owner's view plus labelled serving accounts, cost by account and
+	// lifetime totals (specs/group-admin-keys.md R7).
+	KeyPageGroupAdmin = "group_admin"
 )
 
 // KeyPagePaceWindow is the trailing window whose consumption projects limit
@@ -213,6 +217,9 @@ type KeyPageKey struct {
 	Parent *KeyPageKeyRef `json:"parent,omitempty"`
 	// Forks are the key's forks.
 	Forks []KeyPageFork `json:"forks"`
+	// GroupAdmin and LimitOverrides are the key's group role and own limits.
+	GroupAdmin     bool        `json:"groupAdmin"`
+	LimitOverrides []LimitRule `json:"limitOverrides"`
 }
 
 // KeyPageKeyRef names a key.
@@ -401,6 +408,9 @@ type KeyRequestRow struct {
 	Transport           *string   `json:"transport"`
 	ServiceTier         *string   `json:"serviceTier"`
 	UserAgentGroup      *string   `json:"useragentGroup"`
+	// AccountLabel is the serving account's masked label (group administrator
+	// only, R7, R8).
+	AccountLabel *string `json:"accountLabel,omitempty"`
 	// Administrator only.
 	AccountID       *string `json:"accountId,omitempty"`
 	PlanType        *string `json:"planType,omitempty"`

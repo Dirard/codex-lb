@@ -135,7 +135,7 @@ Every route under `/api/key-reports/group` SHALL authenticate with the report-se
 - the group's remaining pool;
 - the model ids offered by the key editor.
 
-All items SHALL come from one read snapshot of the group.
+The summary SHALL take a fixed number of reads, independent of the number of keys.
 
   R6:
 `GET /api/key-reports/group/accounts` SHALL return each non-deleted account of the group with: label, kind (`chatgpt` or `source`), plan, effective status, and the 5-hour and weekly used percentage with reset time. It SHALL NOT return account or source ids, e-mails, tokens, ChatGPT ids or base URLs.
@@ -149,7 +149,7 @@ All items SHALL come from one read snapshot of the group.
 The target key SHALL be resolved on the server from the path id and the session's group.
 
   R8:
-An account label SHALL be the account's alias when set. Otherwise it SHALL be the e-mail masked to its first two local characters, `…` and the domain (`ab…@example.com`). Otherwise it SHALL be `ChatGPT account`. A model source SHALL be labelled by its name. A request or cost row served by an account outside the group's current membership SHALL carry the label `Other account`.
+An account label SHALL be the account's alias when set. Otherwise it SHALL be the e-mail masked to its first two local characters, `…` and the domain (`ab…@example.com`). Otherwise it SHALL be `ChatGPT account`. A model source SHALL be labelled by its name wherever it is. A request or cost row served by a ChatGPT account outside the group's current membership SHALL carry the label `Other account`.
 
 Execution Logic:
 - `GroupAdminService.authorize(ctx, key)` reloads nothing new. The session already revalidated the key, so it checks `key.GroupAdmin && key.GroupID != nil && key.Fork == nil`.

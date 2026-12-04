@@ -281,7 +281,7 @@ func (s *KeysListService) IDs(ctx context.Context, p KeysListParams) (domain.Key
 
 func keyRow(entry keyEntry, groupNames map[string]string, now time.Time) domain.KeyListRow {
 	key := entry.key
-	row := domain.KeyListRow{ID: key.ID, Name: key.Name, Prefix: key.Prefix, GroupID: key.GroupID, Status: key.Status(now),
+	row := domain.KeyListRow{ID: key.ID, Name: key.Name, Prefix: key.Prefix, GroupID: key.GroupID, Status: key.Status(now), GroupAdmin: key.GroupAdmin,
 		ExpiresAt: key.ExpiresAt, LastUsedAt: key.LastUsedAt, CreatedAt: key.CreatedAt, SpendTodayUSD: entry.today,
 		Spend7dUSD: entry.week, Spend30dUSD: entry.month, MaxLimit: entry.fullest,
 		LimitsSummary: make([]domain.KeyLimitSummary, 0, len(key.Limits))}

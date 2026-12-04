@@ -39,6 +39,7 @@ type Repository interface {
 	application.KeysListRepository
 	application.KeysBulkRepository
 	application.KeyForkStore
+	application.GroupAdminStore
 }
 
 type Config struct {
@@ -298,6 +299,12 @@ func (s *Server) fail(w http.ResponseWriter, err error) {
 		{domain.ErrConflict, http.StatusConflict, "conflict", "The resource changed or already exists"},
 		{domain.ErrInvalid, http.StatusUnprocessableEntity, "invalid_request", "Invalid settings or resource data"},
 		{domain.ErrInvalidLimit, http.StatusUnprocessableEntity, "invalid_limit", "Invalid limit configuration"},
+		{domain.ErrInvalidGroupAdmin, http.StatusBadRequest, "invalid_group_admin", "Only a grouped key that is not a fork can be a group administrator"},
+		{domain.ErrLimitAboveGroup, http.StatusBadRequest, "limit_above_group", "A key's own limit cannot exceed the group's limit"},
+		{domain.ErrOwnLimitsUngrouped, http.StatusBadRequest, "invalid_limit", "Own limits require a group"},
+		{domain.ErrGroupAdminRequired, http.StatusForbidden, "group_admin_required", "The key is not a group administrator"},
+		{domain.ErrKeyProtected, http.StatusForbidden, "key_protected", "A group administrator cannot change this key"},
+		{domain.ErrKeyNotInGroup, http.StatusNotFound, "key_not_found", "The key is not in the group"},
 	} {
 		if errors.Is(err, known.target) {
 			writeError(w, known.status, known.code, known.message)

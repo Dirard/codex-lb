@@ -180,7 +180,7 @@ func listGroupRefs(ctx context.Context, tx *sql.Tx) ([]domain.OverviewGroupRef, 
 func listKeyRows(ctx context.Context, tx *sql.Tx, now time.Time) ([]domain.OverviewKey, error) {
 	// A fork serves only while its parent does, until the earlier expiry.
 	// A fork belongs to its parent's group.
-	rows, err := tx.QueryContext(ctx, `SELECT k.id,k.name,k.key_prefix,`+effectiveGroupColumn+`,`+servingStateColumns+`,k.last_used_at,k.created_at,k.parent_key_id
+	rows, err := tx.QueryContext(ctx, `SELECT k.id,k.name,k.key_prefix,`+effectiveGroupColumn+`,`+servingStateColumns+`,k.last_used_at,k.created_at,k.parent_key_id,k.group_admin
  FROM api_keys k LEFT JOIN api_keys p ON p.id=k.parent_key_id AND p.deleted_at IS NULL
  WHERE k.deleted_at IS NULL AND k.id NOT IN (?,?) ORDER BY k.created_at,k.id`, domain.LocalProxyKeyID, domain.WarmupKeyID)
 	if err != nil {
@@ -193,7 +193,7 @@ func listKeyRows(ctx context.Context, tx *sql.Tx, now time.Time) ([]domain.Overv
 		var group, parent sql.NullString
 		var expires, lastUsed sql.NullInt64
 		var created int64
-		if err := rows.Scan(&key.ID, &key.Name, &key.Prefix, &group, &key.IsActive, &expires, &lastUsed, &created, &parent); err != nil {
+		if err := rows.Scan(&key.ID, &key.Name, &key.Prefix, &group, &key.IsActive, &expires, &lastUsed, &created, &parent, &key.GroupAdmin); err != nil {
 			rows.Close()
 			return nil, err
 		}

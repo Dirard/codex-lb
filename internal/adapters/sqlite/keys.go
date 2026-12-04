@@ -17,7 +17,8 @@ const keyColumns = `id,name,key_hash,key_prefix,group_id,allowed_models,apply_to
  enforced_model,allowed_reasoning_efforts,enforced_reasoning_effort,enforced_service_tier,
  traffic_class,transport_policy_override,usage_sections,account_assignment_scope_enabled,
  source_assignment_scope_enabled,expires_at,is_active,created_at,last_used_at,
- request_pool_rpm,request_pool_max_wait_seconds,parent_key_id,fork_created_by,fork_updated_by,fork_updated_at`
+ request_pool_rpm,request_pool_max_wait_seconds,parent_key_id,fork_created_by,fork_updated_by,fork_updated_at,
+ group_admin`
 
 func encodeList(values []string) (any, error) {
 	if values == nil {
@@ -68,7 +69,7 @@ func scanKey(row scanner) (domain.APIKey, error) {
 		&k.ApplyToCodexModel, &enforcedModel, &efforts, &enforcedEffort, &tier,
 		&k.TrafficClass, &transport, &k.UsageSections, &k.AccountAssignmentScopeEnabled,
 		&k.SourceAssignmentScopeEnabled, &expires, &k.IsActive, &created, &lastUsed,
-		&poolRPM, &poolWait, &parent, &createdBy, &updatedBy, &updatedAt)
+		&poolRPM, &poolWait, &parent, &createdBy, &updatedBy, &updatedAt, &k.GroupAdmin)
 	if err != nil {
 		return k, err
 	}
@@ -123,6 +124,9 @@ func (s *Store) SaveAPIKey(ctx context.Context, k domain.APIKey, now time.Time) 
 	if err := validateRules(k.Limits); err != nil {
 		return err
 	}
+	if err := validateRules(k.LimitOverrides); err != nil {
+		return err
+	}
 	var poolRPM, poolWait any
 	if k.RequestPool != nil {
 		if err := k.RequestPool.Validate(); err != nil {
@@ -143,6 +147,14 @@ func (s *Store) SaveAPIKey(ctx context.Context, k domain.APIKey, now time.Time) 
 		k.AssignedAccountIDs, k.AssignedSourceIDs = nil, nil
 		k.TrafficClass, k.TransportPolicyOverride, k.UsageSections = "foreground", nil, ""
 		parentID, forkCreatedBy, forkUpdatedBy, forkUpdatedAt = k.Fork.ParentID, string(k.Fork.CreatedBy), string(k.Fork.UpdatedBy), millis(now)
+	}
+	// Only a grouped key that is not a fork administers its group or has own
+	// limits (specs/group-admin-keys.md R1, R13).
+	if k.GroupAdmin && !k.CanAdministerGroup() {
+		return domain.ErrInvalidGroupAdmin
+	}
+	if len(k.LimitOverrides) != 0 && k.GroupID == nil {
+		return domain.ErrOwnLimitsUngrouped
 	}
 	return s.write(ctx, func(ctx context.Context, tx *sql.Tx) error {
 		var priorGroup, priorParent sql.NullString
@@ -180,8 +192,9 @@ func (s *Store) SaveAPIKey(ctx context.Context, k domain.APIKey, now time.Time) 
  allowed_reasoning_efforts,enforced_reasoning_effort,enforced_service_tier,traffic_class,
  transport_policy_override,usage_sections,account_assignment_scope_enabled,
  source_assignment_scope_enabled,expires_at,is_active,created_at,last_used_at,
- request_pool_rpm,request_pool_max_wait_seconds,parent_key_id,fork_created_by,fork_updated_by,fork_updated_at
-) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET
+ request_pool_rpm,request_pool_max_wait_seconds,parent_key_id,fork_created_by,fork_updated_by,fork_updated_at,
+ group_admin
+) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET
  name=excluded.name,key_hash=excluded.key_hash,key_prefix=excluded.key_prefix,group_id=excluded.group_id,
  allowed_models=excluded.allowed_models,apply_to_codex_model=excluded.apply_to_codex_model,
  enforced_model=excluded.enforced_model,allowed_reasoning_efforts=excluded.allowed_reasoning_efforts,
@@ -192,14 +205,15 @@ func (s *Store) SaveAPIKey(ctx context.Context, k domain.APIKey, now time.Time) 
  source_assignment_scope_enabled=excluded.source_assignment_scope_enabled,
  expires_at=excluded.expires_at,is_active=excluded.is_active,last_used_at=excluded.last_used_at,
  request_pool_rpm=excluded.request_pool_rpm,request_pool_max_wait_seconds=excluded.request_pool_max_wait_seconds,
- fork_updated_by=excluded.fork_updated_by,fork_updated_at=excluded.fork_updated_at
+ fork_updated_by=excluded.fork_updated_by,fork_updated_at=excluded.fork_updated_at,
+ group_admin=excluded.group_admin
  WHERE api_keys.deleted_at IS NULL`, k.ID, k.Name, k.KeyHash, k.KeyPrefix, nullableString(k.GroupID),
 			allowed, boolInt(k.ApplyToCodexModel), nullableString(k.EnforcedModel), efforts,
 			nullableString(k.EnforcedReasoningEffort), nullableString(k.EnforcedServiceTier), k.TrafficClass,
 			nullableString(k.TransportPolicyOverride), k.UsageSections,
 			boolInt(k.AccountAssignmentScopeEnabled), boolInt(k.SourceAssignmentScopeEnabled),
 			optionalMillis(k.ExpiresAt), boolInt(k.IsActive), millis(k.CreatedAt), optionalMillis(k.LastUsedAt),
-			poolRPM, poolWait, parentID, forkCreatedBy, forkUpdatedBy, forkUpdatedAt)
+			poolRPM, poolWait, parentID, forkCreatedBy, forkUpdatedBy, forkUpdatedAt, boolInt(k.GroupAdmin))
 		if err != nil {
 			return err
 		}
@@ -226,7 +240,17 @@ func (s *Store) SaveAPIKey(ctx context.Context, k domain.APIKey, now time.Time) 
 			if err != nil {
 				return err
 			}
-			return syncKeyLimitsTx(ctx, tx, k.ID, rules, now)
+			if err := domain.CheckOwnLimits(rules, k.LimitOverrides); err != nil {
+				return err
+			}
+			if err := replaceOwnLimitsTx(ctx, tx, k.ID, k.LimitOverrides); err != nil {
+				return err
+			}
+			return syncKeyLimitsTx(ctx, tx, k.ID, domain.EffectiveKeyRules(rules, k.LimitOverrides), now)
+		}
+		// Own limits are relative to a group; an ungrouped key has none.
+		if err := replaceOwnLimitsTx(ctx, tx, k.ID, nil); err != nil {
+			return err
 		}
 		if priorGroup.Valid { // Leaving a group keeps its last effective per-key limits.
 			return nil
@@ -336,7 +360,51 @@ func (s *Store) storedKey(ctx context.Context, id string) (domain.APIKey, error)
 		rule.ResetAt = fromMillis(reset)
 		k.Limits = append(k.Limits, rule)
 	}
-	return k, rows.Err()
+	if err := rows.Err(); err != nil {
+		return k, err
+	}
+	k.LimitOverrides, err = ownLimits(ctx, s.readDB, id)
+	return k, err
+}
+
+// queryer is a database or a transaction.
+type queryer interface {
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+}
+
+// ownLimits reads a grouped key's own rules (R13) in rule order.
+func ownLimits(ctx context.Context, db queryer, keyID string) ([]domain.LimitRule, error) {
+	rows, err := db.QueryContext(ctx, `SELECT limit_type,limit_window,model_filter,max_value FROM api_key_limit_overrides
+ WHERE api_key_id=? ORDER BY limit_type,limit_window,model_filter`, keyID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	rules := make([]domain.LimitRule, 0)
+	for rows.Next() {
+		var rule domain.LimitRule
+		var model string
+		if err := rows.Scan(&rule.Type, &rule.Window, &model, &rule.MaxValue); err != nil {
+			return nil, err
+		}
+		rule.ModelFilter = optionalModel(model)
+		rules = append(rules, rule)
+	}
+	return rules, rows.Err()
+}
+
+// replaceOwnLimitsTx stores a key's own rules, replacing the previous ones.
+func replaceOwnLimitsTx(ctx context.Context, tx *sql.Tx, keyID string, rules []domain.LimitRule) error {
+	if _, err := tx.ExecContext(ctx, "DELETE FROM api_key_limit_overrides WHERE api_key_id=?", keyID); err != nil {
+		return err
+	}
+	for _, rule := range rules {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO api_key_limit_overrides(api_key_id,limit_type,limit_window,model_filter,max_value)
+ VALUES(?,?,?,?,?)`, keyID, rule.Type, rule.Window, modelFilter(rule.ModelFilter), rule.MaxValue); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (s *Store) keyAssignments(ctx context.Context, table, id string) ([]string, error) {

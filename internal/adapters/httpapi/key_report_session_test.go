@@ -77,7 +77,7 @@ func TestKeyReportBrowserSessionLifecycle(t *testing.T) {
 	for _, suffix := range []string{"", "/"} {
 		login := reportSessionRequest(handler, "POST", "/api/key-reports/session"+suffix, "synthetic-a", nil)
 		cookies := login.Result().Cookies()
-		if login.Code != 200 || len(cookies) != 1 || login.Body.String() != "{\"authenticated\":true}\n" {
+		if login.Code != 200 || len(cookies) != 1 || login.Body.String() != "{\"authenticated\":true,\"role\":\"owner\"}\n" {
 			t.Fatal("login must issue exactly one report cookie and no credential payload", login.Code)
 		}
 		cookie := cookies[0]

@@ -59,6 +59,8 @@ type OverviewKey struct {
 	LastUsedAt *time.Time
 	CreatedAt  time.Time
 	Limits     []LimitRule
+	// GroupAdmin is the key's own group-administrator flag (R1).
+	GroupAdmin bool
 }
 
 // Status is active, disabled or expired.

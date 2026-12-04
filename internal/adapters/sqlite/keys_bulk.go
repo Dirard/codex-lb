@@ -68,8 +68,20 @@ func (s *Store) MoveAPIKeyToGroup(ctx context.Context, id string, groupID *strin
 		return ErrNotFound
 	}
 	return s.write(ctx, func(ctx context.Context, tx *sql.Tx) error {
-		if _, err := currentKeyGroupTx(ctx, tx, id); err != nil {
+		prior, err := currentKeyGroupTx(ctx, tx, id)
+		if err != nil {
 			return err
+		}
+		// Moving to another group, or out of one, clears the group role and
+		// the own limits, which belong to the old group (R2).
+		moved := !prior.Valid || groupID == nil || prior.String != *groupID
+		if moved {
+			if _, err := tx.ExecContext(ctx, `UPDATE api_keys SET group_admin=0 WHERE id=?`, id); err != nil {
+				return err
+			}
+			if err := replaceOwnLimitsTx(ctx, tx, id, nil); err != nil {
+				return err
+			}
 		}
 		var fork int
 		if err := tx.QueryRowContext(ctx, `SELECT parent_key_id IS NOT NULL FROM api_keys WHERE id=?`, id).Scan(&fork); err != nil {
@@ -97,7 +109,11 @@ func (s *Store) MoveAPIKeyToGroup(ctx context.Context, id string, groupID *strin
 		if err != nil {
 			return err
 		}
-		return syncKeyLimitsTx(ctx, tx, id, rules, now)
+		own, err := ownLimits(ctx, tx, id)
+		if err != nil {
+			return err
+		}
+		return syncKeyLimitsTx(ctx, tx, id, domain.EffectiveKeyRules(rules, own), now)
 	})
 }
 

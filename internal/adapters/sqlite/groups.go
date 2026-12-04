@@ -82,7 +82,12 @@ func (s *Store) SaveGroup(ctx context.Context, g domain.AccountGroup, now time.T
 			return err
 		}
 		for _, id := range keyIDs {
-			if err := syncKeyLimitsTx(ctx, tx, id, g.Limits, now); err != nil {
+			// A key's own limits stay below the new group rules (R14).
+			own, err := ownLimits(ctx, tx, id)
+			if err != nil {
+				return err
+			}
+			if err := syncKeyLimitsTx(ctx, tx, id, domain.EffectiveKeyRules(g.Limits, own), now); err != nil {
 				return err
 			}
 		}
