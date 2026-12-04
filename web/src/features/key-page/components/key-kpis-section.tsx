@@ -13,7 +13,8 @@ import type { KeyPeriodSummary } from "@/features/key-page/schemas";
 import { cn } from "@/lib/utils";
 import { formatNumber } from "@/utils/formatters";
 
-function Delta({ current, previous, format }: { current: number; previous: number | null; format: (value: number) => string }) {
+/** The change against the previous period of equal length. */
+export function Delta({ current, previous, format }: { current: number; previous: number | null; format: (value: number) => string }) {
   const { t } = useTranslation();
   if (previous === null) return <span>{t("keyPage.kpis.noPrevious")}</span>;
   const delta = deltaPercent(current, previous);
@@ -27,7 +28,7 @@ function Delta({ current, previous, format }: { current: number; previous: numbe
   );
 }
 
-function Kpi({ label, value, children }: { label: string; value: string; children?: ReactNode }) {
+export function Kpi({ label, value, children }: { label: string; value: string; children?: ReactNode }) {
   return (
     <div className="min-w-0 space-y-0.5" data-testid="key-kpi">
       <p className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground">{label}</p>

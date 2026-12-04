@@ -54,7 +54,7 @@ import type {
 } from "@/features/api-keys/schemas";
 import { parseDate } from "@/utils/formatters";
 
-import { hasLimitRuleChanges, normalizeLimitRules } from "./limit-rules-utils";
+import { hasLimitRuleChanges, normalizeLimitRules, rulesAboveCeiling } from "./limit-rules-utils";
 
 const TRANSPORT_POLICY_FOLLOW_GLOBAL = "follow_global";
 const TRANSPORT_POLICY_LABELS = {
@@ -92,6 +92,15 @@ function limitsToCreateRules(apiKey: ApiKey): LimitRuleCreate[] {
   }));
 }
 
+function overridesToCreateRules(apiKey: ApiKey): LimitRuleCreate[] {
+  return apiKey.limitOverrides.map(({ limitType, limitWindow, maxValue, modelFilter }) => ({
+    limitType,
+    limitWindow,
+    maxValue,
+    modelFilter,
+  }));
+}
+
 function hasSelectionChange(initialIds: string[], nextIds: string[]): boolean {
   if (initialIds.length !== nextIds.length) {
     return true;
@@ -110,6 +119,10 @@ type ApiKeyEditDraft = {
   clearSourceScope: boolean;
   usageSections: string;
   limitRules: LimitRuleCreate[];
+  /** A grouped key's own limits below the group's (R13). */
+  limitOverrides: LimitRuleCreate[];
+  /** The key administers its group (R1); grouped non-fork keys only. */
+  groupAdmin: boolean;
   expiresAt: Date | null;
   applyToCodexModel: boolean;
   enforcedModel: string;
@@ -130,6 +143,8 @@ function createApiKeyEditDraft(apiKey: ApiKey): ApiKeyEditDraft {
     clearSourceScope: false,
     usageSections: apiKey.usageSections,
     limitRules: limitsToCreateRules(apiKey),
+    limitOverrides: overridesToCreateRules(apiKey),
+    groupAdmin: apiKey.groupAdmin,
     expiresAt: parseDate(apiKey.expiresAt),
     applyToCodexModel: apiKey.applyToCodexModel,
     enforcedModel: apiKey.enforcedModel || "",
@@ -165,14 +180,18 @@ function ApiKeyEditForm({ apiKey, busy, onSubmit, onClose }: ApiKeyEditFormProps
   });
 
   const initialLimitRules = useMemo(() => limitsToCreateRules(apiKey), [apiKey]);
+  const initialLimitOverrides = useMemo(() => overridesToCreateRules(apiKey), [apiKey]);
   const [draft, updateDraft] = useReducer(apiKeyEditDraftReducer, apiKey, createApiKeyEditDraft);
   const hasMalformedReasoningPolicy = apiKey.allowedReasoningEfforts?.length === 0;
   // A fork's scope and inherited settings are its parent's.
   const isFork = apiKey.fork !== null;
   const grouped = draft.groupId !== null;
+  const groupChanged = draft.groupId !== (apiKey.groupId ?? null);
   const selectedGroup = grouped
     ? (groupsQuery.data ?? []).find((group) => group.id === draft.groupId) ?? null
     : null;
+  // The group's rules cap the key's own limits (R13).
+  const overridesAboveGroup = selectedGroup !== null && rulesAboveCeiling(draft.limitOverrides, selectedGroup.limits).length > 0;
   const inheritedAccountLabels = selectedGroup
     ? selectedGroup.accountIds.map(
         (accountId) =>
@@ -183,10 +202,11 @@ function ApiKeyEditForm({ apiKey, busy, onSubmit, onClose }: ApiKeyEditFormProps
 
   const handleSubmit = async (values: FormValues) => {
     const requestPool = parseRequestPool(draft.requestPool);
-    if (requestPool === undefined) {
+    if (requestPool === undefined || overridesAboveGroup) {
       return;
     }
     const normalizedLimits = normalizeLimitRules(draft.limitRules);
+    const normalizedOverrides = normalizeLimitRules(draft.limitOverrides);
     const shouldSubmitAssignedAccountIds =
       hasSelectionChange(apiKey.assignedAccountIds, draft.selectedAccountIds) ||
       (apiKey.accountAssignmentScopeEnabled && draft.selectedAccountIds.length === 0);
@@ -225,8 +245,19 @@ function ApiKeyEditForm({ apiKey, busy, onSubmit, onClose }: ApiKeyEditFormProps
     if (!grouped && hasLimitRuleChanges(initialLimitRules, draft.limitRules)) {
       payload.limits = normalizedLimits;
     }
-    if (!isFork && draft.groupId !== (apiKey.groupId ?? null)) {
+    if (!isFork && groupChanged) {
       payload.groupId = draft.groupId;
+    }
+    // Only a grouped key has the flag and own limits. A group change clears
+    // both on the server unless this request sets them again (R2).
+    if (grouped && !isFork && (groupChanged ? draft.groupAdmin : draft.groupAdmin !== apiKey.groupAdmin)) {
+      payload.groupAdmin = draft.groupAdmin;
+    }
+    if (
+      grouped &&
+      (groupChanged ? normalizedOverrides.length > 0 : hasLimitRuleChanges(initialLimitOverrides, draft.limitOverrides))
+    ) {
+      payload.limitOverrides = normalizedOverrides;
     }
     if (!sameRequestPool(requestPool, apiKey.requestPool)) {
       payload.requestPool = requestPool;
@@ -290,10 +321,27 @@ function ApiKeyEditForm({ apiKey, busy, onSubmit, onClose }: ApiKeyEditFormProps
               <label htmlFor="edit-api-key-group" className="text-sm font-medium">{t("apiKeys.form.group")}</label>
               <GroupSelect
                 value={draft.groupId}
-                onChange={(groupId) => updateDraft({ groupId })}
+                // The flag and own limits belong to one group: a new selection starts without them.
+                onChange={(groupId) => updateDraft({ groupId, groupAdmin: false, limitOverrides: [] })}
                 id="edit-api-key-group"
               />
             </div>
+
+            {grouped ? (
+              <div className="flex items-start justify-between gap-3 rounded-md border p-2">
+                <div className="space-y-0.5">
+                  <label htmlFor="edit-api-key-group-admin" className="text-sm font-medium">
+                    {t("apiKeys.groupAdmin.switch")}
+                  </label>
+                  <p className="text-xs text-muted-foreground">{t("apiKeys.groupAdmin.hint")}</p>
+                </div>
+                <Switch
+                  id="edit-api-key-group-admin"
+                  checked={draft.groupAdmin}
+                  onCheckedChange={(groupAdmin) => updateDraft({ groupAdmin })}
+                />
+              </div>
+            ) : null}
 
             <div className="space-y-1">
               <div className="text-sm font-medium">{t("apiKeys.form.assignedAccounts")}</div>
@@ -487,9 +535,20 @@ function ApiKeyEditForm({ apiKey, busy, onSubmit, onClose }: ApiKeyEditFormProps
           <div className="max-h-[55vh] space-y-3 overflow-y-auto overscroll-contain pl-1 pr-2 max-sm:mt-3 max-sm:border-t max-sm:pt-3">
             <h4 className="sticky top-0 bg-background pb-1 text-xs font-semibold uppercase tracking-wider text-muted-foreground">{t("apiKeys.form.limits")}</h4>
             {grouped ? (
-              <p className="rounded-md border p-2 text-xs text-muted-foreground">
-                {t("apiKeys.form.managedByGroup")}
-              </p>
+              selectedGroup ? (
+                // Keyed by group: a new group starts a new set of own limits.
+                <LimitRulesEditor
+                  key={selectedGroup.id}
+                  label={t("apiKeys.ownLimits.title")}
+                  rules={draft.limitOverrides}
+                  ceiling={selectedGroup.limits}
+                  onChange={(limitOverrides) => updateDraft({ limitOverrides })}
+                />
+              ) : (
+                <p className="rounded-md border p-2 text-xs text-muted-foreground">
+                  {t("apiKeys.form.managedByGroup")}
+                </p>
+              )
             ) : (
               <LimitRulesEditor rules={draft.limitRules} onChange={(limitRules) => updateDraft({ limitRules })} />
             )}
@@ -514,7 +573,7 @@ function ApiKeyEditForm({ apiKey, busy, onSubmit, onClose }: ApiKeyEditFormProps
         </div>
 
         <DialogFooter className="mt-4">
-          <Button type="submit" disabled={busy || form.formState.isSubmitting}>
+          <Button type="submit" disabled={busy || form.formState.isSubmitting || overridesAboveGroup}>
             {t("common.actions.save")}
           </Button>
         </DialogFooter>

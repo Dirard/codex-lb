@@ -23,6 +23,22 @@ export const LimitRuleCreateSchema = z.object({
   modelFilter: z.string().nullable().optional(),
 });
 
+/**
+ * An own limit of a grouped key (`limitOverrides`), which can only lower the
+ * group's matching rule; a group's rules read the same way.
+ */
+export const LimitOverrideSchema = z.object({
+  limitType: z.enum(LIMIT_TYPES),
+  limitWindow: z.enum(LIMIT_WINDOWS),
+  maxValue: z.number(),
+  currentValue: z.number().optional(),
+  modelFilter: z.string().nullish().transform((value) => value || null),
+  resetAt: z.iso.datetime({ offset: true }).nullish(),
+});
+
+/** Go encodes an empty list as null; it reads as empty. */
+export const LimitOverridesSchema = z.array(LimitOverrideSchema).nullish().transform((value) => value ?? []);
+
 export const RequestPoolSchema = z.object({
   requestsPerMinute: z.number().int().min(1).max(10000),
   maxWaitSeconds: z.number().int().min(0).max(60),
@@ -85,6 +101,10 @@ export const ApiKeySchema = z.object({
   createdAt: z.iso.datetime({ offset: true }),
   lastUsedAt: z.iso.datetime({ offset: true }).nullable(),
   limits: z.array(LimitRuleSchema).default([]),
+  /** A grouped key's own rules below the group's; `limits` holds the merged result. */
+  limitOverrides: LimitOverridesSchema,
+  /** The key signs in to the group dashboard and manages its group's keys. */
+  groupAdmin: z.boolean().default(false),
   requestPool: RequestPoolSchema.nullable().default(null),
   fork: KeyForkSchema.nullable().default(null),
   usageSummary: ApiKeyUsageSummarySchema.nullable().default(null),
@@ -118,6 +138,8 @@ export const ApiKeyCreateRequestSchema = z.object({
   assignedAccountIds: z.array(z.string()).optional(),
   assignedSourceIds: z.array(z.string()).optional(),
   limits: z.array(LimitRuleCreateSchema).optional(),
+  limitOverrides: z.array(LimitRuleCreateSchema).optional(),
+  groupAdmin: z.boolean().optional(),
   requestPool: RequestPoolSchema.nullable().optional(),
 });
 
@@ -146,6 +168,8 @@ export const ApiKeyUpdateRequestSchema = z.object({
   assignedAccountIds: z.array(z.string()).optional(),
   assignedSourceIds: z.array(z.string()).optional(),
   limits: z.array(LimitRuleCreateSchema).optional(),
+  limitOverrides: z.array(LimitRuleCreateSchema).optional(),
+  groupAdmin: z.boolean().optional(),
   requestPool: RequestPoolSchema.nullable().optional(),
   resetUsage: z.boolean().optional(),
 });
@@ -153,6 +177,7 @@ export const ApiKeyUpdateRequestSchema = z.object({
 export const ApiKeyListSchema = z.array(ApiKeySchema);
 
 export type LimitRule = z.infer<typeof LimitRuleSchema>;
+export type LimitOverride = z.infer<typeof LimitOverrideSchema>;
 export type RequestPool = z.infer<typeof RequestPoolSchema>;
 export type LimitRuleCreate = z.infer<typeof LimitRuleCreateSchema>;
 export type ApiKey = z.infer<typeof ApiKeySchema>;

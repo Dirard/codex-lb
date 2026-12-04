@@ -5,13 +5,13 @@ import { AlertMessage } from "@/components/alert-message";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import { createKeyReportSession } from "@/features/key-reports/api";
+import { signInWithKey, type KeyReportSession } from "@/features/key-reports/api";
 import { ApiError } from "@/lib/api-client";
 
 // Authenticate the selected key without creating an administrator session.
 export function KeyLoginForm({ initialError, onLogin, busy, onBusyChange }: {
   initialError: string | null;
-  onLogin: () => void;
+  onLogin: (session: KeyReportSession) => void;
   busy: boolean;
   onBusyChange: (busy: boolean) => void;
 }) {
@@ -31,10 +31,10 @@ export function KeyLoginForm({ initialError, onLogin, busy, onBusyChange }: {
     onBusyChange(true);
     setError(null);
     try {
-      await createKeyReportSession(apiKey, controller.signal);
+      const session = await signInWithKey(apiKey, controller.signal);
       if (!controller.signal.aborted) {
         setKey("");
-        onLogin();
+        onLogin(session);
       }
     } catch (failure) {
       if (!controller.signal.aborted) setError(t(failure instanceof ApiError && failure.status === 401 ? "keyReports.invalidKey" : "keyReports.loadFailed"));

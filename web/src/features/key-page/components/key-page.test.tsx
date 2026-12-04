@@ -1,6 +1,7 @@
 import { act, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { HttpResponse, http } from "msw";
+import type { ReactNode } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { SHELL_STATUS_QUERY_KEY } from "@/components/layout/shell-status";
@@ -8,7 +9,8 @@ import { KeyPage } from "@/features/key-page/components/key-page";
 import { localDateISO, shiftISODate } from "@/features/key-page/period";
 import { KeyReportsPage } from "@/features/key-reports/key-reports-page";
 import { createApiKey } from "@/test/mocks/factories";
-import { createKeyPage } from "@/test/mocks/key-page-factories";
+import { createGroupKeyPage } from "@/test/mocks/group-admin-factories";
+import { createKeyPage, createKeyRequestRows, pageKeyRequests } from "@/test/mocks/key-page-factories";
 import { createShellStatus } from "@/test/mocks/overview-factories";
 import { server } from "@/test/mocks/server";
 import { renderWithProviders } from "@/test/utils";
@@ -417,5 +419,106 @@ describe("KeyPage owner mode", () => {
     openOwner();
     expect(await screen.findByTestId("key-page-skeleton")).toBeInTheDocument();
     expect(screen.queryByText("Loading...")).not.toBeInTheDocument();
+  });
+});
+
+describe("KeyPage administrator mode for group administrator keys (R17)", () => {
+  it("marks a group-admin key and lists its own limits among its properties", async () => {
+    const apiKey = createApiKey({
+      groupId: "grp_a",
+      groupAdmin: true,
+      limitOverrides: [{ limitType: "cost_usd", limitWindow: "weekly", maxValue: 10_000_000, modelFilter: null }],
+    });
+    server.use(http.get("/api/api-keys/:keyId/page", () => HttpResponse.json(createKeyPage(apiKey, { groupName: "Team A" }))));
+    openAdmin();
+
+    const heading = await screen.findByRole("heading", { name: "Default key" });
+    expect(within(heading.parentElement as HTMLElement).getByText("Group admin")).toBeInTheDocument();
+    const properties = screen.getByRole("region", { name: "Key properties" });
+    expect(within(properties).getByRole("list", { name: "Own limits" })).toHaveTextContent("$10.00 / week");
+  });
+});
+
+describe("KeyPage group mode (R16)", () => {
+  const peer = createApiKey({ id: "key_peer", name: "Peer key", groupId: "grp_a" });
+
+  function openGroup({ actions, onBack = vi.fn(), onExit = vi.fn() }: { actions?: ReactNode; onBack?: () => void; onExit?: () => void } = {}) {
+    window.history.pushState({}, "", "/");
+    renderWithProviders(<KeyPage mode="group" keyId="key_peer" onExit={onExit} onBack={onBack} actions={actions} />);
+    return { onBack, onExit };
+  }
+
+  function serveGroupPage(page: () => Response | Promise<Response> = () => HttpResponse.json(createGroupKeyPage(peer, { groupName: "Team A" }))) {
+    server.use(
+      http.get("/api/key-reports/group/keys/:keyId/page", page),
+      http.get("/api/key-reports/group/keys/:keyId/requests", ({ request }) => {
+        const url = new URL(request.url);
+        const rows = createKeyRequestRows(60, "key_peer").map((row) => ({ ...row, accountLabel: "al…@example.com" }));
+        const query = {
+          cursor: url.searchParams.get("cursor"),
+          limit: Number(url.searchParams.get("limit") ?? 50),
+          errorsOnly: url.searchParams.get("errors_only") === "true",
+        };
+        const pageOfRows = pageKeyRequests(rows, query, "owner");
+        return HttpResponse.json({
+          ...pageOfRows,
+          items: (pageOfRows.items ?? []).map((row) => ({ ...row, accountLabel: "al…@example.com" })),
+        });
+      }),
+    );
+  }
+
+  it("adds the account label of each request, cost by account and lifetime, reading only /api/key-reports/", async () => {
+    const user = userEvent.setup();
+    const requests = recordRequests();
+    serveGroupPage();
+    const { onBack } = openGroup();
+
+    expect(await screen.findByRole("heading", { name: "Peer key" })).toBeInTheDocument();
+    const section = screen.getByRole("region", { name: "Recent requests" });
+    expect(within(section).getByRole("columnheader", { name: "Account" })).toBeInTheDocument();
+    expect(within(section).getAllByText("Other account").length).toBeGreaterThan(0);
+    expect(within(section).queryByRole("columnheader", { name: "Client IP" })).not.toBeInTheDocument();
+    expect(within(section).queryByRole("columnheader", { name: "Conversation" })).not.toBeInTheDocument();
+    expect(within(section).queryByRole("button", { name: /Details of/ })).not.toBeInTheDocument();
+    expect(within(screen.getByRole("region", { name: "Cost by account" })).getByText("al…@example.com")).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "Lifetime" })).toBeInTheDocument();
+    for (const name of ["Edit", "Disable", "Sign out", "Copy link", "Copy owner link", "More key actions"]) {
+      expect(screen.queryByRole("button", { name })).not.toBeInTheDocument();
+    }
+    expect(screen.queryByRole("navigation")).not.toBeInTheDocument();
+
+    await user.click(within(section).getByRole("button", { name: "Load more" }));
+    await waitFor(() => expect(within(section).getAllByTestId("key-request-row")).toHaveLength(60));
+    await user.click(screen.getByRole("button", { name: "Back to group keys" }));
+    expect(onBack).toHaveBeenCalledTimes(1);
+
+    expect(pageRequests(requests, "/api/key-reports/group/keys/key_peer/page")).toHaveLength(1);
+    expect(requests.filter((entry) => entry.path === "/api/key-reports/group/keys/key_peer/requests")).toHaveLength(1);
+    for (const entry of requests) {
+      expect(entry.path.startsWith("/api/key-reports/"), entry.path).toBe(true);
+    }
+  });
+
+  it("shows the actions it is given for a key the group administrator may change", async () => {
+    serveGroupPage();
+    openGroup({ actions: <button type="button">Edit</button> });
+    expect(await screen.findByRole("heading", { name: "Peer key" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Edit" })).toBeInTheDocument();
+  });
+
+  it("ends the session on 401", async () => {
+    serveGroupPage(() => HttpResponse.json({ error: { code: "invalid_api_key", message: "Invalid API key" } }, { status: 401 }));
+    const { onExit } = openGroup();
+    await waitFor(() => expect(onExit).toHaveBeenCalledWith("The API key is invalid, disabled or expired."));
+  });
+
+  it("says the key is not in the group on 404", async () => {
+    const user = userEvent.setup();
+    serveGroupPage(() => HttpResponse.json({ error: { code: "key_not_found", message: "Not found" } }, { status: 404 }));
+    const { onBack } = openGroup();
+    expect(await screen.findByRole("alert")).toHaveTextContent("This API key does not exist or was deleted.");
+    await user.click(screen.getByRole("button", { name: "Back to group keys" }));
+    expect(onBack).toHaveBeenCalledTimes(1);
   });
 });

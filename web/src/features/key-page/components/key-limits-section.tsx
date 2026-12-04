@@ -68,7 +68,8 @@ function LimitRow({ limit, now }: { limit: KeyLimitState; now: number }) {
   );
 }
 
-function PoolRemaining({ pool }: { pool: KeyPagePool }) {
+/** The pool's or group's remaining 5-hour and weekly quota and purchased credits. */
+export function PoolRemaining({ pool }: { pool: KeyPagePool }) {
   const { t, i18n } = useTranslation();
   const credits = pool.purchasedCredits;
   const partial = credits !== null && !credits.unlimited && credits.remaining !== null && credits.knownAccountCount < pool.accountCount;

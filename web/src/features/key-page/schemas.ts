@@ -1,7 +1,13 @@
 import { z } from "zod";
 
 import { ShellStatusSchema } from "@/components/layout/shell-status";
-import { KEY_ACTORS, LIMIT_TYPES, LIMIT_WINDOWS, RequestPoolSchema } from "@/features/api-keys/schemas";
+import {
+  KEY_ACTORS,
+  LIMIT_TYPES,
+  LIMIT_WINDOWS,
+  LimitOverridesSchema,
+  RequestPoolSchema,
+} from "@/features/api-keys/schemas";
 import { WindowHealthSchema } from "@/features/overview/schemas";
 
 /**
@@ -96,6 +102,10 @@ export const KeyPageKeySchema = z.object({
   assignedAccountCount: z.number().int(),
   assignedSourceCount: z.number().int(),
   requestPool: RequestPoolSchema.nullable().default(null),
+  /** Administrator and group administrator. */
+  groupAdmin: z.boolean().default(false),
+  /** Administrator and group administrator: own rules below the group's. */
+  limitOverrides: LimitOverridesSchema,
   /** Administrator only: a fork's parent. */
   parent: z.object({ id: z.string(), name: z.string() }).optional(),
   forks: list(
@@ -248,10 +258,12 @@ export const KeyRequestRowSchema = z.object({
   source: adminOnly,
   modelSourceId: adminOnly,
   modelSourceKind: adminOnly,
+  /** Group administrator only: the serving account's alias, masked e-mail or source name. */
+  accountLabel: z.string().nullable().optional(),
 });
 
 export const KeyPageResponseSchema = z.object({
-  scope: z.enum(["admin", "owner"]),
+  scope: z.enum(["admin", "owner", "group_admin"]),
   generatedAt: Time,
   /** Administrator only: written into the shell status query. */
   shell: ShellStatusSchema.optional(),
@@ -267,9 +279,9 @@ export const KeyPageResponseSchema = z.object({
   byModel: list(KeyModelRowSchema),
   errorsByCode: list(KeyErrorCodeRowSchema),
   userAgents: list(KeyUserAgentRowSchema),
-  /** Administrator only. */
+  /** Administrator; labels only for the group administrator. */
   byAccount: list(KeyAccountCostRowSchema).optional(),
-  /** Administrator only. */
+  /** Administrator and group administrator. */
   lifetime: UsageTotalsSchema.optional(),
   recentRequests: list(KeyRequestRowSchema),
   nextCursor: z.string().nullable(),
@@ -297,4 +309,5 @@ export type KeyPageResponse = z.infer<typeof KeyPageResponseSchema>;
 export type KeyPageResponseJson = z.input<typeof KeyPageResponseSchema>;
 export type KeyRequestsResponse = z.infer<typeof KeyRequestsResponseSchema>;
 export type KeyRequestsResponseJson = z.input<typeof KeyRequestsResponseSchema>;
-export type KeyPageMode = "admin" | "owner";
+/** The administrator, the key's owner, or a group administrator reading a key of its group. */
+export type KeyPageMode = "admin" | "owner" | "group";

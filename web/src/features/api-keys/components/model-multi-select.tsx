@@ -18,16 +18,27 @@ export type ModelMultiSelectProps = {
   value: string[];
   onChange: (value: string[]) => void;
   placeholder?: string;
+  /**
+   * The model ids to offer; the group administrator's editor passes its
+   * summary's models and never reads the administrator's model catalog.
+   */
+  options?: string[];
 };
 
 export function ModelMultiSelect({
   value,
   onChange,
   placeholder,
+  options,
 }: ModelMultiSelectProps) {
   const { t } = useTranslation();
   const placeholderLabel = placeholder ?? t("apiKeys.modelSelect.all");
-  const { data: models = [], isLoading } = useModels();
+  const catalog = useModels(options === undefined);
+  const models = useMemo(
+    () => (options ? options.map((id) => ({ id, name: id })) : catalog.data ?? []),
+    [options, catalog.data],
+  );
+  const isLoading = options === undefined && catalog.isLoading;
   const [search, setSearch] = useState("");
 
   const filtered = useMemo(() => {

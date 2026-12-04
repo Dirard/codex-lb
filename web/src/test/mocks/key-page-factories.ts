@@ -205,6 +205,8 @@ export function createKeyPage(apiKey: ApiKey, options: KeyPageOptions = {}): Key
       assignedAccountCount: apiKey.assignedAccountIds.length,
       assignedSourceCount: apiKey.assignedSourceIds.length,
       requestPool: apiKey.requestPool,
+      groupAdmin: apiKey.groupAdmin,
+      limitOverrides: apiKey.limitOverrides,
       parent: apiKey.fork ? { id: apiKey.fork.parentId, name: apiKey.fork.parentName } : undefined,
       forks: [],
     },
@@ -270,6 +272,8 @@ export function createKeyPage(apiKey: ApiKey, options: KeyPageOptions = {}): Key
     delete response.byAccount;
     delete response.lifetime;
     delete response.key.assignedAccounts;
+    delete response.key.groupAdmin;
+    delete response.key.limitOverrides;
   }
   KeyPageResponseSchema.parse(response);
   return response;

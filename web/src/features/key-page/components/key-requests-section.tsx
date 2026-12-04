@@ -14,12 +14,7 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { Switch } from "@/components/ui/switch";
-import {
-  fetchAdminKeyRequests,
-  fetchOwnerKeyRequests,
-  keyRequestsQueryKey,
-  type KeyRequestsQuery,
-} from "@/features/key-page/api";
+import { fetchKeyRequests, keyRequestsQueryKey, type KeyRequestsQuery } from "@/features/key-page/api";
 import { AccountLabel } from "@/features/key-page/components/key-admin-sections";
 import { SectionCard, TableHeadRow, Th } from "@/features/key-page/components/section-card";
 import { isUnauthorized } from "@/features/key-page/hooks/use-key-page";
@@ -144,7 +139,8 @@ function dedupe(rows: KeyRequestRow[]): KeyRequestRow[] {
  * The key's recent requests, newest first: the first page comes with the key
  * page, "load more" follows `nextCursor` through the requests endpoint and is
  * never polled; "errors only" reads failed requests from the start (R23).
- * The administrator adds the account, client IP, conversation and details.
+ * The administrator adds the account, client IP, conversation and details;
+ * the group administrator adds only the account's label.
  */
 export function KeyRequestsSection({
   mode,
@@ -172,7 +168,7 @@ export function KeyRequestsSection({
   const [selected, setSelected] = useState<KeyRequestRow | null>(null);
   const base = keyRequestsQueryKey(mode, keyId);
   const load = (query: KeyRequestsQuery, signal: AbortSignal): Promise<KeyRequestsResponse> =>
-    mode === "admin" ? fetchAdminKeyRequests(keyId ?? "", query, signal) : fetchOwnerKeyRequests(query, signal);
+    fetchKeyRequests(mode, keyId, query, signal);
   const pageOptions = {
     getNextPageParam: (last: KeyRequestsResponse) => last.nextCursor ?? undefined,
     refetchInterval: false as const,
@@ -227,6 +223,8 @@ export function KeyRequestsSection({
   };
   const errorMessage = active.error && !unauthorized ? getErrorMessageOrNull(active.error) ?? t("keyPage.loadFailed") : null;
   const admin = mode === "admin";
+  // The group administrator sees each request's account by its label only.
+  const accountLabels = mode === "group";
 
   return (
     <SectionCard
@@ -279,6 +277,7 @@ export function KeyRequestsSection({
                 <Th align="right">{t("keyPage.columns.latency")}</Th>
                 <Th>{t("keyPage.columns.transport")}</Th>
                 <Th>{t("keyPage.columns.userAgent")}</Th>
+                {accountLabels ? <Th>{t("keyPage.columns.account")}</Th> : null}
                 {admin ? (
                   <>
                     <Th>{t("keyPage.columns.account")}</Th>
@@ -306,6 +305,11 @@ export function KeyRequestsSection({
                   <td className="px-3 py-1.5 text-right tabular-nums">{msLabel(row.latencyMs)}</td>
                   <td className="px-3 py-1.5">{row.transport ? TRANSPORT_LABELS[row.transport] ?? row.transport : DASH}</td>
                   <td className="max-w-40 truncate px-3 py-1.5" title={row.useragentGroup ?? undefined}>{row.useragentGroup ?? DASH}</td>
+                  {accountLabels ? (
+                    <td className="max-w-48 px-3 py-1.5">
+                      <AccountLabel accountId={null} label={row.accountLabel} directory={undefined} />
+                    </td>
+                  ) : null}
                   {admin ? (
                     <>
                       <td className="max-w-48 px-3 py-1.5"><AccountLabel accountId={row.accountId} directory={directory} /></td>

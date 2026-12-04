@@ -1,12 +1,12 @@
-import { LogOut, Link2, RefreshCw } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Link2, RefreshCw } from "lucide-react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import { Link } from "react-router-dom";
 import { toast } from "sonner";
 
 import { AlertMessage } from "@/components/alert-message";
 import { Button } from "@/components/ui/button";
-import { deleteKeyReportSession } from "@/features/key-reports/api";
+import { KeyReportSignOut } from "@/features/key-reports/key-report-sign-out";
 import { KeyAdminActions } from "@/features/key-page/components/key-admin-actions";
 import { KeyCostByAccountSection, KeyLifetimeSection } from "@/features/key-page/components/key-admin-sections";
 import { KeyErrorsSection } from "@/features/key-page/components/key-errors-section";
@@ -31,8 +31,16 @@ import { getErrorMessageOrNull } from "@/utils/errors";
 import { formatAgo, parseDate } from "@/utils/formatters";
 
 export type KeyPageProps =
-  | { mode: "admin"; keyId: string; onExit?: never }
-  | { mode: "owner"; keyId?: never; onExit: (message?: string) => void };
+  | { mode: "admin"; keyId: string; onExit?: never; onBack?: never; actions?: never }
+  | { mode: "owner"; keyId?: never; onExit: (message?: string) => void; onBack?: never; actions?: never }
+  | {
+      mode: "group";
+      keyId: string;
+      onExit: (message?: string) => void;
+      onBack: () => void;
+      /** The group administrator's actions, passed only for a key it may change. */
+      actions?: ReactNode;
+    };
 
 function identityOf(data: KeyPageResponse | undefined): KeyIdentity | null {
   if (!data) return null;
@@ -42,19 +50,6 @@ function identityOf(data: KeyPageResponse | undefined): KeyIdentity | null {
 
 function OwnerActions({ period, onExit }: { period: { from: string; to: string }; onExit: (message?: string) => void }) {
   const { t } = useTranslation();
-  const [signingOut, setSigningOut] = useState(false);
-  const [signOutFailed, setSignOutFailed] = useState(false);
-  const signOut = async () => {
-    setSigningOut(true);
-    setSignOutFailed(false);
-    try {
-      await deleteKeyReportSession();
-      onExit();
-    } catch {
-      setSignOutFailed(true);
-      setSigningOut(false);
-    }
-  };
   const copyLink = async () => {
     const copied = await copyToClipboard(ownerKeyPageLink(period));
     if (copied) toast.success(t("keyPage.actions.linkCopied"));
@@ -66,34 +61,33 @@ function OwnerActions({ period, onExit }: { period: { from: string; to: string }
         <Link2 className="h-3.5 w-3.5" aria-hidden="true" />
         {t("keyPage.actions.copyLink")}
       </Button>
-      <Button type="button" size="sm" variant="outline" className="h-8 gap-1.5 text-xs" disabled={signingOut} onClick={() => void signOut()}>
-        <LogOut className="h-3.5 w-3.5" aria-hidden="true" />
-        {t("keyReports.signOut")}
-      </Button>
-      {signOutFailed ? (
-        <div role="alert" className="w-full">
-          <AlertMessage variant="error">{t("keyReports.signOutFailed")}</AlertMessage>
-        </div>
-      ) : null}
+      <KeyReportSignOut onExit={onExit} />
     </>
   );
 }
 
 /**
  * One key's page (dashboard redesign use case 4) for the administrator at
- * `/keys/:id` and for the key owner after key sign-in (R19): one period
+ * `/keys/:id`, for the key owner after key sign-in (R19) and for a group
+ * administrator opening a key of its group (group admin R16): one period
  * picker in the URL (R24), the current limits, the period's KPIs, usage,
  * errors, latency and user agents, the recent requests and the properties.
- * Only the administrator sees the actions, the account columns, the cost by
- * account and the lifetime totals; the owner mode reads only
- * `/api/key-reports/` and never mounts the administrator navigation.
+ * Only the administrator sees its actions, every account column and the
+ * request details; the group administrator sees each request's account
+ * label, the cost by account and the lifetime totals, and its actions only
+ * for keys it may change. The owner and group modes read only
+ * `/api/key-reports/` and never mount the administrator navigation.
  */
 export function KeyPage(props: KeyPageProps) {
   const { t } = useTranslation();
   const { mode } = props;
-  const keyId = props.mode === "admin" ? props.keyId : undefined;
-  const onExit = props.mode === "owner" ? props.onExit : undefined;
+  const keyId = props.mode === "owner" ? undefined : props.keyId;
+  const onExit = props.mode === "admin" ? undefined : props.onExit;
+  const onBack = props.mode === "group" ? props.onBack : undefined;
+  const groupActions = props.mode === "group" ? props.actions : null;
   const admin = mode === "admin";
+  // Cost by account and lifetime totals: the administrator and the group administrator.
+  const extended = mode !== "owner";
   const { period, setPeriod } = useKeyPagePeriod();
   const timezone = useMemo(() => browserTimeZone(), []);
   const query = useKeyPage(mode, keyId, period, timezone);
@@ -115,7 +109,7 @@ export function KeyPage(props: KeyPageProps) {
     onExit(t("keyReports.invalidKey"));
   }, [onExit, t]);
 
-  const unauthorized = mode === "owner" && isUnauthorized(query.error);
+  const unauthorized = !admin && isUnauthorized(query.error);
   useEffect(() => {
     if (unauthorized) endSession();
   }, [unauthorized, endSession]);
@@ -159,6 +153,15 @@ export function KeyPage(props: KeyPageProps) {
     );
   }
 
+  if (onBack && isNotFound(query.error)) {
+    return (
+      <div className="space-y-3 rounded-xl border bg-card p-6" role="alert">
+        <p className="text-sm font-medium">{t("keyPage.notFound")}</p>
+        <Button type="button" size="sm" variant="outline" onClick={onBack}>{t("groupAdmin.backToKeys")}</Button>
+      </div>
+    );
+  }
+
   const errorMessage = getErrorMessageOrNull(query.error) ?? t("keyPage.loadFailed");
   const empty = data !== undefined && data.summary.requests === 0;
   const lastUsed = parseDate(data?.key.lastUsedAt);
@@ -171,10 +174,12 @@ export function KeyPage(props: KeyPageProps) {
         identity={identity}
         details={data?.key ?? null}
         now={now}
+        onBack={onBack}
         actions={
           <>
             {admin && keyId ? <KeyAdminActions keyId={keyId} identity={identity} period={period} /> : null}
-            {onExit ? <OwnerActions period={period} onExit={onExit} /> : null}
+            {groupActions}
+            {mode === "owner" && onExit ? <OwnerActions period={period} onExit={onExit} /> : null}
             <button
               type="button"
               onClick={() => void query.refetch()}
@@ -252,7 +257,7 @@ export function KeyPage(props: KeyPageProps) {
             />
           </div>
           <KeyPropertiesSection mode={mode} details={data.key} directory={directory.data} />
-          {admin ? (
+          {extended ? (
             <>
               {!empty ? <KeyCostByAccountSection rows={data.byAccount ?? []} directory={directory.data} /> : null}
               {data.lifetime ? <KeyLifetimeSection lifetime={data.lifetime} /> : null}

@@ -71,13 +71,49 @@ export function fetchOwnerKeyRequests(query: KeyRequestsQuery, signal?: AbortSig
   return get(`/api/key-reports/requests?${requestParams(query)}`, KeyRequestsResponseSchema, { ...ownerOptions, signal });
 }
 
+function groupKeyPath(keyId: string): string {
+  return `/api/key-reports/group/keys/${encodeURIComponent(keyId)}`;
+}
+
+/**
+ * A key of the group administrator's group, through the report-session
+ * cookie; the server resolves the key within the session's group.
+ */
+export function fetchGroupKeyPage(keyId: string, period: KeyPagePeriod, timezone: string, signal?: AbortSignal): Promise<KeyPageResponse> {
+  return get(`${groupKeyPath(keyId)}/page?${pageParams(period, timezone)}`, KeyPageResponseSchema, { ...ownerOptions, signal });
+}
+
+export function fetchGroupKeyRequests(keyId: string, query: KeyRequestsQuery, signal?: AbortSignal) {
+  return get(`${groupKeyPath(keyId)}/requests?${requestParams(query)}`, KeyRequestsResponseSchema, { ...ownerOptions, signal });
+}
+
+/** The key page of a mode, or undefined when the mode needs a key id it lacks. */
+export function fetchKeyPage(
+  queryClient: QueryClient,
+  mode: KeyPageMode,
+  keyId: string | undefined,
+  period: KeyPagePeriod,
+  timezone: string,
+  signal?: AbortSignal,
+): Promise<KeyPageResponse> {
+  if (mode === "owner") return fetchOwnerKeyPage(period, timezone, signal);
+  if (mode === "group") return fetchGroupKeyPage(keyId ?? "", period, timezone, signal);
+  return fetchAdminKeyPage(queryClient, keyId ?? "", period, timezone, signal);
+}
+
+export function fetchKeyRequests(mode: KeyPageMode, keyId: string | undefined, query: KeyRequestsQuery, signal?: AbortSignal) {
+  if (mode === "owner") return fetchOwnerKeyRequests(query, signal);
+  if (mode === "group") return fetchGroupKeyRequests(keyId ?? "", query, signal);
+  return fetchAdminKeyRequests(keyId ?? "", query, signal);
+}
+
 /** The query key of one scope's page; the owner's has no key id. */
 export function keyPageQueryKey(mode: KeyPageMode, keyId: string | undefined, period: KeyPagePeriod, timezone: string) {
-  return [...KEY_PAGE_QUERY_KEY, mode, mode === "admin" ? keyId ?? "" : "session", period.from, period.to, timezone] as const;
+  return [...KEY_PAGE_QUERY_KEY, mode, mode === "owner" ? "session" : keyId ?? "", period.from, period.to, timezone] as const;
 }
 
 export function keyRequestsQueryKey(mode: KeyPageMode, keyId: string | undefined) {
-  return [...KEY_PAGE_QUERY_KEY, mode, mode === "admin" ? keyId ?? "" : "session", "requests"] as const;
+  return [...KEY_PAGE_QUERY_KEY, mode, mode === "owner" ? "session" : keyId ?? "", "requests"] as const;
 }
 
 /**

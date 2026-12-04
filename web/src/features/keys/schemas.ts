@@ -34,6 +34,7 @@ export const KeyRowSchema = z.object({
   groupName: z.string().nullable(),
   parentId: z.string().nullable().default(null),
   parentName: z.string().nullable().default(null),
+  groupAdmin: z.boolean().default(false),
   status: z.enum(KEY_STATUSES),
   expiresAt: Time.nullable(),
   lastUsedAt: Time.nullable(),
