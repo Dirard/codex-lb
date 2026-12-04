@@ -350,33 +350,33 @@ web/src/__integration__/go-runtime.test.ts
 
 ## Implementation checklist
 
-1. [ ] OpenSpec change `add-group-admin-keys`: proposal, tasks, and spec delta with the ADDED and MODIFIED requirements; validate strictly.
-2. [ ] Domain (R1, R8, R13, R14).
+1. [x] OpenSpec change `add-group-admin-keys`: proposal, tasks, and spec delta with the ADDED and MODIFIED requirements; validate strictly.
+2. [x] Domain (R1, R8, R13, R14).
    - `APIKey.GroupAdmin` and `APIKey.LimitOverrides`.
    - `EffectiveKeyRules` and `LimitOverrideViolation`.
    - `MaskedAccountLabel`.
    - `KeyPageGroupAdmin` scope and `KeyRequestRow.AccountLabel`.
    - Unit tests.
-3. [ ] SQLite (R1, R2, R13, R14).
+3. [x] SQLite (R1, R2, R13, R14).
    - schemaV56 (additive): the `group_admin_group_id` column and the `api_key_limit_overrides` table, both bound to their group.
    - Key read and write of both fields; validation in `SaveAPIKey`.
    - Merged rules at the three sync sites; clearing on a group change and on bulk move.
    - Store tests and the schema version floor.
-4. [ ] Administrator API and session role (R1–R3): `saveKey` optional fields, key responses, session `role` and `group`; route tests.
-5. [ ] Group-admin use case and routes (R4–R12).
+4. [x] Administrator API and session role (R1–R3): `saveKey` optional fields, key responses, session `role` and `group`; route tests.
+5. [x] Group-admin use case and routes (R4–R12).
    - `GroupAdminService` with the summary, accounts, key page, requests and the four writes.
    - Routes under `/api/key-reports/group` and the firewall list.
    - Docstrings name the use-case steps.
    - Route tests.
-6. [ ] Dashboard (R15–R17).
+6. [x] Dashboard (R15–R17).
    - Role routing.
    - The `group-admin` feature: dashboard, keys table, accounts, editor, created-key dialog.
    - `KeyPage` `group` mode.
    - Admin editor switch and own limits; markers on the key page and Keys list.
    - i18n (en, ko, zh-CN); vitest.
-7. [ ] Contract test in `go-runtime.test.ts` (R1, R3, R5–R7, R9, R13).
-8. [ ] Gates (`make check`, `make web-check`, `make web-deps build`, `make test-web-contract`) and browser check of the group dashboard on a local binary with temporary data.
-9. [ ] Release notes `go-v1.21.0`, archive the OpenSpec change and sync the delta, update this spec's checklist, merge and publish.
+7. [x] Contract test in `go-runtime.test.ts` (R1, R3, R5–R7, R9, R13).
+8. [x] Gates (`make check`, `make web-check`, `make web-deps build`, `make test-web-contract`) and browser check of the group dashboard on a local binary with temporary data.
+9. [x] Release notes `go-v1.21.0`, archive the OpenSpec change and sync the delta, update this spec's checklist, merge and publish.
 
 ## Open questions
 
@@ -400,3 +400,8 @@ None blocking.
 - 2026-12-04 (review): the role and the own rules store the group they were granted for (`group_admin_group_id`, `api_key_limit_overrides.group_id`). Older code that moves a key changes only `group_id`, which voids both, so a rollback cannot turn a key into another group's administrator. Moving such a key back to its original group with older code restores them; only newer code clears them on a move.
 - 2026-12-04 (review): group-administrator writes re-check the target in the write transaction and refuse a stale copy with 409. A whole-row write from a copy read before an administrator change would otherwise undo a move, a flag or a new secret.
 - 2026-12-04 (review): the ceiling applies to own rules a save adds or raises. A stored rule above a group rule lowered since stays and is capped, so disabling or rotating a leaked key never needs its limits edited first.
+- 2026-12-04 verification:
+  - gates passed locally: `make check`, `make web-check`, the build, and `make test-web-contract` (20 contract tests, the group-admin case included);
+  - a browser check on a local binary with synthetic data confirmed the dashboard: summary, key page with masked and "Other account" labels and a $10/day own limit, and the accounts view;
+  - a review workflow (four reviewers, a skeptic per dimension, one fixer) confirmed 10 of 15 findings, and all 10 are fixed with regression tests;
+  - the Accounts-tab highlight seen once in the browser check did not reproduce in review.
