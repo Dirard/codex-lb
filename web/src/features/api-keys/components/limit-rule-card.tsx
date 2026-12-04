@@ -51,9 +51,11 @@ export type LimitRuleCardProps = {
   rule: LimitRuleCreate;
   onChange: (rule: LimitRuleCreate) => void;
   onRemove: () => void;
+  /** Model ids of the model filter instead of the administrator's model catalog. */
+  modelOptions?: string[];
 };
 
-export function LimitRuleCard({ rule, onChange, onRemove }: LimitRuleCardProps) {
+export function LimitRuleCard({ rule, onChange, onRemove, modelOptions }: LimitRuleCardProps) {
   const { t } = useTranslation();
   const fieldId = useId();
   const isCost = rule.limitType === "cost_usd";
@@ -165,6 +167,7 @@ export function LimitRuleCard({ rule, onChange, onRemove }: LimitRuleCardProps) 
       <div>
         <p className="text-xs text-muted-foreground">{t("apiKeys.limitRule.modelFilter")}</p>
         <ModelMultiSelect
+          options={modelOptions}
           value={modelFilterArray}
           onChange={(models) => {
             if (isCredits) return;

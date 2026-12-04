@@ -6,6 +6,7 @@ import { Badge } from "@/components/ui/badge";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Skeleton } from "@/components/ui/skeleton";
 import { LimitUsageBar } from "@/features/api-keys/components/api-key-limit-usage";
+import { GroupAdminBadge } from "@/features/api-keys/components/group-admin-badge";
 import { formatKeyLimitValue } from "@/features/api-keys/components/limit-rules-utils";
 import { KeyRowActions } from "@/features/keys/components/key-row-actions";
 import type { KeyOrder } from "@/features/keys/api";
@@ -203,6 +204,7 @@ export function KeysTable({ rows, loading, sort, order, selected, onSelect, onSo
                         {row.name}
                       </a>
                       <span className="block font-mono text-[11px] text-muted-foreground">{row.prefix}</span>
+                      {row.groupAdmin ? <GroupAdminBadge className="mt-0.5 text-[10px]" /> : null}
                       {row.parentId ? (
                         <span className="block truncate text-[11px] text-muted-foreground">
                           {t("keys.table.forkOf", { name: row.parentName || row.parentId })}

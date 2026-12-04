@@ -46,6 +46,7 @@ export function keyRowFromApiKey(key: ApiKey, groups: AccountGroup[], now = Date
     groupName: groups.find((group) => group.id === key.groupId)?.name ?? null,
     parentId: key.fork?.parentId ?? null,
     parentName: key.fork?.parentName ?? null,
+    groupAdmin: key.groupAdmin,
     status: keyStatus(key, now),
     expiresAt: key.expiresAt,
     lastUsedAt: key.lastUsedAt,
