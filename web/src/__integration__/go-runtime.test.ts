@@ -29,6 +29,7 @@ import { OverviewResponseSchema } from "@/features/overview/schemas";
 import { DirectorySchema } from "@/features/search/api";
 import { GroupsSummarySchema } from "@/features/groups/schemas";
 import { KeyBulkResponseSchema, KeyIdsSchema, KeysPageSchema } from "@/features/keys/schemas";
+import { GroupAdminAccountsSchema, GroupAdminSummarySchema, GroupKeySecretSchema } from "@/features/group-admin/schemas";
 
 // Exercise the dashboard's real parsers against a freshly built binary rather
 // than teaching mocks the same contract mistake as the server. No ChatGPT
@@ -222,6 +223,67 @@ describe.skipIf(!binary)("Go runtime dashboard contracts", () => {
     expect((await owner(`/api/key-reports/page?api_key_id=${created.id}`)).status).toBe(400);
     await request(`/api/api-keys/${created.id}`, "DELETE");
     expect((await owner("/api/key-reports/page")).status).toBe(401);
+  });
+
+  it("lets a group administrator key read its group and manage the group's plain keys", async () => {
+    const team = AccountGroupSchema.parse(await request("/api/account-groups/", "POST", {
+      name: "Contract admin group", accountIds: [], limits: [{ limitType: "cost_usd", limitWindow: "daily", maxValue: 50_000_000 }],
+    }));
+    const lead = ApiKeyCreateResponseSchema.parse(await request("/api/api-keys/", "POST", { name: "contract lead", groupId: team.id }));
+    const member = ApiKeyCreateResponseSchema.parse(await request("/api/api-keys/", "POST", { name: "contract member", groupId: team.id }));
+    const marked = ApiKeySchema.parse(await request(`/api/api-keys/${lead.id}`, "PATCH", { groupAdmin: true }));
+    expect(marked.groupAdmin).toBe(true);
+    const signIn = async (secret: string) => {
+      const login = await fetch(`${base}/api/key-reports/session`, {
+        method: "POST", headers: { Authorization: `Bearer ${secret}` }, signal: AbortSignal.timeout(4_000),
+      });
+      expect(login.status).toBe(200);
+      return { cookie: (login.headers.get("set-cookie") ?? "").split(";")[0], state: await login.json() };
+    };
+    const leadSession = await signIn(lead.key);
+    expect(leadSession.state).toEqual({ authenticated: true, role: "group_admin", group: { id: team.id, name: "Contract admin group" } });
+    const call = (route: string, method = "GET", body?: unknown, sessionCookie = leadSession.cookie) => fetch(base + route, {
+      method, signal: AbortSignal.timeout(4_000),
+      headers: { Cookie: sessionCookie, ...(body !== undefined ? { "Content-Type": "application/json" } : {}) },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+    const summaryResponse = await call("/api/key-reports/group?timezone=UTC");
+    expect(summaryResponse.status).toBe(200);
+    expect(summaryResponse.headers.get("cache-control")).toBe("no-store");
+    const summary = GroupAdminSummarySchema.parse(await summaryResponse.json());
+    expect(summary.group).toMatchObject({ id: team.id, accountCount: 0 });
+    expect(summary.keys.find((key) => key.id === lead.id)).toMatchObject({ isCurrent: true, groupAdmin: true, editable: false });
+    expect(summary.keys.find((key) => key.id === member.id)).toMatchObject({ isCurrent: false, editable: true });
+    expect(GroupAdminAccountsSchema.parse(await (await call("/api/key-reports/group/accounts")).json()).accounts).toEqual([]);
+    const page = await (await call(`/api/key-reports/group/keys/${member.id}/page?timezone=UTC`)).json();
+    expect(KeyPageResponseSchema.parse(page)).toMatchObject({ scope: "group_admin", key: { id: member.id } });
+    expect(page).toHaveProperty("lifetime");
+    expect(page).toHaveProperty("byAccount");
+    expect(page).not.toHaveProperty("shell");
+    KeyRequestsResponseSchema.parse(await (await call(`/api/key-reports/group/keys/${member.id}/requests?limit=5`)).json());
+    const created = await call("/api/key-reports/group/keys", "POST", {
+      name: "contract created", limitOverrides: [{ limitType: "cost_usd", limitWindow: "daily", maxValue: 10_000_000, modelFilter: null }],
+    });
+    expect(created.status).toBe(201);
+    const secret = GroupKeySecretSchema.parse(await created.json());
+    expect(secret.key).toMatch(/^sk-clb-/);
+    const above = await call("/api/key-reports/group/keys", "POST", {
+      name: "contract above", limitOverrides: [{ limitType: "cost_usd", limitWindow: "daily", maxValue: 90_000_000, modelFilter: null }],
+    });
+    expect(above.status).toBe(400);
+    expect((await above.json()).error.code).toBe("limit_above_group");
+    expect((await call(`/api/key-reports/group/keys/${lead.id}`, "PATCH", { isActive: false })).status).toBe(403);
+    expect((await call(`/api/key-reports/group/keys/${member.id}`, "PATCH", { isActive: false })).status).toBe(200);
+    expect((await call(`/api/key-reports/group/keys/${secret.apiKey?.id}`, "DELETE")).status).toBe(204);
+    const disabledLogin = await fetch(`${base}/api/key-reports/session`, {
+      method: "POST", headers: { Authorization: `Bearer ${member.key}` }, signal: AbortSignal.timeout(4_000),
+    });
+    expect(disabledLogin.status).toBe(401);
+    await request(`/api/api-keys/${member.id}`, "PATCH", { isActive: true });
+    const owner = await signIn(member.key);
+    expect(owner.state).toMatchObject({ authenticated: true, role: "owner" });
+    expect((await call("/api/key-reports/group", "GET", undefined, owner.cookie)).status).toBe(403);
+    for (const id of [lead.id, member.id]) await request(`/api/api-keys/${id}`, "DELETE");
   });
 
   it("saves a key's request pool, shows it on the key page and gates model requests with it", async () => {

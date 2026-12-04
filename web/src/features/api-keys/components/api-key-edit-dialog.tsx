@@ -255,6 +255,7 @@ function ApiKeyEditForm({ apiKey, busy, onSubmit, onClose }: ApiKeyEditFormProps
     }
     if (
       grouped &&
+      !isFork &&
       (groupChanged ? normalizedOverrides.length > 0 : hasLimitRuleChanges(initialLimitOverrides, draft.limitOverrides))
     ) {
       payload.limitOverrides = normalizedOverrides;
@@ -535,7 +536,8 @@ function ApiKeyEditForm({ apiKey, busy, onSubmit, onClose }: ApiKeyEditFormProps
           <div className="max-h-[55vh] space-y-3 overflow-y-auto overscroll-contain pl-1 pr-2 max-sm:mt-3 max-sm:border-t max-sm:pt-3">
             <h4 className="sticky top-0 bg-background pb-1 text-xs font-semibold uppercase tracking-wider text-muted-foreground">{t("apiKeys.form.limits")}</h4>
             {grouped ? (
-              selectedGroup ? (
+              // A fork's limits are bound to its parent; it has no own limits.
+              selectedGroup && !isFork ? (
                 // Keyed by group: a new group starts a new set of own limits.
                 <LimitRulesEditor
                   key={selectedGroup.id}
