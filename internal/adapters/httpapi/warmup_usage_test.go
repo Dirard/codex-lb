@@ -11,10 +11,182 @@ import (
 	"testing"
 	"time"
 
+	"codex-lb/internal/adapters/chatgpt"
 	"codex-lb/internal/adapters/provider"
 	"codex-lb/internal/application"
 	"codex-lb/internal/domain"
 )
+
+func TestManualProbeQuotaRecovery(t *testing.T) {
+	const paid = `{"input_tokens":20,"output_tokens":10}`
+	for _, test := range []struct {
+		name, usage, flags               string
+		used                             int
+		unpriced, newerRefusal           bool
+		renewal, newerProbe, newerDenial bool
+		before, want                     domain.AccountStatus
+	}{
+		{name: "settled", usage: paid, used: 3, want: domain.AccountActive},
+		{name: "confirmed_zero", usage: `{"input_tokens":0,"output_tokens":0}`, before: domain.AccountRateLimited, want: domain.AccountActive},
+		{name: "denied", usage: paid, flags: `"allowed":false,`, used: 3, want: domain.AccountQuotaExceeded},
+		{name: "exhausted", usage: paid, used: 100, want: domain.AccountQuotaExceeded},
+		{name: "unknown_usage", usage: "null", used: 3, want: domain.AccountQuotaExceeded},
+		{name: "failed_probe_during_renewal", renewal: true, usage: "null", used: 3, want: domain.AccountQuotaExceeded},
+		{name: "unpriced", usage: paid, used: 3, unpriced: true, want: domain.AccountQuotaExceeded},
+		{name: "newer_refusal", usage: paid, used: 3, newerRefusal: true, want: domain.AccountQuotaExceeded},
+		{name: "newer_probe_refused", usage: paid, used: 3, newerProbe: true, want: domain.AccountQuotaExceeded},
+		{name: "intervening_usage_denial", usage: paid, used: 3, newerDenial: true, want: domain.AccountQuotaExceeded},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			server, store, cookie := newAccountsListServer(t, nil)
+			ctx := context.Background()
+			now := time.Now().UTC()
+			account := domain.Account{ID: "probe-account", Kind: domain.AccountChatGPT, ChatGPTAccountID: "synthetic-probe",
+				Email: "probe@example.invalid", PlanType: "plus", Status: domain.AccountQuotaExceeded, CreatedAt: now}
+			if test.before != "" {
+				account.Status = test.before
+			}
+			if test.renewal {
+				account.PlanType = "free"
+			}
+			if err := store.SaveAccount(ctx, account); err != nil {
+				t.Fatal(err)
+			}
+			if err := store.SaveAccountCredential(ctx, encryptHTTPTestToken(t, server, account.ID)); err != nil {
+				t.Fatal(err)
+			}
+			minutes, reset := 1439, now.Add(time.Hour)
+			if err := store.SaveAccountQuota(ctx, domain.AccountQuota{AccountID: account.ID, Window: "primary",
+				WindowMinutes: &minutes, UsedPercent: 100, ResetAt: &reset, ObservedAt: now.Add(-time.Minute)}); err != nil {
+				t.Fatal(err)
+			}
+			if test.newerRefusal {
+				if err := store.EnsureLocalProxyKey(ctx); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := store.ReserveUsage(ctx, domain.ReservationRequest{ID: "continuation", APIKeyID: domain.LocalProxyKeyID,
+					AccountID: account.ID, Continuation: true, Model: "gpt-6-sol", Now: now}); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			var probes, polls atomic.Int64
+			var otherProbe *application.WarmupService
+			var usage *application.AccountUsageService
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/responses":
+					if probes.Add(1) == 2 && test.newerProbe {
+						w.WriteHeader(http.StatusTooManyRequests)
+						fmt.Fprint(w, `{"error":{"code":"usage_limit_reached"}}`)
+						return
+					}
+					if test.newerProbe {
+						if _, err := otherProbe.ProbeAccount(r.Context(), account.ID, ""); err != nil {
+							t.Error(err)
+						}
+					}
+					if test.newerDenial {
+						if err := usage.RefreshAccountUsage(r.Context(), account.ID); err != nil {
+							t.Error(err)
+						}
+					}
+					if test.newerRefusal {
+						event := domain.UsageEvent{RequestID: "continuation", AccountID: account.ID, Model: "gpt-6-sol",
+							Status: "error", ErrorCode: "quota_exceeded", RequestedAt: now}
+						if _, err := store.SettleUsage(r.Context(), event.RequestID, domain.UsageSettlement{Status: "failed", Event: event}); err != nil {
+							t.Error(err)
+						}
+						if err := store.RecordAccountOutcome(r.Context(), account.ID, event.RequestID, true, false); err != nil {
+							t.Error(err)
+						}
+					}
+					w.Header().Set("Content-Type", "text/event-stream")
+					fmt.Fprintf(w, `data: {"type":"response.completed","response":{"id":"probe","status":"completed","output":[],"usage":%s}}`+"\n\n", test.usage)
+				case "/backend-api/wham/usage":
+					if polls.Add(1) == 1 && test.newerDenial {
+						fmt.Fprint(w, `{"plan_type":"plus","rate_limit":{"allowed":false,"limit_reached":true}}`)
+						return
+					}
+					if saved, err := store.GetAccount(r.Context(), account.ID); err != nil || saved.Status != account.Status {
+						t.Errorf("account reopened before fresh usage: %s %v", saved.Status, err)
+					}
+					if test.want == domain.AccountActive {
+						totals, err := store.UsageTotals(r.Context(), "", account.ID)
+						if err != nil || totals.RequestCount != 1 || (totals.Usage.CostMicrodollars > 0) != (test.usage == paid) {
+							t.Errorf("probe not settled before usage refresh: %+v %v", totals, err)
+						}
+					}
+					fmt.Fprintf(w, `{"plan_type":"plus","rate_limit":{%s"primary_window":{"used_percent":%d,"limit_window_seconds":604800,"reset_at":%d}}}`,
+						test.flags, test.used, reset.Unix())
+				default:
+					t.Errorf("unexpected upstream operation: %s", r.URL.Path)
+					w.WriteHeader(http.StatusNotFound)
+				}
+			}))
+			defer upstream.Close()
+			tokens := cipherTokenSource{cipher: server.cipher}
+			client := chatgpt.NewUsageClient(chatgpt.UsageConfig{BaseURL: upstream.URL, HTTPClient: upstream.Client()})
+			clock := func() time.Time { return now }
+			usage = application.NewAccountUsageService(store, tokens, client, store, clock)
+			usage.ConfigureQuotaRecovery(store)
+			adapter := provider.New(store, tokens, server.cipher, provider.Config{HTTPClient: upstream.Client(), ChatGPTBaseURL: upstream.URL})
+			defer adapter.Close()
+			otherProbe = application.NewWarmupService(store, adapter, store, nativeAdmission{}, nil, clock)
+			server.ConfigureWarmups(application.NewWarmupService(store, adapter, store, nativeAdmission{}, usage, clock))
+			body := `{}`
+			if test.unpriced {
+				body = `{"model":"synthetic-unpriced"}`
+			}
+			request := httptest.NewRequest(http.MethodPost, "http://localhost/api/accounts/probe-account/probe", strings.NewReader(body))
+			request.Header.Set("Content-Type", "application/json")
+			request.AddCookie(cookie)
+			response := serve(server.Handler(nil, nil), request)
+			wantProbes, wantPolls := int64(1), int64(1)
+			if test.newerProbe {
+				wantProbes++
+			}
+			if test.newerDenial {
+				wantPolls++
+			}
+			if probes.Load() != wantProbes || polls.Load() != wantPolls {
+				t.Fatalf("probe calls=%d usage polls=%d: %d %s", probes.Load(), polls.Load(), response.Code, response.Body.String())
+			}
+			saved, err := store.GetAccount(ctx, account.ID)
+			if err != nil || saved.Status != test.want {
+				t.Fatalf("saved status = %s want %s: %v", saved.Status, test.want, err)
+			}
+			if test.renewal {
+				if err := usage.RefreshAccountUsage(ctx, account.ID); err != nil {
+					t.Fatal(err)
+				}
+				saved, err := store.GetAccount(ctx, account.ID)
+				if err != nil || saved.Status != domain.AccountActive || saved.PlanType != "plus" {
+					t.Fatalf("poll after failed probe: status=%s plan=%s err=%v", saved.Status, saved.PlanType, err)
+				}
+			}
+			if test.usage == "null" || test.unpriced {
+				pending, err := store.ListReservationsNeedingReconciliation(ctx, "", 10)
+				if response.Code != http.StatusBadGateway || err != nil || len(pending) != 1 {
+					t.Fatalf("unknown usage: status=%d pending=%d err=%v", response.Code, len(pending), err)
+				}
+				return
+			}
+			var result struct {
+				AccountStatusBefore, AccountStatusAfter            domain.AccountStatus
+				PrimaryUsedPercentAfter, SecondaryUsedPercentAfter *float64
+			}
+			if response.Code != http.StatusOK || json.Unmarshal(response.Body.Bytes(), &result) != nil ||
+				result.AccountStatusBefore != account.Status || result.AccountStatusAfter != test.want {
+				t.Fatalf("probe status: %d %s", response.Code, response.Body.String())
+			}
+			if test.want == domain.AccountActive && (result.PrimaryUsedPercentAfter != nil ||
+				result.SecondaryUsedPercentAfter == nil || *result.SecondaryUsedPercentAfter != float64(test.used)) {
+				t.Fatalf("weekly-only quota did not replace daily primary: %s", response.Body.String())
+			}
+		})
+	}
+}
 
 func TestManualProbePreservesWarmupAccounting(t *testing.T) {
 	for _, test := range []struct {

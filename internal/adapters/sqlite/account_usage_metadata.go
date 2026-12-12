@@ -8,12 +8,25 @@ import (
 	"math"
 	"time"
 
+	"codex-lb/internal/application"
 	"codex-lb/internal/domain"
 )
 
 // SaveAccountUsageSnapshot commits one provider observation as short SQLite
 // work. An absent credit/additional field leaves prior explicit evidence alone.
 func (s *Store) SaveAccountUsageSnapshot(ctx context.Context, snapshot domain.AccountUsageSnapshot) error {
+	return s.saveUsageSnapshot(ctx, snapshot, nil, false, false)
+}
+
+// SaveBlockedUsage commits a pending renewal or a confirmed recovery together with its observation.
+func (s *Store) SaveBlockedUsage(ctx context.Context, snapshot domain.AccountUsageSnapshot, checkpoint application.QuotaCheckpoint, recoverQuota, pendingRenewal bool) error {
+	if checkpoint.Version < 0 || snapshot.ExpectedAccount == nil || recoverQuota && (!snapshot.ReplaceQuotaWindows || pendingRenewal) {
+		return ErrInvalid
+	}
+	return s.saveUsageSnapshot(ctx, snapshot, &checkpoint, recoverQuota, pendingRenewal)
+}
+
+func (s *Store) saveUsageSnapshot(ctx context.Context, snapshot domain.AccountUsageSnapshot, checkpoint *application.QuotaCheckpoint, recoverQuota, pendingRenewal bool) error {
 	if snapshot.AccountID == "" || snapshot.ObservedAt.IsZero() {
 		return ErrInvalid
 	}
@@ -54,9 +67,26 @@ func (s *Store) SaveAccountUsageSnapshot(ctx context.Context, snapshot domain.Ac
 	pendingPlan := false
 	err := s.write(ctx, func(ctx context.Context, tx *sql.Tx) error {
 		var err error
-		pendingPlan, err = prepareUsageIdentityTx(ctx, tx, snapshot)
+		pendingPlan, err = prepareUsageIdentityTx(ctx, tx, snapshot, checkpoint, pendingRenewal)
 		if err != nil || pendingPlan {
 			return err
+		}
+		if recoverQuota {
+			// A direct quota write can be newer than the last complete observation.
+			res, err := tx.ExecContext(ctx, recoverAccountQuotaSQL+`
+ AND NOT EXISTS (SELECT 1 FROM account_quotas WHERE account_id=accounts.id
+ AND window IN ('primary','secondary','monthly') AND observed_at>?)`,
+				snapshot.AccountID, snapshot.ExpectedAccount.Generation, checkpoint.Version, millis(snapshot.ObservedAt))
+			if err != nil {
+				return err
+			}
+			n, err := res.RowsAffected()
+			if err != nil {
+				return err
+			}
+			if n == 0 {
+				return ErrConflict
+			}
 		}
 		if snapshot.ReplaceQuotaWindows {
 			if err := replaceAccountQuotaWindowsTx(ctx, tx, snapshot); err != nil {

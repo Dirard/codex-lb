@@ -8,13 +8,14 @@ import (
 	"strings"
 	"time"
 
+	"codex-lb/internal/application"
 	"codex-lb/internal/domain"
 )
 
 // prepareUsageIdentityTx fences older fetches and handles the legacy two-sample
 // confirmation for a workspace-less paid-to-free downgrade. It updates only
 // identity metadata; status, operator policy and ciphertext are never written.
-func prepareUsageIdentityTx(ctx context.Context, tx *sql.Tx, snapshot domain.AccountUsageSnapshot) (bool, error) {
+func prepareUsageIdentityTx(ctx context.Context, tx *sql.Tx, snapshot domain.AccountUsageSnapshot, checkpoint *application.QuotaCheckpoint, pendingRenewal bool) (bool, error) {
 	started := snapshot.FetchStartedAt
 	if started.IsZero() {
 		started = snapshot.ObservedAt
@@ -65,16 +66,29 @@ func prepareUsageIdentityTx(ctx context.Context, tx *sql.Tx, snapshot domain.Acc
 		snapshot.ReportedWorkspaceLabel != "" || snapshot.ReportedSeatType != "" {
 		return false, ErrInvalid
 	}
-	var previousStart int64
+	var previousStart, observation int64
 	var pendingFrom string
 	var pendingCount int
-	err = tx.QueryRowContext(ctx, `SELECT fetch_started_at,pending_free_from_plan,pending_free_count
- FROM account_usage_observation WHERE account_id=?`, snapshot.AccountID).Scan(&previousStart, &pendingFrom, &pendingCount)
+	err = tx.QueryRowContext(ctx, `SELECT rowid,fetch_started_at,pending_free_from_plan,pending_free_count
+ FROM account_usage_observation WHERE account_id=?`, snapshot.AccountID).Scan(&observation, &previousStart, &pendingFrom, &pendingCount)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return false, err
 	}
 	if err == nil && previousStart > millis(started) {
 		return false, ErrConflict
+	}
+	if checkpoint != nil && observation != checkpoint.Observation {
+		return false, ErrConflict
+	}
+	if pendingRenewal {
+		var version int64
+		if err := tx.QueryRowContext(ctx, `SELECT coalesce((SELECT reservation_rowid FROM account_outcomes WHERE account_id=?),0)`,
+			snapshot.AccountID).Scan(&version); err != nil {
+			return false, err
+		}
+		if version != checkpoint.Version {
+			return false, ErrConflict
+		}
 	}
 	plan := strings.ToLower(strings.TrimSpace(snapshot.ReportedPlanType))
 	if plan != "" && plan != "free" && !knownPaidPlan(plan) {
@@ -112,13 +126,15 @@ func prepareUsageIdentityTx(ctx context.Context, tx *sql.Tx, snapshot domain.Acc
 			pending = pendingCount < 2
 		}
 	}
-	if knownPaidPlan(plan) || plan == "free" && !pending {
+	if pendingRenewal {
+		// A pending downgrade always starts on a paid plan. "free" records the reverse transition.
+		pendingFrom, pendingCount = "free", 0
+	} else if knownPaidPlan(plan) || plan == "free" && !pending || pendingFrom == "free" {
 		pendingFrom, pendingCount = "", 0
 	}
-	if _, err := tx.ExecContext(ctx, `INSERT INTO account_usage_observation
- (account_id,fetch_started_at,pending_free_from_plan,pending_free_count) VALUES(?,?,?,?)
- ON CONFLICT(account_id) DO UPDATE SET fetch_started_at=excluded.fetch_started_at,
- pending_free_from_plan=excluded.pending_free_from_plan,pending_free_count=excluded.pending_free_count`,
+	// A new rowid distinguishes observations even when both fetches start in the same millisecond.
+	if _, err := tx.ExecContext(ctx, `INSERT OR REPLACE INTO account_usage_observation
+ (account_id,fetch_started_at,pending_free_from_plan,pending_free_count) VALUES(?,?,?,?)`,
 		snapshot.AccountID, millis(started), pendingFrom, pendingCount); err != nil {
 		return false, err
 	}

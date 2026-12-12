@@ -53,6 +53,7 @@ type UsageSnapshot struct {
 	SeatType         string
 	RateLimitAllowed *bool
 	RateLimitReached *bool
+	WeeklyOnly       bool // A single seven-day primary, distinct from a missing primary.
 	Primary          *UsageWindow
 	Secondary        *UsageWindow
 	Monthly          *UsageWindow
@@ -177,16 +178,21 @@ func (s *AccountUsageService) accessToken(ctx context.Context, account domain.Ac
 // quota block after a confirmed reset. It never disables an active owner or
 // overwrites credentials, operator policy or a newer provider outcome.
 func (s *AccountUsageService) RefreshAccountUsage(ctx context.Context, accountID string) error {
-	_, _, err := s.refreshAccountUsage(ctx, accountID, -1, false)
+	_, _, err := s.refreshAccountUsage(ctx, accountID, -1, false, nil)
 	return err
 }
 
 func (s *AccountUsageService) RefreshAccountUsageForGeneration(ctx context.Context, accountID string, generation int64) error {
-	_, _, err := s.refreshAccountUsage(ctx, accountID, generation, false)
+	_, _, err := s.refreshAccountUsage(ctx, accountID, generation, false, nil)
 	return err
 }
 
-func (s *AccountUsageService) refreshAccountUsage(ctx context.Context, accountID string, generation int64, captureBefore bool) ([]domain.AccountQuota, []domain.AccountQuota, error) {
+func (s *AccountUsageService) RefreshAfterProbe(ctx context.Context, accountID string, generation int64, probe ProbeOutcome) error {
+	_, _, err := s.refreshAccountUsage(ctx, accountID, generation, false, &probe)
+	return err
+}
+
+func (s *AccountUsageService) refreshAccountUsage(ctx context.Context, accountID string, generation int64, captureBefore bool, probe *ProbeOutcome) ([]domain.AccountQuota, []domain.AccountQuota, error) {
 	account, err := s.accounts.GetAccount(ctx, accountID)
 	if generation >= 0 && account.Generation != generation {
 		return nil, nil, domain.ErrConflict
@@ -196,9 +202,11 @@ func (s *AccountUsageService) refreshAccountUsage(ctx context.Context, accountID
 	}
 	var before []domain.AccountQuota
 	canRecover := s.quotaRecovery != nil && quotaBlockedStatus(account.Status) && !account.RequiresEgressDecision
-	var outcomeVersion int64
-	if canRecover {
-		outcomeVersion, err = s.quotaRecovery.CaptureQuotaOutcome(ctx, accountID)
+	var checkpoint QuotaCheckpoint
+	if canRecover && probe != nil && probe.Settled {
+		checkpoint = probe.QuotaCheckpoint
+	} else if canRecover {
+		checkpoint, err = s.quotaRecovery.CaptureQuotaCheckpoint(ctx, accountID)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -250,10 +258,21 @@ func (s *AccountUsageService) refreshAccountUsage(ctx context.Context, accountID
 	if !accountPlanTypes[reportedPlan] {
 		reportedPlan = ""
 	}
-	windowsAvailable := quotaWindowsAvailable(before, after, refreshStarted)
 	replaceQuotas := completeQuotas && len(after) > 0
-	if canRecover && !windowsAvailable {
-		replaceQuotas = false
+	var recoverQuota, pendingRenewal bool
+	if canRecover {
+		permission, denied := rateLimitPermission(snapshot)
+		available := quotaWindowsAvailable(nil, after, refreshStarted)
+		allPresent := quotaWindowsAvailable(before, after, refreshStarted)
+		paid := paidQuotaLayout(reportedPlan, snapshot, before)
+		fromFree := checkpoint.PendingRenewal || account.PlanType == "free" && reportedPlan != "" && reportedPlan != "free"
+		if !denied && completeQuotas && available && (paid || allPresent) && (probe == nil || probe.Settled) {
+			renewed := paid && fromFree && snapshot.Secondary.ResetAt != nil && snapshot.Secondary.ResetAt.After(observedAt)
+			recoverQuota = permission || renewed || probe != nil || quotaResetAdvanced(before, after, refreshStarted, observedAt)
+		}
+		// Missing windows or a failed probe can leave a confirmed upgrade awaiting its first usable poll.
+		pendingRenewal = fromFree && !recoverQuota && !denied && reportedPlan != "free" && (len(after) == 0 || available)
+		replaceQuotas = replaceQuotas && (allPresent || recoverQuota)
 	}
 	stored := domain.AccountUsageSnapshot{AccountID: account.ID, ObservedAt: observedAt,
 		FetchStartedAt: refreshStarted, ExpectedAccount: &account, ExpectedCredential: &credential,
@@ -275,7 +294,12 @@ func (s *AccountUsageService) refreshAccountUsage(ctx context.Context, accountID
 		}
 	}
 	stored.AdditionalQuotas = mergeAdditionalQuotas(account.ID, snapshot.AdditionalQuotas, observedAt)
-	if err := s.accounts.SaveAccountUsageSnapshot(ctx, stored); err != nil {
+	if canRecover {
+		err = s.quotaRecovery.SaveBlockedUsage(ctx, stored, checkpoint, recoverQuota, pendingRenewal)
+	} else {
+		err = s.accounts.SaveAccountUsageSnapshot(ctx, stored)
+	}
+	if err != nil {
 		if errors.Is(err, domain.ErrPlanConfirmationPending) {
 			return nil, nil, nil
 		}
@@ -284,13 +308,6 @@ func (s *AccountUsageService) refreshAccountUsage(ctx context.Context, accountID
 	s.mu.Lock()
 	s.usageSeen[accountGenerationKey{accountID: account.ID, generation: account.Generation}] = snapshot
 	s.mu.Unlock()
-	permission, denied := rateLimitPermission(snapshot)
-	if canRecover && !denied && completeQuotas &&
-		(quotaResetAvailable(before, after, refreshStarted, observedAt) || permission && windowsAvailable) {
-		if _, err := s.quotaRecovery.RecoverAccountQuota(ctx, accountID, outcomeVersion, account.Generation); err != nil {
-			return nil, nil, err
-		}
-	}
 	return before, after, nil
 }
 
@@ -391,7 +408,7 @@ func (s *AccountUsageService) RefreshAll(ctx context.Context) error {
 			continue
 		}
 		refreshStarted := s.now().UTC()
-		before, after, err := s.refreshAccountUsage(ctx, account.ID, account.Generation, s.limitWarmup != nil)
+		before, after, err := s.refreshAccountUsage(ctx, account.ID, account.Generation, s.limitWarmup != nil, nil)
 		if err == nil && s.limitWarmup != nil && len(after) != 0 {
 			_, _ = s.limitWarmup.RunAfterUsageRefresh(ctx, account.ID, account.Generation, before, after, refreshStarted)
 		}

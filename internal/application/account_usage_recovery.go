@@ -7,11 +7,20 @@ import (
 	"codex-lb/internal/domain"
 )
 
+// QuotaCheckpoint pairs the last provider outcome with the accepted usage
+// observation. Either can change while a probe or usage fetch is in flight.
+type QuotaCheckpoint struct {
+	Version        int64
+	Observation    int64
+	PendingRenewal bool
+}
+
 // AccountQuotaRecovery applies the confirmed-reset transition without writing
 // a stale full Account snapshot over credentials or administrator policy.
 type AccountQuotaRecovery interface {
-	CaptureQuotaOutcome(context.Context, string) (int64, error)
+	CaptureQuotaCheckpoint(context.Context, string) (QuotaCheckpoint, error)
 	RecoverAccountQuota(context.Context, string, int64, int64) (bool, error)
+	SaveBlockedUsage(ctx context.Context, snapshot domain.AccountUsageSnapshot, checkpoint QuotaCheckpoint, recoverQuota, pendingRenewal bool) error
 }
 
 func (s *AccountUsageService) ConfigureQuotaRecovery(store AccountQuotaRecovery) {
@@ -33,30 +42,36 @@ func rateLimitPermission(snapshot UsageSnapshot) (allowed, denied bool) {
 		snapshot.RateLimitReached != nil && !*snapshot.RateLimitReached, denied
 }
 
-func quotaResetAvailable(before, after []domain.AccountQuota, started, observed time.Time) bool {
-	current := make(map[string]domain.AccountQuota, len(after))
-	for _, quota := range after {
-		if quota.Window != "primary" && quota.Window != "secondary" && quota.Window != "monthly" {
-			continue
-		}
-		if quota.UsedPercent >= 100 || quota.ObservedAt.Before(started) {
-			return false
-		}
-		current[quota.Window] = quota
+// A renewed paid allowance can supersede a Free monthly or daily window.
+// Only an exact lone weekly primary proves that a normal five-hour window went away.
+func paidQuotaLayout(plan string, snapshot UsageSnapshot, before []domain.AccountQuota) bool {
+	const dayMinutes = 24 * 60
+	const weekMinutes = 7 * dayMinutes
+	week := snapshot.Secondary
+	if plan == "" || plan == "free" || snapshot.Monthly != nil || week == nil ||
+		week.WindowMinutes == nil || *week.WindowMinutes != weekMinutes {
+		return false
 	}
-	reset := false
+	if snapshot.Primary != nil || snapshot.WeeklyOnly {
+		return true
+	}
 	for _, old := range before {
-		if old.Window != "primary" && old.Window != "secondary" && old.Window != "monthly" {
-			continue
-		}
-		fresh, ok := current[old.Window]
-		if !ok {
-			return false // An omitted governing window is not proof of recovery.
-		}
-		if old.ResetAt != nil && !old.ResetAt.After(started) && fresh.ResetAt != nil &&
-			fresh.ResetAt.After(observed) && fresh.ResetAt.Sub(*old.ResetAt) >= time.Minute {
-			reset = true
+		if old.Window == "primary" {
+			// Provider windows are truncated to minutes, so a day can appear as 1439.
+			return old.WindowMinutes != nil && (*old.WindowMinutes == dayMinutes-1 || *old.WindowMinutes == dayMinutes || *old.WindowMinutes == weekMinutes)
 		}
 	}
-	return reset
+	return true
+}
+
+// Check reset evidence only after checking availability of the governing layout.
+func quotaResetAdvanced(before, after []domain.AccountQuota, started, observed time.Time) bool {
+	for _, old := range before {
+		fresh := quotaByWindow(after, old.Window)
+		if old.ResetAt != nil && !old.ResetAt.After(started) && fresh != nil && fresh.ResetAt != nil &&
+			fresh.ResetAt.After(observed) && fresh.ResetAt.Sub(*old.ResetAt) >= time.Minute {
+			return true
+		}
+	}
+	return false
 }

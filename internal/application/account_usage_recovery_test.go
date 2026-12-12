@@ -13,8 +13,15 @@ type recoveryTestStore struct {
 	version  int64
 }
 
-func (s *recoveryTestStore) CaptureQuotaOutcome(context.Context, string) (int64, error) {
-	return s.version, nil
+func (s *recoveryTestStore) CaptureQuotaCheckpoint(context.Context, string) (QuotaCheckpoint, error) {
+	return QuotaCheckpoint{Version: s.version}, nil
+}
+func (s *recoveryTestStore) SaveBlockedUsage(ctx context.Context, snapshot domain.AccountUsageSnapshot, checkpoint QuotaCheckpoint, recoverQuota, _ bool) error {
+	if err := s.accounts.SaveAccountUsageSnapshot(ctx, snapshot); err != nil || !recoverQuota {
+		return err
+	}
+	_, err := s.RecoverAccountQuota(ctx, snapshot.AccountID, checkpoint.Version, snapshot.ExpectedAccount.Generation)
+	return err
 }
 func (s *recoveryTestStore) RecoverAccountQuota(_ context.Context, id string, version, generation int64) (bool, error) {
 	s.accounts.mu.Lock()

@@ -33,6 +33,7 @@ type WarmupAdmission interface {
 
 // WarmupLedger shares settlement and reconciliation, not client key budgets.
 type WarmupLedger interface {
+	CaptureQuotaCheckpoint(context.Context, string) (QuotaCheckpoint, error)
 	ReserveWarmupUsage(context.Context, string, string, string, int64, bool, time.Time) error
 	SettleUsage(context.Context, string, domain.UsageSettlement) (bool, error)
 	MarkReservationUncertain(context.Context, string) (bool, error)
@@ -40,7 +41,7 @@ type WarmupLedger interface {
 
 // UsageRefresher re-polls upstream quota telemetry after a probe dispatch.
 type UsageRefresher interface {
-	RefreshAccountUsageForGeneration(context.Context, string, int64) error
+	RefreshAfterProbe(context.Context, string, int64, ProbeOutcome) error
 }
 
 // WarmupService executes a pinned synthetic admin request through the real
@@ -201,6 +202,13 @@ func (s *WarmupService) executeWarmup(ctx context.Context, accountID string, gen
 		return err
 	}
 	if quotaRefused {
+		if quotaBlockedStatus(account.Status) {
+			cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+			defer cancel()
+			if err := s.accounts.RecordAccountOutcome(cleanup, account.ID, requestID, true, false); err != nil {
+				return err
+			}
+		}
 		return errWarmupQuotaRefused
 	}
 	if callErr != nil {
@@ -257,12 +265,15 @@ func (s *WarmupService) recordWarmup(ctx context.Context, requestID string, acco
 			return &ProxyError{Code: "invalid_upstream_usage", Status: 502, Message: "Warmup usage could not be priced; reconciliation required"}
 		}
 	}
-	_, err := s.ledger.SettleUsage(cleanup, requestID, domain.UsageSettlement{Status: settlement, Event: event})
+	applied, err := s.ledger.SettleUsage(cleanup, requestID, domain.UsageSettlement{Status: settlement, Event: event})
 	if err != nil {
 		if markErr := retainUncertainUsage(cleanup, s.ledger, requestID); markErr != nil {
 			return markErr
 		}
 		return &ProxyError{Code: "usage_settlement_failed", Status: 503, Message: "Warmup accounting could not be persisted; reconciliation required"}
+	}
+	if !applied {
+		return domain.ErrConflict
 	}
 	return nil
 }

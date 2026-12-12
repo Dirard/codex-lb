@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 
+	"codex-lb/internal/application"
 	"codex-lb/internal/domain"
 )
 
@@ -54,6 +55,11 @@ func recordAccountOutcomeTx(ctx context.Context, tx *sql.Tx, accountID, reservat
 	newStatus := domain.AccountActive
 	if quotaRefused {
 		newStatus = domain.AccountQuotaExceeded
+		// A later refusal supersedes an unfinished Free-to-paid recovery.
+		if _, err := tx.ExecContext(ctx, `UPDATE account_usage_observation SET pending_free_from_plan=''
+ WHERE account_id=? AND pending_free_from_plan='free'`, accountID); err != nil {
+			return err
+		}
 		// Quota proof must survive later reconciliation of an unknown bill.
 		if _, err := tx.ExecContext(ctx, `INSERT INTO account_quota_block_evidence(account_id,blocked_at) VALUES(?,?)
  ON CONFLICT(account_id) DO UPDATE SET blocked_at=max(blocked_at,excluded.blocked_at)`, accountID, decidedAt); err != nil {
@@ -66,14 +72,27 @@ func recordAccountOutcomeTx(ctx context.Context, tx *sql.Tx, accountID, reservat
 }
 
 func (s *Store) CaptureQuotaOutcome(ctx context.Context, accountID string) (int64, error) {
-	var version int64
-	err := s.readDB.QueryRowContext(ctx, `SELECT coalesce((SELECT reservation_rowid
- FROM account_outcomes WHERE account_id=accounts.id),0) FROM accounts WHERE id=?`, accountID).Scan(&version)
-	if errors.Is(err, sql.ErrNoRows) {
-		return 0, ErrNotFound
-	}
-	return version, err
+	checkpoint, err := s.CaptureQuotaCheckpoint(ctx, accountID)
+	return checkpoint.Version, err
 }
+
+func (s *Store) CaptureQuotaCheckpoint(ctx context.Context, accountID string) (application.QuotaCheckpoint, error) {
+	var checkpoint application.QuotaCheckpoint
+	err := s.readDB.QueryRowContext(ctx, `SELECT coalesce(o.reservation_rowid,0),coalesce(u.rowid,0),
+ coalesce(u.pending_free_from_plan='free',0) FROM accounts a
+ LEFT JOIN account_outcomes o ON o.account_id=a.id
+ LEFT JOIN account_usage_observation u ON u.account_id=a.id WHERE a.id=?`, accountID).
+		Scan(&checkpoint.Version, &checkpoint.Observation, &checkpoint.PendingRenewal)
+	if errors.Is(err, sql.ErrNoRows) {
+		return checkpoint, ErrNotFound
+	}
+	return checkpoint, err
+}
+
+const recoverAccountQuotaSQL = `UPDATE accounts SET status='active'
+ WHERE id=? AND generation=? AND kind='chatgpt' AND requires_egress_decision=0
+ AND status IN ('rate_limited','quota_exceeded')
+ AND coalesce((SELECT reservation_rowid FROM account_outcomes WHERE account_id=accounts.id),0)=?`
 
 // RecoverAccountQuota changes only an older quota-derived block. The caller
 // proves a fresh reset; the SQL predicate fences in-flight provider outcomes
@@ -82,10 +101,7 @@ func (s *Store) RecoverAccountQuota(ctx context.Context, accountID string, versi
 	if accountID == "" || version < 0 || generation < 0 {
 		return false, ErrInvalid
 	}
-	result, err := s.exec(ctx, `UPDATE accounts SET status='active'
-	 WHERE id=? AND generation=? AND kind='chatgpt' AND requires_egress_decision=0
- AND status IN ('rate_limited','quota_exceeded')
-	 AND coalesce((SELECT reservation_rowid FROM account_outcomes WHERE account_id=accounts.id),0)=?`, accountID, generation, version)
+	result, err := s.exec(ctx, recoverAccountQuotaSQL, accountID, generation, version)
 	if err != nil {
 		return false, err
 	}

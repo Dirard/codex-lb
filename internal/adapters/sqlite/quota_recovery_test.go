@@ -2,6 +2,7 @@ package sqlite
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -67,6 +68,46 @@ func TestQuotaRecoveryFencesNewProviderOutcomeAndOperatorPause(t *testing.T) {
 	}
 	if recovered, err := store.RecoverAccountQuota(ctx, "acct", latest, 0); err != nil || recovered {
 		t.Fatalf("egress decision bypassed: %v %v", recovered, err)
+	}
+}
+
+func TestQuotaRecoveryRollsBackWhenNewerQuotaIsStored(t *testing.T) {
+	ctx := t.Context()
+	store, _ := testStore(t)
+	saveTestAccount(t, store, "acct")
+	account, err := store.GetAccount(ctx, "acct")
+	if err != nil {
+		t.Fatal(err)
+	}
+	account.Status = domain.AccountQuotaExceeded
+	if err := store.SaveAccount(ctx, account); err != nil {
+		t.Fatal(err)
+	}
+	credential, err := store.GetAccountCredential(ctx, account.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkpoint, err := store.CaptureQuotaCheckpoint(ctx, account.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapshot := domain.AccountUsageSnapshot{AccountID: account.ID, ObservedAt: fixedTime, ExpectedAccount: &account,
+		ExpectedCredential: &credential, ReportedPlanType: "pro", ReplaceQuotaWindows: true,
+		Quotas: []domain.AccountQuota{{AccountID: account.ID, Window: "secondary", ObservedAt: fixedTime}}}
+	if err := store.SaveAccountQuota(ctx, domain.AccountQuota{AccountID: account.ID, Window: "primary",
+		UsedPercent: 100, ObservedAt: fixedTime.Add(time.Second)}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SaveBlockedUsage(ctx, snapshot, checkpoint, true, false); !errors.Is(err, ErrConflict) {
+		t.Fatalf("older recovery accepted: %v", err)
+	}
+	saved, err := store.GetAccount(ctx, account.ID)
+	if err != nil || saved.Status != account.Status || saved.PlanType != account.PlanType {
+		t.Fatalf("status=%s plan=%s err=%v", saved.Status, saved.PlanType, err)
+	}
+	quotas, err := store.ListAccountQuota(ctx, account.ID)
+	if err != nil || len(quotas) != 1 || quotas[0].Window != "primary" || quotas[0].UsedPercent != 100 {
+		t.Fatalf("newer quota lost: %+v %v", quotas, err)
 	}
 }
 
