@@ -259,6 +259,9 @@ func (p *Proxy) Respond(ctx context.Context, options ResponseOptions, body json.
 	if request.CompactionTrigger && account.Kind != domain.AccountChatGPT {
 		return ResponseResult{}, ownerUnavailable()
 	}
+	if err := request.resolveReasoningEffort(account.Kind); err != nil {
+		return ResponseResult{}, err
+	}
 	request.PreserveReasoning = account.Kind == domain.AccountExternal
 	wire := request.Wire
 	if !request.WireClean {

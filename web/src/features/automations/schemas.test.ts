@@ -73,6 +73,11 @@ describe("automations schemas", () => {
     expect(AutomationReasoningEffortSchema.parse("ultra")).toBe("ultra");
   });
 
+  it("uses the public name for Astra Persistent", () => {
+    expect(AutomationReasoningEffortSchema.parse("persistent")).toBe("persistent");
+    expect(AutomationReasoningEffortSchema.safeParse("disabled").success).toBe(false);
+  });
+
   it("rejects duplicate schedule days", () => {
     expect(() =>
       AutomationCreateRequestSchema.parse({

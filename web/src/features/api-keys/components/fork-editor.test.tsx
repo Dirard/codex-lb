@@ -19,8 +19,9 @@ describe("fork editor", () => {
   it("names the parent, hides the inherited settings and does not send them", async () => {
     const user = userEvent.setup();
     const onSubmit = vi.fn().mockResolvedValue(undefined);
+    const apiKey = createApiKey({ fork, allowedModels: ["gpt-6.3-astra"], enforcedReasoningEffort: "persistent" });
     renderWithProviders(
-      <ApiKeyEditDialog open busy={false} apiKey={createApiKey({ fork })} onOpenChange={vi.fn()} onSubmit={onSubmit} />,
+      <ApiKeyEditDialog open busy={false} apiKey={apiKey} onOpenChange={vi.fn()} onSubmit={onSubmit} />,
     );
     expect(screen.getByRole("note")).toHaveTextContent("Fork of Project");
     for (const label of ["Group", "Traffic class", "HTTP client routing"]) {
@@ -28,9 +29,11 @@ describe("fork editor", () => {
     }
     expect(screen.queryByText("Assigned accounts")).not.toBeInTheDocument();
     expect(screen.getByText("Allowed models")).toBeInTheDocument();
+    expect(screen.getByRole("combobox", { name: "Enforced Effort" })).toHaveTextContent("Persistent");
     await user.click(screen.getByRole("button", { name: "Save" }));
     await waitFor(() => expect(onSubmit).toHaveBeenCalledTimes(1));
     const payload = onSubmit.mock.calls[0][0];
+    expect(payload.enforcedReasoningEffort).toBe("persistent");
     for (const field of ["groupId", "trafficClass", "transportPolicyOverride", "usageSections", "assignedAccountIds", "assignedSourceIds"]) {
       expect(field in payload, field).toBe(false);
     }

@@ -21,7 +21,8 @@ func TestCompactRoutesTrimBeforeFileOwnershipAndAccounting(t *testing.T) {
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls.Add(1)
 		body, _ := io.ReadAll(r.Body)
-		if !strings.Contains(string(body), "[compact trim]") || strings.Contains(string(body), "old-file") || !strings.Contains(string(body), "latest instruction") {
+		if !strings.Contains(string(body), "[compact trim]") || strings.Contains(string(body), "old-file") || !strings.Contains(string(body), "latest instruction") ||
+			!strings.Contains(string(body), `"type":"configuration_update"`) {
 			t.Error("upstream did not receive the prepared history")
 		}
 		w.Header().Set("Content-Type", "application/json")
@@ -42,6 +43,8 @@ func TestCompactRoutesTrimBeforeFileOwnershipAndAccounting(t *testing.T) {
 	httpapi.RegisterCodexOperationRoutes(mux, store, operations, nil)
 	standalone := httptest.NewServer(mux)
 	defer standalone.Close()
+	head := `{"role":"user","content":"` + strings.Repeat("x", 50_000) + `"}`
+	update := `{"type":"configuration_update","reasoning":{"effort":"high"}}`
 	old := `{"role":"assistant","content":[{"type":"input_text","text":"` + strings.Repeat("x", 500_000) + `"},{"type":"input_file","file_id":"old-file"}]}`
 	for _, path := range []string{"/backend-api/codex/responses/compact", "/v1/responses/compact/", "/backend-api/codex/responses"} {
 		base, trigger := standalone.URL, ""
@@ -54,7 +57,11 @@ func TestCompactRoutesTrimBeforeFileOwnershipAndAccounting(t *testing.T) {
 				latest = `{"role":"user","content":[{"type":"input_text","text":"latest instruction"},{"type":"input_file","file_id":"unknown-required-file"}]}`
 			}
 			before := calls.Load()
-			request, _ := http.NewRequest("POST", base+path, strings.NewReader(`{"model":"gpt-6-sol","stream":true,"input":[`+old+`,`+latest+trigger+`]}`))
+			bodyJSON := `{"model":"gpt-6-sol","stream":true,"input":[` + head + `,` + update + `,` + old + `,` + latest + trigger + `]}`
+			if path == "/v1/responses/compact/" && !pinned {
+				bodyJSON = strings.Repeat(" ", 32<<20) + bodyJSON
+			}
+			request, _ := http.NewRequest("POST", base+path, strings.NewReader(bodyJSON))
 			request.Header.Set("Content-Type", "application/json")
 			request.Header.Set("Authorization", "Bearer synthetic-key")
 			response, err := standalone.Client().Do(request)

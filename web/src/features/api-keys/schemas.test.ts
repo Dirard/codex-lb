@@ -114,6 +114,17 @@ describe("ApiKeyCreateResponseSchema", () => {
 });
 
 describe("ModelItemSchema", () => {
+  it("accepts Persistent as a supported and default effort for Astra", () => {
+    const model = ModelItemSchema.parse({
+      id: "gpt-6.3-astra",
+      name: "GPT-6.3 Astra",
+      supportedReasoningEfforts: ["ultra", "persistent"],
+      defaultReasoningEffort: "persistent",
+    });
+    expect(model.supportedReasoningEfforts).toEqual(["ultra", "persistent"]);
+    expect(model.defaultReasoningEffort).toBe("persistent");
+  });
+
   it("accepts extended GPT-5.6 reasoning efforts", () => {
     const parsed = ModelItemSchema.parse({
       id: "gpt-5.6-sol",
@@ -157,13 +168,13 @@ describe("ApiKeyCreateRequestSchema", () => {
     expect(parsed.trafficClass).toBe("opportunistic");
   });
 
-  it("accepts extended GPT-5.6 enforced reasoning in create payload", () => {
+  it.each(["ultra", "persistent"])("accepts %s as enforced reasoning in create payload", (effort) => {
     const parsed = ApiKeyCreateRequestSchema.parse({
       name: "Extended reasoning key",
-      enforcedReasoningEffort: "ultra",
+      enforcedReasoningEffort: effort,
     });
 
-    expect(parsed.enforcedReasoningEffort).toBe("ultra");
+    expect(parsed.enforcedReasoningEffort).toBe(effort);
   });
 
   it("accepts Ultrafast service tier in create payload", () => {
@@ -204,6 +215,13 @@ describe("ApiKeyCreateRequestSchema", () => {
 });
 
 describe("ApiKeyUpdateRequestSchema", () => {
+  it("allows Persistent and rejects the disabled wire alias", () => {
+    const parsed = ApiKeyUpdateRequestSchema.parse({ allowedReasoningEfforts: ["persistent"] });
+    expect(parsed.allowedReasoningEfforts).toEqual(["persistent"]);
+    expect(ApiKeyUpdateRequestSchema.safeParse({ enforcedReasoningEffort: "disabled" }).success).toBe(false);
+    expect(ApiKeyUpdateRequestSchema.safeParse({ allowedReasoningEfforts: ["disabled"] }).success).toBe(false);
+  });
+
   it("accepts partial update payload", () => {
     const parsed = ApiKeyUpdateRequestSchema.parse({
       name: "Updated Key",

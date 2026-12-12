@@ -268,6 +268,17 @@ revive even if the address is changed back. Ordinary name/price edits keep activ
 ownership and confirmed quota status. Account deletion has a separate incarnation
 and restartable history-cleanup policy; it never refunds consumed key limits.
 
+## Persistent reasoning in Codex
+
+When the subscription catalog advertises Persistent for `gpt-6.3-astra`, the
+Codex model list preserves the level and the provider's turn instructions and
+budget. Codex manages that budget. Clients using a saved catalog must refresh
+it to see the option. Use `persistent` in key settings and automation jobs.
+On the subscription wire Codex sends `disabled` for this level. The proxy also
+accepts the public spelling and reports the effective level as `persistent`.
+The latest reasoning update in a turn survives history trimming. A third-party
+source with the same model name keeps its own effort values.
+
 ## Quota observations and probes
 
 Subscription discovery and provider requests share the Codex client version

@@ -34,6 +34,7 @@ type responseRequest struct {
 	Tier              string
 	TierEnforced      bool
 	ReasoningEffort   string
+	NeedsPersistent   bool
 	Stream            bool
 	MaxOutput         int64
 	Input             []json.RawMessage
@@ -123,10 +124,15 @@ func parseResponse(body json.RawMessage, key domain.APIKey, settings domain.Runt
 		request.Object["reasoning"], _ = json.Marshal(reasoning)
 		request.WireClean = false
 	}
-	if key.AllowedReasoningEfforts != nil && effort != "" && !slices.Contains(key.AllowedReasoningEfforts, effort) {
-		return request, &ProxyError{Code: "reasoning_effort_not_allowed", Status: 403, Message: "This key does not allow the requested reasoning effort"}
+	if err := request.checkReasoningEffort(key, effort); err != nil {
+		return request, err
 	}
-	request.ReasoningEffort = effort
+	// Translated Chat requests can still carry flat provider fields at this point.
+	if domain.SupportsPersistentReasoning(request.Model) && (request.Object["reasoning_effort"] != nil || request.Object["reasoningEffort"] != nil || request.Object["thinking"] != nil) {
+		if err := applyNativeReasoningAliases(request.Object, &request, key); err != nil {
+			return request, err
+		}
+	}
 	// Provider-side conversation state lives on one account; local history is
 	// not the whole conversation, so the request is account-bound like a file.
 	conversationBound := providerConversationBound(request.Object["conversation"])
@@ -146,6 +152,11 @@ func parseResponse(body json.RawMessage, key domain.APIKey, settings domain.Runt
 		return request, bad
 	}
 	request.Input = input
+	if domain.SupportsPersistentReasoning(request.Model) {
+		if err := request.applyReasoningUpdates(key); err != nil {
+			return request, err
+		}
+	}
 	request.FilePinned = conversationBound || accountBoundItems(input)
 	triggerSeen, err := validateCompactTrigger(input)
 	if err != nil {

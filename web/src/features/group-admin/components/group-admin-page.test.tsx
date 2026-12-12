@@ -294,6 +294,28 @@ describe("group dashboard", () => {
     expectOnlyReportRoutes(calls);
   });
 
+  it("preserves Persistent when adding a second allowed effort to a group key", async () => {
+    const key = createGroupAdminKey("key_bob", "Bob", { allowedReasoningEfforts: ["persistent"] });
+    const calls = mockGroupPortal({
+      summary: () => response(createGroupAdminSummary([key], { overrides: { models: ["gpt-6.3-astra"] } })),
+      write: () => response({ id: "key_bob" }),
+    });
+    const user = await openDashboard();
+    await user.click(within(row("Bob")).getByRole("button", { name: "Actions for Bob" }));
+    await user.click(await screen.findByRole("menuitem", { name: "Edit" }));
+    const dialog = await screen.findByRole("dialog", { name: "Edit Bob" });
+    await user.click(within(dialog).getByRole("button", { name: /Allowed efforts/ }));
+    expect(screen.getByRole("menuitemcheckbox", { name: "Persistent" })).toBeChecked();
+    await user.click(screen.getByRole("menuitemcheckbox", { name: "Low" }));
+    await user.keyboard("{Escape}");
+    await user.click(within(dialog).getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(dialog).not.toBeInTheDocument());
+    expect(calls.find((call) => call.method === "PATCH")?.body).toEqual({
+      allowedReasoningEfforts: ["low", "persistent"],
+    });
+    expectOnlyReportRoutes(calls);
+  });
+
   it("edits a key with only the changed fields and keeps a refusal in the editor", async () => {
     let refuse = true;
     const calls = mockGroupPortal({

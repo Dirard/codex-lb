@@ -187,12 +187,22 @@ func rawStreaming(raw json.RawMessage) bool {
 }
 
 func dashboardModel(slug string, model domain.CatalogModel, sourceOnly bool) DashboardModel {
+	persistent := model.SourceKind == domain.ModelCatalogSourceSubscription && domain.SupportsPersistentReasoning(slug)
+	selectable := func(effort string) bool {
+		return effort != "disabled" && (effort != "persistent" || persistent)
+	}
 	efforts := make([]string, 0, len(model.SupportedReasoningLevels))
 	for _, level := range model.SupportedReasoningLevels {
-		efforts = append(efforts, level.Effort)
+		if selectable(level.Effort) {
+			efforts = append(efforts, level.Effort)
+		}
+	}
+	defaultEffort := model.DefaultReasoningLevel
+	if !selectable(defaultEffort) {
+		defaultEffort = ""
 	}
 	return DashboardModel{ID: slug, Name: model.DisplayName, SourceOnly: sourceOnly,
-		SupportedReasoningEfforts: efforts, DefaultReasoningEffort: optionalString(model.DefaultReasoningLevel)}
+		SupportedReasoningEfforts: efforts, DefaultReasoningEffort: optionalString(defaultEffort)}
 }
 
 func reasoningMetadata(levels []domain.CatalogReasoningLevel) []OpenAIReasoningLevel {

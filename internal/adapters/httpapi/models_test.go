@@ -3,7 +3,6 @@ package httpapi
 import (
 	"context"
 	"encoding/json"
-	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -87,14 +86,32 @@ func (s modelCatalogStore) SaveModelCatalogSnapshot(context.Context, domain.Mode
 	return nil
 }
 
+const astraMessages = `{"instructions_template":"Use the clock","instructions_variables":{"personality_default":"Direct"},"persistent_turn_budget":{"instructions":"Keep working","deadline_template":"Until {{ deadline }}","budget_seconds":42}}`
+
 func modelCatalogHandler(t *testing.T) *ModelCatalogHandler {
 	t.Helper()
+	astra, err := domain.ParseCatalogModel(map[string]json.RawMessage{
+		"slug":                       json.RawMessage(`"gpt-6.3-astra"`),
+		"supported_reasoning_levels": json.RawMessage(`[{"effort":"high"},{"effort":"persistent","description":"Spend the full turn"},{"effort":"disabled"},{"effort":"ultra"}]`),
+		"default_reasoning_level":    json.RawMessage(`"persistent"`),
+		"model_messages":             json.RawMessage(astraMessages),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	other := astra.Clone()
+	other.Slug, other.DisplayName = "gpt-6-astra", "GPT-6 Astra"
 	store := modelCatalogStore{
+		record: domain.ModelCatalogRecord{
+			SchemaVersion: application.ModelCatalogSchemaVersion, RefreshedAt: time.Now(),
+			Snapshot: &domain.CatalogSnapshot{BootstrapFloorActive: true, Models: map[string]domain.CatalogModel{astra.Slug: astra, other.Slug: other}},
+		},
 		sources: []domain.ModelSource{{
 			ID: "src", Name: "Source", Kind: domain.ModelSourceOpenAICompatible, Enabled: true,
 			Chat: true, Responses: true, Models: []domain.ModelSourceModel{{
 				SourceID: "src", Model: "source-model", Streaming: true, Enabled: true,
-				RawMetadataJSON: `{"source_request_overrides":{"num_ctx":1},"future":{"kept":true},"experimental_supported_tools":[2,"web_search"],"truncation_policy":{"mode":"bad"}}`,
+				RawMetadataJSON: `{"source_request_overrides":{"num_ctx":1},"future":{"kept":true},"experimental_supported_tools":[2,"web_search"],"truncation_policy":{"mode":"bad"},
+					"supports_reasoning":true,"supported_reasoning_levels":["low","persistent","disabled"],"default_reasoning_level":"disabled"}`,
 			}},
 		}, {
 			ID: "chat-src", Name: "Chat Source", Kind: domain.ModelSourceZAI, Enabled: true, Chat: true,
@@ -110,6 +127,9 @@ func modelCatalogHandler(t *testing.T) *ModelCatalogHandler {
 	}
 	key := domain.APIKey{ID: "key", IsActive: true, CreatedAt: time.Now()}
 	service := application.NewModelCatalogService(store, nil, nil, application.ModelCatalogConfig{})
+	if err := service.Load(t.Context()); err != nil {
+		t.Fatal(err)
+	}
 	return NewModelCatalogHandler(modelCatalogProxyStore{key: key}, service)
 }
 
@@ -147,14 +167,26 @@ func TestModelCatalogRoutesServeCanonicalAndAliasPayloads(t *testing.T) {
 	if strings.Contains(canonical, "source_request_overrides") {
 		t.Fatal("operator request overrides leaked")
 	}
-	var source map[string]json.RawMessage
+	var source, astra, other map[string]json.RawMessage
 	for _, model := range payload.Models {
-		if string(model["slug"]) == `"source-model"` {
+		switch string(model["slug"]) {
+		case `"source-model"`:
 			source = model
-			break
+		case `"gpt-6.3-astra"`:
+			astra = model
+		case `"gpt-6-astra"`:
+			other = model
 		}
 	}
-	if source == nil || string(source["future"]) != `{"kept":true}` {
+	if string(astra["supported_reasoning_levels"]) != `[{"effort":"high","description":""},{"effort":"persistent","description":"Spend the full turn"},{"effort":"ultra","description":""}]` ||
+		string(astra["default_reasoning_level"]) != `"persistent"` || string(astra["model_messages"]) != astraMessages {
+		t.Fatalf("Astra reasoning metadata changed: %s", astra)
+	}
+	if string(other["supported_reasoning_levels"]) != `[{"effort":"high","description":""},{"effort":"ultra","description":""}]` ||
+		string(other["default_reasoning_level"]) != "null" {
+		t.Fatalf("unexpected reasoning metadata on another model: %s", other)
+	}
+	if string(source["future"]) != `{"kept":true}` || string(source["supported_reasoning_levels"]) != `[{"effort":"low","description":"low reasoning effort"}]` {
 		t.Fatalf("source metadata was not preserved: %#v", source)
 	}
 	for _, field := range []string{"default_verbosity", "default_reasoning_level", "minimal_client_version"} {
@@ -177,6 +209,24 @@ func TestModelCatalogRoutesServeCanonicalAndAliasPayloads(t *testing.T) {
 	}
 	if !foundChat || foundDisabled {
 		t.Fatalf("streaming source filtering mismatch: chat=%v disabled=%v", foundChat, foundDisabled)
+	}
+}
+
+func TestCodexCatalogDoesNotInventPersistent(t *testing.T) {
+	model := domain.CatalogModel{
+		Slug: "gpt-6.3-astra", SourceKind: domain.ModelCatalogSourceSubscription, DefaultReasoningLevel: "high",
+		SupportedReasoningLevels: []domain.CatalogReasoningLevel{{Effort: "high"}, {Effort: "unknown"}},
+	}
+	entry := codexEntry(model)
+	if string(entry["supported_reasoning_levels"]) != `[{"effort":"high","description":""}]` || string(entry["default_reasoning_level"]) != `"high"` {
+		t.Fatalf("undeclared level or incorrect default: %s", entry)
+	}
+	model.SourceKind = domain.ModelCatalogSourceOpenAICompatible
+	model.SupportedReasoningLevels = []domain.CatalogReasoningLevel{{Effort: "persistent"}}
+	model.DefaultReasoningLevel = "persistent"
+	entry = codexEntry(model)
+	if string(entry["supported_reasoning_levels"]) != "[]" || string(entry["default_reasoning_level"]) != "null" {
+		t.Fatalf("external Astra exposed Persistent: %s", entry)
 	}
 }
 
@@ -218,11 +268,26 @@ func TestModelCatalogOpenAIShapeAndDashboard(t *testing.T) {
 	dashboard := httptest.NewRequest(http.MethodGet, "/api/models", nil)
 	response = httptest.NewRecorder()
 	admin.ServeHTTP(response, dashboard)
-	body, _ := io.ReadAll(response.Body)
-	if response.Code != http.StatusOK || !strings.Contains(string(body), `"supportedReasoningEfforts"`) {
-		t.Fatalf("dashboard model metadata missing: %d %s", response.Code, body)
+	var payload struct {
+		Models []map[string]json.RawMessage `json:"models"`
 	}
-	_ = body
+	if response.Code != http.StatusOK || json.Unmarshal(response.Body.Bytes(), &payload) != nil {
+		t.Fatalf("dashboard model metadata missing: %d %s", response.Code, response.Body)
+	}
+	byID := make(map[string]map[string]json.RawMessage)
+	for _, model := range payload.Models {
+		byID[string(model["id"])] = model
+	}
+	for _, tc := range []struct{ id, efforts, defaultEffort string }{
+		{`"gpt-6.3-astra"`, `["high","persistent","ultra"]`, `"persistent"`},
+		{`"gpt-6-astra"`, `["high","ultra"]`, "null"},
+		{`"source-model"`, `["low"]`, "null"},
+	} {
+		model := byID[tc.id]
+		if string(model["supportedReasoningEfforts"]) != tc.efforts || string(model["defaultReasoningEffort"]) != tc.defaultEffort {
+			t.Errorf("dashboard reasoning for %s: %s", tc.id, model)
+		}
+	}
 }
 
 func TestCodexCatalogKeepsAllowedModelVisibleForGroupedKeys(t *testing.T) {

@@ -19,6 +19,11 @@ type CatalogReasoningLevel struct {
 	Description string `json:"description"`
 }
 
+// SupportsPersistentReasoning scopes Codex's disabled wire spelling to Astra 6.3.
+func SupportsPersistentReasoning(model string) bool {
+	return strings.EqualFold(strings.TrimSpace(model), "gpt-6.3-astra")
+}
+
 type CatalogModel struct {
 	Slug                       string                     `json:"slug"`
 	DisplayName                string                     `json:"display_name"`

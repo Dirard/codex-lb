@@ -108,9 +108,10 @@ func codexEntry(model domain.CatalogModel) map[string]json.RawMessage {
 			set(key, value)
 		}
 	}
+	persistent := model.SourceKind == domain.ModelCatalogSourceSubscription && domain.SupportsPersistentReasoning(model.Slug)
 	levels := make([]domain.CatalogReasoningLevel, 0, len(model.SupportedReasoningLevels))
 	for _, level := range model.SupportedReasoningLevels {
-		if level.Effort != "" {
+		if validCodexReasoning(level.Effort, persistent) {
 			levels = append(levels, level)
 		}
 	}
@@ -118,7 +119,7 @@ func codexEntry(model domain.CatalogModel) map[string]json.RawMessage {
 	sort.Strings(plans)
 	modalities := append([]string(nil), model.InputModalities...)
 	defaultReasoning := model.DefaultReasoningLevel
-	if defaultReasoning != "" && !validCodexReasoning(defaultReasoning) {
+	if !validCodexReasoning(defaultReasoning, persistent) {
 		defaultReasoning = ""
 	}
 	defaultVerbosity := model.DefaultVerbosity
@@ -127,18 +128,12 @@ func codexEntry(model domain.CatalogModel) map[string]json.RawMessage {
 	default:
 		defaultVerbosity = ""
 	}
-	filteredLevels := make([]domain.CatalogReasoningLevel, 0, len(levels))
-	for _, level := range levels {
-		if validCodexReasoning(level.Effort) {
-			filteredLevels = append(filteredLevels, level)
-		}
-	}
 	set("slug", model.Slug)
 	set("display_name", model.DisplayName)
 	set("description", model.Description)
 	set("base_instructions", model.BaseInstructions)
 	setOptionalString("default_reasoning_level", defaultReasoning)
-	set("supported_reasoning_levels", filteredLevels)
+	set("supported_reasoning_levels", levels)
 	set("supported_in_api", model.SupportedInAPI)
 	set("priority", model.Priority)
 	setOptionalString("minimal_client_version", model.MinimalClientVersion)
@@ -156,10 +151,12 @@ func codexEntry(model domain.CatalogModel) map[string]json.RawMessage {
 	return entry
 }
 
-func validCodexReasoning(value string) bool {
+func validCodexReasoning(value string, persistent bool) bool {
 	switch value {
 	case "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra":
 		return true
+	case "persistent":
+		return persistent
 	default:
 		return false
 	}

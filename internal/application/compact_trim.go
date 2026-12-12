@@ -179,7 +179,11 @@ func (h *compactHistory) required(anchored bool, state map[int]bool) map[int]boo
 
 func (h *compactHistory) selectHistory(anchored bool) (map[int]bool, map[int]bool, error) {
 	state, priority, unusable := map[int]bool{}, map[int]bool{}, map[int]bool{}
+	lastUpdate := -1
 	for i, item := range h.items {
+		if item.kind == "configuration_update" {
+			lastUpdate = i
+		}
 		if item.state {
 			state[i] = true
 		}
@@ -190,6 +194,9 @@ func (h *compactHistory) selectHistory(anchored bool) (map[int]bool, map[int]boo
 				priority[i] = true
 			}
 		}
+	}
+	if lastUpdate >= 0 {
+		state[lastUpdate] = true
 	}
 	priority = h.reconcile(priority, nil, h.totalTokens, true)
 	required := h.required(anchored, state)

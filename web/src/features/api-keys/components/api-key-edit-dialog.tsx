@@ -42,6 +42,7 @@ import {
   type RequestPoolDraft,
 } from "@/features/api-keys/components/request-pool-utils";
 import { ModelSourceMultiSelect } from "@/features/model-sources/components/model-source-multi-select";
+import { REASONING_EFFORTS } from "@/features/api-keys/schemas";
 import type {
   ApiKey,
   ApiKeyUpdateRequest,
@@ -420,24 +421,20 @@ function ApiKeyEditForm({ apiKey, busy, onSubmit, onClose }: ApiKeyEditFormProps
             </div>
 
             <div className="space-y-1">
-              <div className="text-sm font-medium">{t("apiKeys.form.enforcedReasoning")}</div>
+              <label htmlFor="edit-api-key-enforced-reasoning" className="text-sm font-medium">{t("apiKeys.form.enforcedReasoning")}</label>
               <Select
                 value={draft.enforcedReasoningEffort}
                 disabled={draft.selectedReasoningEfforts.length > 0 || hasMalformedReasoningPolicy}
                 onValueChange={(enforcedReasoningEffort) => updateDraft({ enforcedReasoningEffort, selectedReasoningEfforts: [] })}
               >
-                <SelectTrigger>
+                <SelectTrigger id="edit-api-key-enforced-reasoning">
                   <SelectValue placeholder={t("common.options.none")} />
                 </SelectTrigger>
                 <SelectContent>
                   <SelectItem value="none">{t("common.options.none")}</SelectItem>
-                  <SelectItem value="minimal">{t("common.reasoning.minimal")}</SelectItem>
-                  <SelectItem value="low">{t("common.reasoning.low")}</SelectItem>
-                  <SelectItem value="medium">{t("common.reasoning.medium")}</SelectItem>
-                  <SelectItem value="high">{t("common.reasoning.high")}</SelectItem>
-                  <SelectItem value="xhigh">{t("common.reasoning.xhigh")}</SelectItem>
-                  <SelectItem value="max">{t("common.reasoning.max")}</SelectItem>
-                  <SelectItem value="ultra">{t("common.reasoning.ultra")}</SelectItem>
+                  {REASONING_EFFORTS.map((effort) => (
+                    <SelectItem key={effort} value={effort}>{t(`common.reasoning.${effort}`)}</SelectItem>
+                  ))}
                 </SelectContent>
               </Select>
             </div>

@@ -11,6 +11,7 @@ import (
 	"codex-lb/internal/adapters/upstream"
 	"codex-lb/internal/adapters/wirejson"
 	"codex-lb/internal/application"
+	"codex-lb/internal/domain"
 )
 
 var codexCompatibilityMetadataHeaders = [...]string{
@@ -122,21 +123,72 @@ func (a *Adapter) chatGPTWireBody(target *upstream.Target, body json.RawMessage,
 	return wirejson.EncodeObject(object), nil
 }
 
-// normalizeChatGPTReasoning applies the subscription-only minimal workaround
-// after account selection. The caller's policy/reporting body stays unchanged.
+// normalizeChatGPTReasoning applies subscription aliases only after account selection.
 func (a *Adapter) normalizeChatGPTReasoning(object map[string]json.RawMessage) {
+	var model string
+	_ = json.Unmarshal(object["model"], &model)
+	flat := object["reasoning_effort"]
+	if flat == nil {
+		flat = object["reasoningEffort"]
+	}
+	if flat != nil && domain.SupportsPersistentReasoning(model) {
+		// Nested Responses settings, including a key override, take precedence.
+		reasoning := map[string]json.RawMessage{"effort": flat}
+		if raw := object["reasoning"]; len(raw) > 0 && string(raw) != "null" {
+			_ = json.Unmarshal(raw, &reasoning)
+		}
+		object["reasoning"] = wirejson.EncodeObject(reasoning)
+		delete(object, "reasoning_effort")
+		delete(object, "reasoningEffort")
+	}
+	a.normalizeChatGPTEffort(object, model)
+	if !domain.SupportsPersistentReasoning(model) || !bytes.Contains(object["input"], []byte("configuration_update")) && !bytes.Contains(object["input"], []byte(`\u`)) {
+		return
+	}
+	var input []json.RawMessage
+	if json.Unmarshal(object["input"], &input) != nil {
+		return
+	}
+	changed := false
+	for i, raw := range input {
+		if !bytes.Contains(raw, []byte("configuration_update")) && !bytes.Contains(raw, []byte(`\u`)) {
+			continue
+		}
+		var item map[string]json.RawMessage
+		var kind string
+		if json.Unmarshal(raw, &item) != nil || json.Unmarshal(item["type"], &kind) != nil || kind != "configuration_update" {
+			continue
+		}
+		before := item["reasoning"]
+		a.normalizeChatGPTEffort(item, model)
+		if !bytes.Equal(before, item["reasoning"]) {
+			input[i] = wirejson.EncodeObject(item)
+			changed = true
+		}
+	}
+	if changed {
+		object["input"], _ = json.Marshal(input)
+	}
+}
+
+func (a *Adapter) normalizeChatGPTEffort(object map[string]json.RawMessage, model string) {
 	upstream.NormalizeWireReasoning(object)
 	var reasoning map[string]json.RawMessage
 	var effort string
-	if json.Unmarshal(object["reasoning"], &reasoning) != nil || json.Unmarshal(reasoning["effort"], &effort) != nil || !strings.EqualFold(strings.TrimSpace(effort), "minimal") {
+	if json.Unmarshal(object["reasoning"], &reasoning) != nil || json.Unmarshal(reasoning["effort"], &effort) != nil {
 		return
 	}
-	fallback := "low"
-	if a.config.ChatGPTReasoningFallback != nil {
-		var model string
-		_ = json.Unmarshal(object["model"], &model)
-		fallback = a.config.ChatGPTReasoningFallback(model)
+	switch {
+	case effort == "persistent" && domain.SupportsPersistentReasoning(model):
+		effort = "disabled"
+	case strings.EqualFold(strings.TrimSpace(effort), "minimal"):
+		effort = "low"
+		if a.config.ChatGPTReasoningFallback != nil {
+			effort = upstream.WireReasoningEffort(a.config.ChatGPTReasoningFallback(model))
+		}
+	default:
+		return
 	}
-	reasoning["effort"], _ = json.Marshal(upstream.WireReasoningEffort(fallback))
+	reasoning["effort"], _ = json.Marshal(effort)
 	object["reasoning"], _ = json.Marshal(reasoning)
 }
