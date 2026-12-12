@@ -206,6 +206,15 @@ a blocked weekly account at zero used with an unchanged future reset deadline
 becomes active on its next accepted available snapshot, without a paid probe or
 another reset-credit redemption. Purchased-credit admission rules are unchanged.
 
+A renewed paid subscription can replace an older monthly or daily allowance
+with a weekly allowance. A single seven-day primary window is a weekly plan.
+A weekly secondary on its own cannot retire a known five-hour window. A
+confirmed transition from Free with a complete, available paid allowance and
+a future weekly reset can restore routing even if permission flags are absent.
+A settled, successful administrator probe can also confirm availability for its
+own refresh. Both paths check the current usage windows, account generation,
+operator policy and newer refusals. Polling never starts a paid probe.
+
 Dashboard account cards show subscription and purchased credits separately.
 Subscription credits are the existing plan-based estimate for the observed
 primary, weekly or monthly window; they are not the purchased balance. Unknown

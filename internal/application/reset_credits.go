@@ -124,7 +124,7 @@ func (s *AccountUsageService) consumeResetCredit(ctx context.Context, accountID,
 	result.PrimaryAfter, result.SecondaryAfter = result.PrimaryBefore, result.SecondaryBefore
 	if consumed.Code == "reset" || consumed.Code == "already_redeemed" {
 		started := s.now().UTC()
-		_, fresh, refreshErr := s.refreshAccountUsage(ctx, accountID, account.Generation, false)
+		_, fresh, refreshErr := s.refreshAccountUsage(ctx, accountID, account.Generation, false, nil)
 		result.UsageWritten = refreshErr == nil && len(fresh) > 0
 		if result.UsageWritten {
 			result.PrimaryAfter, result.SecondaryAfter = quotaUsedPercent(fresh, "primary"), quotaUsedPercent(fresh, "secondary")

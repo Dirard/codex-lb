@@ -91,6 +91,9 @@ func (s *stubLedger) ReserveUsage(context.Context, domain.ReservationRequest) (d
 func (s *stubLedger) ReserveWarmupUsage(context.Context, string, string, string, int64, bool, time.Time) error {
 	return nil
 }
+func (s *stubLedger) CaptureQuotaCheckpoint(context.Context, string) (QuotaCheckpoint, error) {
+	return QuotaCheckpoint{}, nil
+}
 func (s *stubLedger) MarkReservationUncertain(context.Context, string) (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -120,7 +123,7 @@ type stubRefresher struct {
 	refreshes []string
 }
 
-func (s *stubRefresher) RefreshAccountUsageForGeneration(_ context.Context, accountID string, _ int64) error {
+func (s *stubRefresher) RefreshAfterProbe(_ context.Context, accountID string, _ int64, _ ProbeOutcome) error {
 	s.refreshes = append(s.refreshes, accountID)
 	return nil
 }

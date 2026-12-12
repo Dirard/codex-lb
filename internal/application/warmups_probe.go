@@ -7,6 +7,12 @@ import (
 	"codex-lb/internal/domain"
 )
 
+// ProbeOutcome bounds a successful probe to the quota decision it observed.
+type ProbeOutcome struct {
+	QuotaCheckpoint
+	Settled bool
+}
+
 type AccountProbeResult struct {
 	Status              string
 	AccountID           string
@@ -47,10 +53,19 @@ func (s *WarmupService) ProbeAccount(ctx context.Context, accountID, model strin
 		SecondaryBefore:     s.quotaWindow(ctx, accountID, "secondary"),
 		AccountStatusBefore: string(account.Status), AccountStatusAfter: string(account.Status),
 	}
-	probeErr := s.ExecuteWarmup(ctx, accountID, model, nil, domain.DefaultAutomationPrompt)
+	var proof ProbeOutcome
+	blocked := quotaBlockedStatus(account.Status)
+	if blocked && s.refresher != nil {
+		proof.QuotaCheckpoint, err = s.ledger.CaptureQuotaCheckpoint(ctx, accountID)
+		if err != nil {
+			return AccountProbeResult{}, err
+		}
+	}
+	probeErr := s.ExecuteWarmupForGeneration(ctx, accountID, account.Generation, model, nil, domain.DefaultAutomationPrompt)
 	// Real after-snapshot: re-poll upstream quota, not the cached row.
 	if s.refresher != nil {
-		_ = s.refresher.RefreshAccountUsageForGeneration(ctx, accountID, account.Generation)
+		proof.Settled = blocked && probeErr == nil
+		_ = s.refresher.RefreshAfterProbe(ctx, accountID, account.Generation, proof)
 	}
 	statusCode := 200
 	if probeErr != nil {

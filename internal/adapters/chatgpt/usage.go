@@ -262,6 +262,7 @@ func (p usagePayload) snapshot() application.UsageSnapshot {
 		if snapshot.Primary != nil && snapshot.Secondary == nil && p.RateLimit.PrimaryWindow.LimitWindowSeconds != nil &&
 			*p.RateLimit.PrimaryWindow.LimitWindowSeconds == 7*24*60*60 {
 			snapshot.Secondary, snapshot.Primary = snapshot.Primary, nil
+			snapshot.WeeklyOnly = true
 		}
 		// Legacy normalization: a lone 30-day window reported as primary is
 		// the monthly window (free plans), not a 5-hour primary quota.
