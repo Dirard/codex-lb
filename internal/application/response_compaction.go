@@ -116,9 +116,6 @@ func compactOutputItem(raw json.RawMessage) json.RawMessage {
 
 // prepareCompact validates and selects retained input before resolving owners.
 func prepareCompact(ctx context.Context, body json.RawMessage, key domain.APIKey, settings domain.RuntimeSettings, codexTrigger bool) (json.RawMessage, string, error) {
-	if len(body) > maxCompactBody || !json.Valid(body) {
-		return nil, "", &ProxyError{Code: "invalid_request", Status: 400, Message: "Invalid compact request"}
-	}
 	var object map[string]json.RawMessage
 	if err := json.Unmarshal(body, &object); err != nil || object == nil {
 		return nil, "", &ProxyError{Code: "invalid_request", Status: 400, Message: "Invalid compact request"}
@@ -179,8 +176,8 @@ func compactTriggerBody(request responseRequest) (json.RawMessage, error) {
 	input[len(input)-1] = json.RawMessage(`{"type":"compaction_trigger"}`)
 	selected["input"], _ = json.Marshal(input)
 	body, err := json.Marshal(selected)
-	if err != nil || len(body) > maxCompactBody {
-		return nil, &ProxyError{Code: "responses_compact_input_too_large", Status: 400, Message: "Compact input exceeds the upstream size limit", Param: "input"}
+	if err != nil {
+		return nil, &ProxyError{Code: "invalid_request", Status: 400, Message: "Invalid compact request", Param: "input"}
 	}
 	return body, nil
 }

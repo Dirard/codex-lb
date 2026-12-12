@@ -13,7 +13,7 @@ const smallWebSocketMessageBytes = 4096
 // readWebSocketFrame charges large bodies of key to the shared request-body
 // budget, not idle readers or short cancellation frames. Bytes beyond the small
 // prefix are charged as they arrive; a message the budget cannot hold is
-// discarded under the connection's read limit and reported as local capacity.
+// discarded with bounded scratch space and reported as local capacity.
 // The caller transfers release to the queued/active request or calls it on rejection.
 func (p *ProxyHandler) readWebSocketFrame(ctx context.Context, connection *websocket.Conn, key string) (websocket.MessageType, []byte, func(), error) {
 	release := func() {}

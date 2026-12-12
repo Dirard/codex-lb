@@ -34,7 +34,7 @@ host resources and overrides --derive the body budget and per-key share--> capac
 Requirements:
 
   R1:
-The plan SHALL set `BodyBudgetBytes` to one eighth of the sizing memory, never below 64 MiB (twice the 32 MiB maximum request body), and `BodyBudgetKeyBytes` to the per-key share of it (default 50%), never below the smaller of the budget and 32 MiB so an idle key can always send one maximum-size body.
+The plan SHALL set `BodyBudgetBytes` to one eighth of sizing memory with a 64 MiB minimum. The default 50% share `BodyBudgetKeyBytes` SHALL be at least the smaller of the configured budget and 32 MiB.
 
   R2:
 `--body-memory-budget <size>` (at least 32 MiB) and `--body-memory-key-share <percent>` (1–100; 100 disables the per-key bound) SHALL override the derived values and be listed as `body_memory_budget` and `body_memory_key_share` in the overridden limits; invalid values MUST fail startup naming the flag.
@@ -54,7 +54,7 @@ budget examples (default 50% share):
 
 Files And Functions:
  - existing: internal/domain/capacity.go#PlanCapacity - derive `BodyBudgetBytes`, `BodyBudgetKeyBytes`; drop `BodyReaders`
- - planned: internal/domain/capacity.go#MaxRequestBodyBytes - 32 MiB, shared by readers and the floors
+ - existing: internal/domain/capacity.go#MinBodyBudgetBytes - 32 MiB floor for the budget and key share
  - existing: cmd/codex-lb/config.go#parseConfig - new flags
  - existing: cmd/codex-lb/capacity.go#planCapacity, #applyCapacity - pass overrides, log budget
 
@@ -75,7 +75,7 @@ Requirements:
 Every proxy route that reads a request body (Responses HTTP, Chat Completions, embeddings, compact, control, file creation, transcription, realtime call creation, public warmup) SHALL charge it to one budget shared by all routes before retaining it, under the authenticated key.
 
   R5:
-When the body has a declared Content-Length, the route SHALL reject a length above the route maximum with 413 and refuse a length the key cannot charge now with 503, both before reading, without reserving it; every body (gzip by decoded bytes) SHALL be charged as its bytes arrive, never retaining a byte that is not charged, so a request that declares a length and sends nothing holds nothing. Past the route maximum the body SHALL get 413 even on a full budget: the byte that proves it is read without charge.
+For model requests, the runtime SHALL use the free budget and key share without an additional fixed body size limit. When an operation has an independent limit, a declared length above it SHALL return 413. A declared length beyond the available budget SHALL return 503. Check the length before reading without reserving it. Charge bytes as they arrive, using decoded bytes for gzip. Enforce independent operation limits even when the last permitted byte fills the budget.
 
   R6:
 When the budget (or the key's share) cannot hold the body, the route SHALL respond with the existing 503 `local_capacity_exceeded` envelope and `Retry-After`, without dispatching upstream, reserving key usage or changing account health; this local pressure MUST NOT be classified as provider quota.
@@ -123,7 +123,7 @@ internal/adapters/httpapi/body_budget_test.go
    requirements: R5
  - description: a stalled upload ends with 408 and releases its charge at the idle deadline; a slow but progressing upload is served and its response outlives the deadline (internal route test with a 200 ms idle)
    requirements: R7, R15
- - description: review finding 2 — on the 64 MiB/32 MiB-per-key plan, oversized gzip (declared and chunked), identity chunked and chunked transcription audio get 413 without Retry-After and no refusal count
+ - description: a Responses body above 32 MiB is admitted within budget and refused with 503 on a 32 MiB share. The audio file limit still returns 413 within budget.
    requirements: R5, R6
  - description: unit — exact fit, sticky refusal counted once, the route maximum reports 413 before the budget, a declared length is checked but not reserved
    requirements: R5, R7
@@ -143,7 +143,7 @@ Requirements:
 A Responses WebSocket message larger than 4096 bytes SHALL be charged to the shared byte budget (under the socket's key) before retaining data beyond its small prefix and SHALL keep the charge until handled or discarded; waiting on an empty socket and short control frames (cancel, interrupt) MUST NOT be charged.
 
   R11:
-When the budget cannot hold the message, the runtime SHALL discard only that message under the 32 MiB message limit, report local capacity on the open socket and keep the connection and its active turn usable; release on rejection, validation failure, completion, cancellation, disconnect and queue cleanup MUST happen exactly once.
+When the budget cannot hold the message, the runtime SHALL discard only that message with bounded scratch space, report local capacity on the open socket and keep the connection and its active turn usable. Every path SHALL release its charge once.
 
   R12:
 The count-based `websocketBodies` permits (twice the admission capacity) SHALL be removed; staged and current messages are bounded by bytes, and per-socket staging (one queued frame) is unchanged.
@@ -154,7 +154,7 @@ Files And Functions:
 
 Tests:
 internal/adapters/httpapi/proxy_websocket_frame_test.go
- - description: existing permit tests rewritten for bytes: active body charged, cancel releases, invalid frames release, queued frames released on overflow and disconnect, current plus staged complete, discard keeps control readable, partial frame disconnect releases, input pressure keeps active turn, discard keeps message size limit
+ - description: verify release on completion, cancellation, validation failure and disconnect, queue isolation and same-socket recovery above 32 MiB.
    requirements: R10, R11, R12
  - description: a WebSocket message and an HTTP body share one budget — a held HTTP body makes a large WebSocket message receive local capacity
    requirements: R10
@@ -211,6 +211,8 @@ Deferred:
 None blocking.
 
 ## Decision log
+
+- 2026-12-12. [Model request admission](proxy-body-admission.md) removes the fixed HTTP and WebSocket size limits. R1, R5 and R11 now distinguish the configured minimum share from an operation limit.
 
 - 2026-10-28: One eighth of sizing memory: the 1 GB host keeps the measured 512 × 256 KiB contexts (128 MiB) inside the budget, and the measured peak RSS is about 6× the retained body bytes (roughly three live copies — body, prepared payload, upstream encoding — doubled by the Go GC goal), so a full budget drives RSS to about the 75% Go soft limit and not past host memory. The 64 MiB floor keeps two maximum-size bodies admissible on small hosts.
 - 2026-10-28: Per-key share defaults to 50% and is a flag, not a runtime setting: it needs no schema change, is visible in the capacity plan, and 100 disables it. Keyless local traffic (one internal principal for all local clients) is exempt, as in stream fair share.

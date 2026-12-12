@@ -412,7 +412,7 @@ func TestStalledDeclaredBodiesHoldNoBudget(t *testing.T) {
 			t.Fatal(err)
 		}
 		t.Cleanup(func() { conn.Close() })
-		fmt.Fprintf(conn, "POST /v1/responses HTTP/1.1\r\nHost: codex-lb\r\nAuthorization: Bearer %s\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n", token, domain.MaxRequestBodyBytes)
+		fmt.Fprintf(conn, "POST /v1/responses HTTP/1.1\r\nHost: codex-lb\r\nAuthorization: Bearer %s\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n", token, 32<<20)
 	}
 	time.Sleep(50 * time.Millisecond)
 	// Each stalled read holds at most its first small grant.
@@ -429,20 +429,53 @@ func TestStalledDeclaredBodiesHoldNoBudget(t *testing.T) {
 	}
 }
 
-// Review finding 2: a body past the route maximum is too large (413), not over
-// budget (503), even when the key's free share is no larger than the maximum.
-func TestOversizedBodiesGetTooLargeOnTheMinimumPlan(t *testing.T) {
+func TestLargeResponsesWithinBudgetReachProvider(t *testing.T) {
+	body := responsesBody("large", (32<<20)+1)
+	bodies := httpapi.NewBodyBudget(80<<20, int64(len(body)))
+	var calls atomic.Int64
+	server, _ := budgetResponsesServer(t, func(_ context.Context, _ application.ResponseTarget, got json.RawMessage, emit func(application.ResponseEvent) error) (application.ResponseResult, error) {
+		if !bytes.Contains(got, body[len(`{"model":"gpt-6-sol","input":`):len(body)-1]) {
+			t.Errorf("incomplete provider input, received %d bytes", len(got))
+		}
+		return wireComplete(fmt.Sprintf("large_%d", calls.Add(1)), emit)
+	}, bodies)
+	var compressed bytes.Buffer
+	writer := gzip.NewWriter(&compressed)
+	_, _ = writer.Write(body)
+	_ = writer.Close()
+	for _, tc := range []struct {
+		reader   io.Reader
+		encoding string
+	}{
+		{bytes.NewReader(body), "identity"},
+		{undeclared{bytes.NewReader(body)}, "identity"},
+		{&compressed, "gzip"},
+	} {
+		reply, err := postBudgetBody(t.Context(), server.URL+"/v1/responses", "synthetic-key", "application/json", tc.reader, "Content-Encoding", tc.encoding)
+		if err != nil || reply.status != http.StatusOK {
+			t.Fatalf("%s %T: %+v %v", tc.encoding, tc.reader, reply, err)
+		}
+		waitBudget(t, bodies, 0)
+	}
+	if calls.Load() != 3 || bodies.Usage().Rejected != 0 {
+		t.Fatalf("calls=%d usage=%+v", calls.Load(), bodies.Usage())
+	}
+}
+
+func TestLargeResponsesUseKeyShareAndAudioKeepsFileLimit(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	// The 64 MiB minimum plan gives one key exactly the 32 MiB maximum.
 	bodies := httpapi.NewBodyBudget(64<<20, 32<<20)
 	server, store := budgetResponsesServer(t, nil, bodies)
-	oversized := responsesBody("big", int(domain.MaxRequestBodyBytes)+10)
+	oversized := responsesBody("big", (32<<20)+10)
 	var compressed bytes.Buffer
 	writer := gzip.NewWriter(&compressed)
 	_, _ = writer.Write(oversized)
 	_ = writer.Close()
 	for name, send := range map[string]func() (budgetReply, error){
+		"identity declared": func() (budgetReply, error) {
+			return postBudgetBody(ctx, server.URL+"/v1/responses", "synthetic-key", "application/json", bytes.NewReader(oversized))
+		},
 		"gzip declared": func() (budgetReply, error) {
 			return postBudgetBody(ctx, server.URL+"/v1/responses", "synthetic-key", "application/json", bytes.NewReader(compressed.Bytes()), "Content-Encoding", "gzip")
 		},
@@ -453,9 +486,10 @@ func TestOversizedBodiesGetTooLargeOnTheMinimumPlan(t *testing.T) {
 			return postBudgetBody(ctx, server.URL+"/v1/responses", "synthetic-key", "application/json", undeclared{bytes.NewReader(oversized)})
 		},
 	} {
-		if reply, err := send(); err != nil || reply.status != http.StatusRequestEntityTooLarge || reply.code != "request_too_large" || reply.retry != "" {
+		if reply, err := send(); err != nil || reply.status != http.StatusServiceUnavailable || reply.code != "local_capacity_exceeded" || reply.retry != "2" {
 			t.Fatalf("%s: %+v %v", name, reply, err)
 		}
+		waitBudget(t, bodies, 0)
 	}
 	operations := application.NewCodexOperations(store, store, nil, time.Hour)
 	handler := httpapi.NewCodexOperationsHandler(store, operations, nil)
@@ -473,7 +507,7 @@ func TestOversizedBodiesGetTooLargeOnTheMinimumPlan(t *testing.T) {
 		t.Fatalf("chunked oversized audio: %+v %v", reply, err)
 	}
 	waitBudget(t, bodies, 0)
-	if usage := bodies.Usage(); usage.Rejected != 0 {
-		t.Fatalf("oversized bodies were counted as budget refusals: %+v", usage)
+	if usage := bodies.Usage(); usage.Rejected != 4 {
+		t.Fatalf("expected one refusal per Responses request and none for the audio file: %+v", usage)
 	}
 }

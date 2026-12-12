@@ -364,13 +364,13 @@ func TestVideoRequestsAreValidatedBeforeAnyJob(t *testing.T) {
 		}
 	}
 	r := httptest.NewRequest(http.MethodPost, "/video/v1/generations", strings.NewReader("{}"))
-	r.ContentLength = 33 << 20
+	r.ContentLength = 65 << 20 // Above the default 64 MiB key share.
 	r.Header.Set("Content-Type", "application/json")
 	r.Header.Set("Authorization", "Bearer synthetic-key")
 	w := httptest.NewRecorder()
 	f.mux.ServeHTTP(w, r)
-	if w.Code != 413 {
-		t.Fatalf("oversized body: %d", w.Code)
+	if code, _ := errorParam(t, w.Body.Bytes()); w.Code != 503 || code != "local_capacity_exceeded" || w.Header().Get("Retry-After") == "" {
+		t.Fatalf("request above key share: %d %s", w.Code, w.Body.String())
 	}
 	jobs, err := f.store.VideoJobEntries(context.Background(), nil, 10)
 	if err != nil || len(jobs) != 0 || len(f.stub.createCalls()) != 0 {

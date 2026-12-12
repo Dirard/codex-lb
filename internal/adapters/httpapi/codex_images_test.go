@@ -226,6 +226,35 @@ func TestCodexImageGenerationForwardsAndSettlesOnce(t *testing.T) {
 	}
 }
 
+func TestLargeMultipartEditForwardsWholeImage(t *testing.T) {
+	f := newImageFixture(t, 1, func(imageCall, int) (int, string) { return 200, imageOK })
+	var body bytes.Buffer
+	const size = (32 << 20) + 10
+	body.Grow(size + 1024)
+	form := multipart.NewWriter(&body)
+	part, err := form.CreateFormFile("image", "large.png")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = io.WriteString(part, "\x89PNG\r\n\x1a\n")
+	_, _ = part.Write(make([]byte, size-11))
+	_, _ = io.WriteString(part, "end")
+	_ = form.WriteField("prompt", "edit")
+	_ = form.Close()
+	if w := f.post(t, "/v1/images/edits", form.FormDataContentType(), body.Bytes()); w.Code != 200 {
+		t.Fatalf("multipart edit: %d %s", w.Code, w.Body.String())
+	}
+	calls := f.stub.snapshot()
+	if len(calls) != 1 {
+		t.Fatalf("upstream calls: %d", len(calls))
+	}
+	_, data, ok := bytes.Cut(calls[0].body, []byte("data:image/png;base64,"))
+	encoded, _, closed := bytes.Cut(data, []byte{'"'})
+	if !ok || !closed || len(encoded) != base64.StdEncoding.EncodedLen(size) || !bytes.HasSuffix(encoded, []byte("ZW5k")) {
+		t.Fatalf("incomplete image, received %d encoded bytes", len(encoded))
+	}
+}
+
 func TestImageEditsAcceptJSONAndMultipart(t *testing.T) {
 	f := newImageFixture(t, 1, func(imageCall, int) (int, string) { return 200, imageOK })
 	edit := `{"prompt":"add a hat","model":"gpt-image-2","images":[{"image_url":"data:image/png;base64,Zm9v"}]}`
@@ -337,13 +366,13 @@ func TestImageRequestsAreValidatedBeforeDispatch(t *testing.T) {
 		}
 	}
 	r := httptest.NewRequest(http.MethodPost, "/v1/images/generations", strings.NewReader(`{"prompt":"x"}`))
-	r.ContentLength = 33 << 20
+	r.ContentLength = 65 << 20 // Above the default 64 MiB key share.
 	r.Header.Set("Content-Type", "application/json")
 	r.Header.Set("Authorization", "Bearer synthetic-key")
 	w := httptest.NewRecorder()
 	f.mux.ServeHTTP(w, r)
-	if w.Code != 413 {
-		t.Fatalf("oversized image body: %d %s", w.Code, w.Body.String())
+	if code, _ := errorParam(t, w.Body.Bytes()); w.Code != 503 || code != "local_capacity_exceeded" || w.Header().Get("Retry-After") == "" {
+		t.Fatalf("request above key share: %d %s", w.Code, w.Body.String())
 	}
 	if calls := f.stub.snapshot(); len(calls) != 0 || len(f.logs(t)) != 0 || f.pending(t) != 0 {
 		t.Fatalf("an invalid image request reached the upstream or the ledger: %+v", calls)

@@ -17,7 +17,6 @@ const (
 	MaxRealtimeMessageBytes = 4 << 20
 	MaxRealtimeCallBytes    = 1 << 20
 	transcriptionModel      = "gpt-4o-transcribe"
-	maxCompactBody          = 32 << 20
 	transcriptionMaxSeconds = 120
 )
 

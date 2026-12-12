@@ -71,7 +71,7 @@ func (h *VideoHandler) create(w http.ResponseWriter, r *http.Request) {
 	keyID := key.ID
 	lease := h.bodies.lease(keyID)
 	defer lease.release()
-	body, err := readOperationJSON(w, r, lease, domain.MaxRequestBodyBytes)
+	body, err := readOperationJSON(w, r, lease, 0)
 	if err != nil {
 		writeVideoError(w, err)
 		return

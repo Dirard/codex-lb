@@ -73,7 +73,7 @@ func parseConfig(command string, args []string, output io.Writer) (config, error
 		flags.Func("max-client-websockets", "client WebSocket bound; default derived from detected memory and descriptor limit (4096 on a 1 GB host)", positiveIntFlag("max-client-websockets", &cfg.maxClientWebSockets))
 		flags.Func("body-memory-budget", "request-body bytes all in-flight proxy requests may retain, e.g. 512MiB; default one eighth of detected memory (128MiB on a 1 GB host)", func(raw string) error {
 			size, ok := parseByteSize(raw)
-			if !ok || size < domain.MaxRequestBodyBytes {
+			if !ok || size < domain.MinBodyBudgetBytes {
 				return errors.New("body-memory-budget must be a size of at least 32MiB such as 512MiB")
 			}
 			cfg.bodyMemoryBudget = size

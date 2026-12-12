@@ -159,12 +159,10 @@ func (l *bodyLease) give(n int64) {
 	}
 }
 
-// admit checks a declared body length before any byte is read: a length above
-// maximum is too large, one the free budget cannot hold now is refused. Nothing
-// is reserved; bytes are charged as they arrive, so a request that declares a
-// length and sends nothing holds nothing.
+// admit checks the operation limit (when set) and free budget without
+// reserving the declared length. Bytes are charged as they arrive.
 func (l *bodyLease) admit(r *http.Request, maximum int64) error {
-	if r.ContentLength > maximum {
+	if maximum > 0 && r.ContentLength > maximum {
 		return requestTooLarge()
 	}
 	if r.ContentLength <= 0 {
@@ -180,14 +178,16 @@ func (l *bodyLease) admit(r *http.Request, maximum int64) error {
 	return nil
 }
 
-// open admits r's body and returns a reader that charges every byte it returns
-// and keeps the read deadline moving while bytes arrive; maximum bounds the
-// body as read from the connection.
+// open checks admission and read deadlines. A zero maximum leaves the size
+// decision to the charged reader, including after gzip decoding.
 func (l *bodyLease) open(w http.ResponseWriter, r *http.Request, maximum int64) (io.Reader, error) {
 	if err := l.admit(r, maximum); err != nil {
 		return nil, err
 	}
-	var source io.Reader = http.MaxBytesReader(w, r.Body, maximum)
+	var source io.Reader = r.Body
+	if maximum > 0 {
+		source = http.MaxBytesReader(w, r.Body, maximum)
+	}
 	if r.ContentLength != 0 {
 		end := time.Now().Add(RequestBodyTimeout)
 		progress := &progressReader{source: source, controller: http.NewResponseController(w), idle: l.budget.idleTimeout, end: end}

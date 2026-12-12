@@ -45,24 +45,21 @@ type Capabilities struct {
 	// Some subscription SSE responses omit MIME; their body still must pass
 	// the normal event, terminal and usage validation.
 	AllowMissingSSEContentType bool
-	MaxRequestBodyBytes        int64
 }
 
 func ChatCompletionsCapabilities() Capabilities {
 	return Capabilities{
-		Protocol:            ProtocolChatCompletions,
-		Tools:               true,
-		ParallelToolCalls:   true,
-		MaxRequestBodyBytes: 16 << 20,
+		Protocol:          ProtocolChatCompletions,
+		Tools:             true,
+		ParallelToolCalls: true,
 	}
 }
 
 func ResponsesCapabilities() Capabilities {
 	return Capabilities{
-		Protocol:            ProtocolResponses,
-		Tools:               true,
-		ParallelToolCalls:   true,
-		MaxRequestBodyBytes: 32 << 20,
+		Protocol:          ProtocolResponses,
+		Tools:             true,
+		ParallelToolCalls: true,
 	}
 }
 
@@ -89,13 +86,6 @@ func (c Capabilities) Normalized() (Capabilities, error) {
 	}
 	if c.StreamTransport == TransportWebSocket && c.Protocol != ProtocolResponses {
 		return c, &Error{Code: ErrorCodeInvalidConfiguration, Message: "WebSocket transport supports Responses streams only"}
-	}
-	if c.MaxRequestBodyBytes <= 0 {
-		if c.Protocol == ProtocolResponses {
-			c.MaxRequestBodyBytes = 32 << 20
-		} else {
-			c.MaxRequestBodyBytes = 16 << 20
-		}
 	}
 	reserved := map[string]bool{
 		"model": true, "messages": true, "tools": true, "stream": true,

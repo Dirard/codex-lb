@@ -220,7 +220,6 @@ func (p *ProxyHandler) responses(w http.ResponseWriter, r *http.Request) {
 // readProxyBody reads a Responses or Chat body charged to lease as it arrives;
 // a gzip body is charged and bounded by its decoded bytes.
 func readProxyBody(w http.ResponseWriter, r *http.Request, lease *bodyLease) (json.RawMessage, error) {
-	const maximum = domain.MaxRequestBodyBytes
 	compressed := false
 	switch strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Encoding"))) {
 	case "", "identity":
@@ -229,7 +228,7 @@ func readProxyBody(w http.ResponseWriter, r *http.Request, lease *bodyLease) (js
 	default:
 		return nil, &application.ProxyError{Code: "unsupported_content_encoding", Status: 415, Message: "Unsupported request encoding"}
 	}
-	source, err := lease.open(w, r, maximum)
+	source, err := lease.open(w, r, 0)
 	if err != nil {
 		return nil, err
 	}
@@ -244,7 +243,7 @@ func readProxyBody(w http.ResponseWriter, r *http.Request, lease *bodyLease) (js
 		defer gz.Close()
 		source = gz
 	}
-	return readChargedBody(newChargedReader(r, source, lease, maximum, compressed))
+	return readChargedBody(newChargedReader(r, source, lease, 0, compressed))
 }
 
 func proxyError(err error) (int, string, string) {
