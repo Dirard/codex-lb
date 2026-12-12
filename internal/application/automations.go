@@ -135,15 +135,15 @@ func resolveAutomationTimezone(value string) string {
 	return strings.TrimSpace(value)
 }
 
-func normalizeReasoningEffort(value *string) (*string, error) {
+func normalizeReasoningEffort(model string, value *string) (*string, error) {
 	if value == nil || *value == "" {
 		return nil, nil
 	}
 	normalized := strings.ToLower(strings.TrimSpace(*value))
-	if !automationReasoningEfforts[normalized] {
-		return nil, &AutomationValidationError{Code: "invalid_reasoning_effort", Message: "Unsupported reasoning effort"}
+	if automationReasoningEfforts[normalized] || (normalized == "persistent" && domain.SupportsPersistentReasoning(model)) {
+		return &normalized, nil
 	}
-	return &normalized, nil
+	return nil, &AutomationValidationError{Code: "invalid_reasoning_effort", Message: "Unsupported reasoning effort"}
 }
 
 func normalizeAutomationAccountIDs(values []string) ([]string, error) {
@@ -175,7 +175,7 @@ func (s *AutomationsService) CreateJob(ctx context.Context, job domain.Automatio
 	if strings.TrimSpace(job.Model) == "" {
 		return job, &AutomationValidationError{Code: "invalid_model", Message: "Automation model is required"}
 	}
-	reasoning, err := normalizeReasoningEffort(job.ReasoningEffort)
+	reasoning, err := normalizeReasoningEffort(job.Model, job.ReasoningEffort)
 	if err != nil {
 		return job, err
 	}
@@ -232,8 +232,13 @@ func (s *AutomationsService) UpdateJob(ctx context.Context, id string, patch dom
 		}
 		current.Model = patch.Model
 	}
+	effort := current.ReasoningEffort
 	if patchSet["reasoningEffort"] {
-		reasoning, err := normalizeReasoningEffort(patch.ReasoningEffort)
+		effort = patch.ReasoningEffort
+	}
+	persistent := effort != nil && strings.EqualFold(strings.TrimSpace(*effort), "persistent")
+	if patchSet["reasoningEffort"] || (patchSet["model"] && persistent) {
+		reasoning, err := normalizeReasoningEffort(current.Model, effort)
 		if err != nil {
 			return current, err
 		}

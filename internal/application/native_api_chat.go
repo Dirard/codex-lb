@@ -17,10 +17,11 @@ func (s *NativeAPIService) directChat(
 	if s.chats == nil {
 		return NativeAPIResult{}, false, nil
 	}
-	key, requestModel, body, err := prepareNativeChat(ctx, s.store, keyID, body)
+	key, checked, body, err := prepareNativeChat(ctx, s.store, keyID, body)
 	if err != nil {
 		return NativeAPIResult{}, true, err
 	}
+	requestModel := checked.Model
 	account, sourceDefined, err := selectNativeChatSource(ctx, s.store, keyID, requestModel)
 	if err != nil {
 		return NativeAPIResult{}, true, err
@@ -30,6 +31,9 @@ func (s *NativeAPIService) directChat(
 			return NativeAPIResult{}, true, &ProxyError{Code: "model_not_found", Status: 404, Message: "No available model source is configured for the requested model"}
 		}
 		return NativeAPIResult{}, false, nil
+	}
+	if err := checked.resolveReasoningEffort(account.Kind); err != nil {
+		return NativeAPIResult{}, true, err
 	}
 
 	started := s.now()
@@ -97,11 +101,11 @@ func (s *NativeAPIService) directChat(
 	return result, true, callErr
 }
 
-func prepareNativeChat(ctx context.Context, store NativeAPIStore, keyID string, body json.RawMessage) (domain.APIKey, string, json.RawMessage, error) {
+func prepareNativeChat(ctx context.Context, store NativeAPIStore, keyID string, body json.RawMessage) (domain.APIKey, responseRequest, json.RawMessage, error) {
 	now := time.Now()
 	key, err := store.GetAPIKey(ctx, keyID)
 	if err != nil || !key.IsActive || key.ExpiresAt != nil && !key.ExpiresAt.After(now) {
-		return domain.APIKey{}, "", nil, &ProxyError{Code: "invalid_api_key", Status: 401, Message: "Invalid or expired API key"}
+		return domain.APIKey{}, responseRequest{}, nil, &ProxyError{Code: "invalid_api_key", Status: 401, Message: "Invalid or expired API key"}
 	}
 	var request struct {
 		Model    string          `json:"model"`
@@ -110,11 +114,11 @@ func prepareNativeChat(ctx context.Context, store NativeAPIStore, keyID string, 
 	}
 	if json.Unmarshal(body, &request) != nil || strings.TrimSpace(request.Model) == "" ||
 		len(request.Messages) == 0 && len(request.Input) == 0 {
-		return domain.APIKey{}, "", nil, &ProxyError{Code: "invalid_request", Status: 400, Message: "model and messages/input are required"}
+		return domain.APIKey{}, responseRequest{}, nil, &ProxyError{Code: "invalid_request", Status: 400, Message: "model and messages/input are required"}
 	}
 	settings, err := store.LoadSettings(ctx)
 	if err != nil {
-		return domain.APIKey{}, "", nil, err
+		return domain.APIKey{}, responseRequest{}, nil, err
 	}
 	var object map[string]json.RawMessage
 	_ = json.Unmarshal(body, &object)
@@ -124,49 +128,47 @@ func prepareNativeChat(ctx context.Context, store NativeAPIStore, keyID string, 
 	if tier, exists := object["service_tier"]; exists {
 		policy["service_tier"] = tier
 	}
-	if effort, exists := object["reasoning_effort"]; exists {
-		policy["reasoning"], _ = json.Marshal(map[string]json.RawMessage{"effort": effort})
-	}
 	encoded, _ := json.Marshal(policy)
 	checked, err := parseResponse(encoded, key, settings, false)
 	if err != nil {
-		return domain.APIKey{}, "", nil, err
+		return domain.APIKey{}, responseRequest{}, nil, err
 	}
-	if err := applyNativeReasoningAliases(object, policy, key, settings); err != nil {
-		return domain.APIKey{}, "", nil, err
+	if err := applyNativeReasoningAliases(object, &checked, key); err != nil {
+		return domain.APIKey{}, responseRequest{}, nil, err
 	}
 	object["model"] = checked.Object["model"]
 	if tier, exists := checked.Object["service_tier"]; exists {
 		object["service_tier"] = tier
 	}
-	if checked.ReasoningEffort != "" {
+	if key.EnforcedReasoningEffort != nil && checked.ReasoningEffort != "" {
 		object["reasoning_effort"] = jsonString(checked.ReasoningEffort)
 	}
 	prepared, _ := json.Marshal(object)
-	return key, checked.Model, prepared, nil
+	return key, checked, prepared, nil
 }
 
 // applyNativeReasoningAliases subjects each explicit native effort to the same
 // key policy before selection or reservation, while retaining its provider shape.
-func applyNativeReasoningAliases(object, policy map[string]json.RawMessage, key domain.APIKey, settings domain.RuntimeSettings) error {
+func applyNativeReasoningAliases(object map[string]json.RawMessage, checked *responseRequest, key domain.APIKey) error {
 	check := func(fields map[string]json.RawMessage, name string) error {
 		raw, exists := fields[name]
 		if !exists {
 			return nil
 		}
-		policy["reasoning"], _ = json.Marshal(map[string]json.RawMessage{"effort": raw})
-		encoded, _ := json.Marshal(policy)
-		checked, err := parseResponse(encoded, key, settings, false)
-		if err != nil {
-			return err
+		var effort string
+		if json.Unmarshal(raw, &effort) != nil {
+			return &ProxyError{Code: "invalid_request", Status: 400, Message: "Invalid reasoning effort"}
 		}
 		if key.EnforcedReasoningEffort != nil {
-			fields[name] = jsonString(checked.ReasoningEffort)
+			effort = *key.EnforcedReasoningEffort
+			fields[name] = jsonString(effort)
 		}
-		return nil
+		return checked.checkReasoningEffort(key, effort)
 	}
-	if err := check(object, "reasoningEffort"); err != nil {
-		return err
+	for _, field := range []string{"reasoningEffort", "reasoning_effort"} {
+		if err := check(object, field); err != nil {
+			return err
+		}
 	}
 	for _, name := range []string{"reasoning", "thinking"} {
 		var nested map[string]json.RawMessage

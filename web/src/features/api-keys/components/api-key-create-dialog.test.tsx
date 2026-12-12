@@ -19,6 +19,25 @@ describe("ApiKeyCreateDialog", () => {
     expect(screen.getByRole("button", { name: "Allowed efforts: All efforts" })).toBeInTheDocument();
   });
 
+  it("submits the public Persistent effort for Astra", async () => {
+    const user = userEvent.setup();
+    const onSubmit = vi.fn().mockResolvedValue(undefined);
+    renderWithProviders(
+      <ApiKeyCreateDialog open busy={false} onOpenChange={vi.fn()} onSubmit={onSubmit} />,
+    );
+
+    await user.type(screen.getByLabelText("Name"), "Astra key");
+    await user.type(screen.getByLabelText("Enforced Model"), "gpt-6.3-astra");
+    await user.click(screen.getByRole("combobox", { name: "Enforced Effort" }));
+    await user.click(await screen.findByRole("option", { name: "Persistent" }));
+    expect(screen.getByRole("button", { name: /Allowed efforts/ })).toBeDisabled();
+    await user.click(screen.getByRole("button", { name: "Create" }));
+    await waitFor(() => expect(onSubmit).toHaveBeenCalledWith(expect.objectContaining({
+      enforcedModel: "gpt-6.3-astra",
+      enforcedReasoningEffort: "persistent",
+    })));
+  });
+
   it("shows the codex /model checkbox unchecked by default", () => {
     renderWithProviders(
       <ApiKeyCreateDialog

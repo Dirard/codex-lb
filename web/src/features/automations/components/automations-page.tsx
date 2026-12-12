@@ -48,10 +48,12 @@ import { useTimeFormatStore, type TimeFormatPreference } from "@/hooks/use-time-
 import { getErrorMessageOrNull } from "@/utils/errors";
 import { formatDateTimeLines, formatModelLabel, formatSlug } from "@/utils/formatters";
 import type {
+  AutomationCreateRequest,
   AutomationJob,
   AutomationRun,
   AutomationRunStatus,
   AutomationScheduleDay,
+  AutomationUpdateRequest,
 } from "@/features/automations/schemas";
 
 const EMPTY_AUTOMATION_JOBS: AutomationJob[] = [];
@@ -377,40 +379,12 @@ export function AutomationsPage() {
     createDialog.show();
   };
 
-  const handleCreate = async (payload: {
-    name: string;
-    enabled: boolean;
-    schedule: {
-      type: "daily";
-      time: string;
-      timezone: string;
-      thresholdMinutes: number;
-      days: ("mon" | "tue" | "wed" | "thu" | "fri" | "sat" | "sun")[];
-    };
-    model: string;
-    reasoningEffort?: "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra" | null;
-    prompt?: string;
-    accountIds: string[];
-  }) => {
+  const handleCreate = async (payload: AutomationCreateRequest) => {
     await createMutation.mutateAsync(payload);
     setEditingJob(null);
   };
 
-  const handleUpdate = async (automationId: string, payload: {
-    name?: string;
-    enabled?: boolean;
-    schedule?: {
-      type: "daily";
-      time: string;
-      timezone: string;
-      thresholdMinutes: number;
-      days: ("mon" | "tue" | "wed" | "thu" | "fri" | "sat" | "sun")[];
-    };
-    model?: string;
-    reasoningEffort?: "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra" | null;
-    prompt?: string;
-    accountIds?: string[];
-  }) => {
+  const handleUpdate = async (automationId: string, payload: AutomationUpdateRequest) => {
     await updateMutation.mutateAsync({ automationId, payload });
     setEditingJob(null);
   };

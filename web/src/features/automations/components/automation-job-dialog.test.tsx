@@ -40,7 +40,51 @@ if (!HTMLElement.prototype.scrollIntoView) {
 }
 
 describe("AutomationJobDialog", () => {
-  it("does not show fallback reasoning efforts when the selected model exposes an empty supported list", async () => {
+  it("offers and submits Persistent only for Astra declaring it", async () => {
+    const user = userEvent.setup();
+    const onCreate = vi.fn().mockResolvedValue(undefined);
+    const models: ModelItem[] = [
+      { id: "gpt-5.4", name: "GPT 5.4", sourceOnly: false, supportedReasoningEfforts: ["low"] },
+      {
+        id: "gpt-6.3-astra",
+        name: "GPT 6.3 Astra",
+        sourceOnly: false,
+        supportedReasoningEfforts: ["ultra", "persistent"],
+        defaultReasoningEffort: "ultra",
+      },
+    ];
+    renderWithProviders(
+      <AutomationJobDialog
+        open
+        busy={false}
+        editingJob={null}
+        models={models}
+        modelsLoading={false}
+        onOpenChange={vi.fn()}
+        onCreate={onCreate}
+        onUpdate={vi.fn()}
+      />,
+    );
+
+    await user.type(screen.getByLabelText("Name"), "Astra automation");
+    await user.click(screen.getByLabelText("Reasoning effort"));
+    expect(await screen.findByRole("option", { name: "Low" })).toBeInTheDocument();
+    expect(screen.queryByRole("option", { name: "Persistent" })).not.toBeInTheDocument();
+    await user.keyboard("{Escape}");
+    await user.click(screen.getByLabelText("Model"));
+    await user.click(await screen.findByRole("option", { name: "gpt-6.3-astra" }));
+    await user.click(screen.getByLabelText("Reasoning effort"));
+    expect(await screen.findByRole("option", { name: "Model default (Ultra)" })).toBeInTheDocument();
+    await user.click(screen.getByRole("option", { name: "Persistent" }));
+    await user.click(screen.getByRole("button", { name: "Create automation" }));
+    await waitFor(() => expect(onCreate).toHaveBeenCalledWith(expect.objectContaining({
+      model: "gpt-6.3-astra",
+      reasoningEffort: "persistent",
+    })));
+  });
+
+  it.each(["gpt-4o-mini", "gpt-6.3-astra"])("only offers model default for an empty effort list on %s", async (model) => {
+    const user = userEvent.setup();
     renderWithProviders(
       <AutomationJobDialog
         open
@@ -48,8 +92,8 @@ describe("AutomationJobDialog", () => {
         editingJob={null}
         models={[
           {
-            id: "gpt-4o-mini",
-            name: "GPT 4o Mini",
+            id: model,
+            name: model,
             sourceOnly: false,
             supportedReasoningEfforts: [],
             defaultReasoningEffort: null,
@@ -62,11 +106,9 @@ describe("AutomationJobDialog", () => {
       />,
     );
 
-    expect(screen.getByLabelText("Reasoning effort")).toBeInTheDocument();
-    expect(screen.queryByText("Low")).not.toBeInTheDocument();
-    expect(screen.queryByText("Medium")).not.toBeInTheDocument();
-    expect(screen.queryByText("High")).not.toBeInTheDocument();
-    expect(screen.queryByText("XHigh")).not.toBeInTheDocument();
+    await user.click(screen.getByLabelText("Reasoning effort"));
+    expect(await screen.findAllByRole("option")).toHaveLength(1);
+    expect(screen.getByRole("option", { name: "Model default" })).toBeInTheDocument();
   });
 
   it("clears a stored unsupported reasoning effort when the dialog normalizes it to model default", async () => {
@@ -214,6 +256,10 @@ describe("AutomationJobDialog", () => {
       expect(screen.getByRole("button", { name: "Save changes" })).toBeEnabled();
     });
 
+    await user.click(screen.getByLabelText("Reasoning effort"));
+    expect(await screen.findByRole("option", { name: "Ultra" })).toBeInTheDocument();
+    expect(screen.queryByRole("option", { name: "Persistent" })).not.toBeInTheDocument();
+    await user.keyboard("{Escape}");
     const nameInput = screen.getByLabelText("Name");
     await user.clear(nameInput);
     await user.type(nameInput, "Metadata unavailable job renamed");

@@ -228,6 +228,58 @@ func TestAutomationsJobValidationAndDefaults(t *testing.T) {
 	}
 }
 
+func TestAutomationsPersistentRequiresAstraOnCreateAndUpdate(t *testing.T) {
+	ctx := t.Context()
+	service, _, _, _, _ := newAutomationsTestService(t)
+	input := automationTestJob("Warmups")
+	other := input.Model
+	input.ReasoningEffort = stringPtr(" Persistent ")
+	var invalid *AutomationValidationError
+	if _, err := service.CreateJob(ctx, input); !errors.As(err, &invalid) || invalid.Code != "invalid_reasoning_effort" {
+		t.Fatalf("create persistent on %s: %v", other, err)
+	}
+	input.Model = "gpt-6.3-astra"
+	job, err := service.CreateJob(ctx, input)
+	if err != nil || job.ReasoningEffort == nil || *job.ReasoningEffort != "persistent" {
+		t.Fatalf("create Astra job = %+v, %v", job, err)
+	}
+	patch := domain.AutomationJob{Model: other}
+	if _, err := service.UpdateJob(ctx, job.ID, patch, map[string]bool{"model": true}); !errors.As(err, &invalid) || invalid.Code != "invalid_reasoning_effort" {
+		t.Fatalf("model-only edit retained persistent on %s: %v", other, err)
+	}
+	effortOnly := map[string]bool{"reasoningEffort": true}
+	if _, err := service.UpdateJob(ctx, job.ID, domain.AutomationJob{ReasoningEffort: stringPtr("disabled")}, effortOnly); err == nil {
+		t.Fatal("wire spelling accepted as an automation setting")
+	}
+	both := map[string]bool{"model": true, "reasoningEffort": true}
+	updated, err := service.UpdateJob(ctx, job.ID, patch, both)
+	if err != nil || updated.Model != other || updated.ReasoningEffort != nil {
+		t.Fatalf("clear effort while switching models = %+v, %v", updated, err)
+	}
+	if _, err := service.UpdateJob(ctx, job.ID, input, effortOnly); err == nil {
+		t.Fatal("effort-only edit ignored the stored model")
+	}
+	updated, err = service.UpdateJob(ctx, job.ID, input, both)
+	if err != nil || updated.Model != input.Model || updated.ReasoningEffort == nil || *updated.ReasoningEffort != "persistent" {
+		t.Fatalf("switch to Astra with persistent = %+v, %v", updated, err)
+	}
+}
+
+func TestAutomationsModelOnlyEditPreservesOtherImportedEfforts(t *testing.T) {
+	ctx := t.Context()
+	service, store, _, _, _ := newAutomationsTestService(t)
+	job := automationTestJob("Imported")
+	job.ID, job.ReasoningEffort = "imported", stringPtr("High")
+	if err := store.SaveAutomationJob(ctx, job); err != nil {
+		t.Fatal(err)
+	}
+	patch := domain.AutomationJob{Model: "gpt-6.3-astra"}
+	updated, err := service.UpdateJob(ctx, job.ID, patch, map[string]bool{"model": true})
+	if err != nil || updated.Model != patch.Model || updated.ReasoningEffort == nil || *updated.ReasoningEffort != "High" {
+		t.Fatalf("model-only edit = %+v, %v", updated, err)
+	}
+}
+
 func TestLatestDueSlotAndNextRunRespectTimezoneAndDays(t *testing.T) {
 	schedule := domain.AutomationSchedule{Time: "03:00", Timezone: "Europe/Moscow", Days: []string{"mon"}}
 	now := time.Date(2026, 9, 26, 12, 0, 0, 0, time.UTC) // Saturday

@@ -26,9 +26,8 @@ func TestNativeReasoningAliasesPreserveControlsAndEnforcePolicy(t *testing.T) {
 	} {
 		var object map[string]json.RawMessage
 		_ = json.Unmarshal([]byte(test.body), &object)
-		policy := map[string]json.RawMessage{"model": jsonString("test"), "input": jsonString("")}
 		key := domain.APIKey{EnforcedReasoningEffort: test.forced, AllowedReasoningEfforts: []string{"low"}}
-		err := applyNativeReasoningAliases(object, policy, key, domain.RuntimeSettings{})
+		err := applyNativeReasoningAliases(object, &responseRequest{Model: "test"}, key)
 		if test.code != "" {
 			var failure *ProxyError
 			if !errors.As(err, &failure) || failure.Code != test.code {

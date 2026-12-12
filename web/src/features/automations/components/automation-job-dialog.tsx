@@ -67,6 +67,7 @@ const REASONING_LABELS: Record<AutomationReasoningEffort, string> = {
   xhigh: "XHigh",
   max: "Max",
   ultra: "Ultra",
+  persistent: "Persistent",
 };
 
 type CreateFormField = "name" | "model" | "time" | "threshold" | "accounts";
