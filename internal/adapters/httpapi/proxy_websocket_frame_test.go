@@ -1,9 +1,9 @@
 package httpapi
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -40,13 +40,6 @@ func heldLarge(p *ProxyHandler) int {
 		return -1
 	}
 	return used / size
-}
-
-// fullBodies is a budget whose every byte is held by another request.
-func fullBodies() *BodyBudget {
-	bodies := NewBodyBudget(1<<20, 0)
-	bodies.lease("other-request").grow(1<<20, true)
-	return bodies
 }
 
 func TestLargeWebSocketBodyPermitsDoNotBlockCancellation(t *testing.T) {
@@ -216,53 +209,49 @@ func TestLargeWebSocketCurrentAndStagedRequestsComplete(t *testing.T) {
 	}
 }
 
-func TestLargeWebSocketBodyDiscardLeavesControlReadable(t *testing.T) {
-	p := &ProxyHandler{bodies: fullBodies()}
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		conn, err := websocket.Accept(w, r, nil)
-		if err != nil {
-			return
+func TestLargeWebSocketCreateAbove32MiBUsesAvailableBudget(t *testing.T) {
+	const size = (32 << 20) + 1
+	const prefix = `{"type":"response.create","model":"gpt-6-sol","input":"`
+	frame := bytes.Repeat([]byte{'x'}, size)
+	copy(frame, prefix)
+	copy(frame[size-2:], `"}`)
+	bodies := NewBodyBudget(size, 0)
+	server, _ := heartbeatFixtureInterval(t, func(ctx context.Context, target application.ResponseTarget, body json.RawMessage, emit func(application.ResponseEvent) error) (application.ResponseResult, error) {
+		if !bytes.Contains(body, frame[len(prefix)-1:size-1]) {
+			t.Errorf("incomplete WebSocket input, received %d bytes", len(body))
 		}
-		defer conn.CloseNow()
-		conn.SetReadLimit(32 << 20)
-		_, body, release, err := p.readWebSocketFrame(r.Context(), conn, "synthetic-key")
-		defer release()
-		if len(body) != 0 || err == nil {
-			t.Error("read a large body without admission")
-			return
+		if used := bodies.Usage().UsedBytes; used != size {
+			t.Errorf("dispatched frame charge = %d, want %d", used, size)
 		}
-		_ = sendWebSocketError(r.Context(), conn, err)
-		_, control, release, err := p.readWebSocketFrame(r.Context(), conn, "synthetic-key")
-		defer release()
-		if err != nil || string(control) != `{"type":"response.cancel"}` {
-			t.Error("control frame unavailable after discard", err)
-			return
-		}
-		_ = conn.Write(r.Context(), websocket.MessageText, control)
-	}))
-	defer server.Close()
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		return (localReplyProvider{}).Respond(ctx, target, body, emit)
+	}, time.Hour)
+	server.Config.Handler.(*ProxyHandler).bodies = bodies
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	conn, _, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(server.URL, "http"), nil)
-	if err != nil {
+	conn := frameConnection(t, ctx, server)
+
+	other := bodies.lease("other-request")
+	held := other.grow(size-8192, true)
+	if err := conn.Write(ctx, websocket.MessageText, frame); err != nil {
 		t.Fatal(err)
 	}
-	defer conn.CloseNow()
-	if err := conn.Write(ctx, websocket.MessageText, []byte(strings.Repeat("x", 64<<10))); err != nil {
-		t.Fatal(err)
-	}
-	_, body, err := conn.Read(ctx)
-	if err != nil || !strings.Contains(string(body), "local_capacity_exceeded") {
+	if _, body, err := conn.Read(ctx); err != nil || !bytes.Contains(body, []byte("local_capacity_exceeded")) {
 		t.Fatalf("overflow not reported: %s %v", body, err)
 	}
-	if err := conn.Write(ctx, websocket.MessageText, []byte(`{"type":"response.cancel"}`)); err != nil {
+	if usage := bodies.Usage(); usage.UsedBytes != held || usage.Rejected != 1 {
+		t.Fatalf("rejection changed another request's charge: %+v", usage)
+	}
+	other.release()
+	if err := conn.Write(ctx, websocket.MessageText, frame); err != nil {
 		t.Fatal(err)
 	}
-	if _, body, err := conn.Read(ctx); err != nil || string(body) != `{"type":"response.cancel"}` {
-		t.Fatalf("control lost after discard: %s %v", body, err)
+	if kind, _ := heartbeatRead(t, ctx, conn); kind != "response.completed" {
+		t.Fatalf("same frame with sufficient budget: %s", kind)
 	}
-	if usage := p.bodies.Usage(); usage.UsedBytes != 1<<20 || usage.Rejected != 1 {
-		t.Fatalf("rejection changed someone else's charge: %+v", usage)
+	for deadline := time.Now().Add(time.Second); bodies.Usage().UsedBytes != 0; time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("completed frame retained its charge")
+		}
 	}
 }
 
@@ -350,37 +339,5 @@ func TestWebSocketInputPressurePreservesSameActiveTurn(t *testing.T) {
 	}
 	if heldLarge(p) != 0 {
 		t.Fatal("cancelled body retained a charge")
-	}
-}
-
-func TestLargeWebSocketDiscardKeepsMessageSizeLimit(t *testing.T) {
-	p := &ProxyHandler{bodies: fullBodies()}
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		conn, err := websocket.Accept(w, r, nil)
-		if err != nil {
-			return
-		}
-		defer conn.CloseNow()
-		conn.SetReadLimit(8 << 10)
-		_, body, release, err := p.readWebSocketFrame(r.Context(), conn, "synthetic-key")
-		release()
-		if body != nil || !errors.Is(err, websocket.ErrMessageTooBig) {
-			t.Error("discard bypassed the message size limit", err)
-		}
-	}))
-	defer server.Close()
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
-	conn, _, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(server.URL, "http"), nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer conn.CloseNow()
-	_ = conn.Write(ctx, websocket.MessageText, []byte(strings.Repeat("x", 64<<10)))
-	if _, _, err := conn.Read(ctx); websocket.CloseStatus(err) != websocket.StatusMessageTooBig {
-		t.Fatalf("oversized message did not close the connection: %v", err)
-	}
-	if p.bodies.Usage().UsedBytes != 1<<20 {
-		t.Fatal("discard released another message's charge")
 	}
 }

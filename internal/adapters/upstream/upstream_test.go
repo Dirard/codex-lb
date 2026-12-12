@@ -1,6 +1,7 @@
 package upstream
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -107,6 +108,40 @@ func TestPrepareChatRequestReusesCallerWireAndParsedInput(t *testing.T) {
 	if len(messages) != 1 || !strings.Contains(string(messages[0].Content), "Привет 🌊") ||
 		!chat.Stream || string(body) != before {
 		t.Fatalf("translation changed semantics: messages=%#v body=%s", messages, body)
+	}
+}
+
+func TestExecuteForwardsLargeResponsesInput(t *testing.T) {
+	for _, tc := range []struct {
+		caps  Capabilities
+		size  int
+		path  string
+		reply string
+	}{
+		{ResponsesCapabilities(), 32 << 20, "/v1/responses", `{"id":"resp_large","usage":{"input_tokens":2,"output_tokens":1}}`},
+		{ChatCompletionsCapabilities(), 16 << 20, "/v1/chat/completions", `{"choices":[{"message":{"role":"assistant","content":"ok"}}],"usage":{"prompt_tokens":2,"completion_tokens":1}}`},
+	} {
+		t.Run(string(tc.caps.Protocol), func(t *testing.T) {
+			const prefix = `{"model":"m","input":"`
+			body := bytes.Repeat([]byte("x"), len(prefix)+tc.size+2)
+			copy(body, prefix)
+			copy(body[len(body)-2:], `"}`)
+			input := body[len(prefix)-1 : len(body)-1]
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var received bytes.Buffer
+				received.Grow(len(body) + 1024)
+				if _, err := received.ReadFrom(r.Body); err != nil || r.URL.Path != tc.path || !bytes.Contains(received.Bytes(), input) {
+					t.Errorf("incomplete input at %s (%d bytes): %v", r.URL.Path, received.Len(), err)
+				}
+				_, _ = io.WriteString(w, tc.reply)
+			}))
+			defer server.Close()
+			adapter := New(server.Client(), nil)
+			defer adapter.Close()
+			if _, err := adapter.Execute(t.Context(), testTarget(server.URL, tc.caps), Request{Body: body}); err != nil {
+				t.Fatal(err)
+			}
+		})
 	}
 }
 

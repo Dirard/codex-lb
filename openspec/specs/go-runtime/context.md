@@ -670,11 +670,10 @@ reader first accepts only a 4 KiB prefix (plus one size-detection byte). Larger
 messages are charged by bytes to the request-body budget shared with every HTTP
 proxy route (releases up to go-v1.1.1 counted 1280 permits instead),
 allowing the current and one staged next message through reading, queueing and
-request handling. The existing 32 MiB per-message validation remains. Short
-controls can still cancel work when the budget is full. Budget exhaustion
-discards only the excess message under that same size limit and reports local
-capacity without closing the socket or cancelling its active turn. Failed reads
-and oversized messages still close the connection. This pressure is not provider
+request handling. Short controls can still cancel work when the budget is full.
+Budget exhaustion discards the excess message with bounded scratch space and
+reports local capacity without closing the socket or cancelling its active turn.
+A failed transport read still closes the connection. This pressure is not provider
 quota proof and cannot authorize replay. The budget counts body bytes, not total
 RSS: buffer growth, parsing, history and outputs have additional
 workload-dependent costs. Active-generation and upstream-socket limits are
@@ -817,7 +816,24 @@ No request is trusted for being "local". First setup needs a one-time bootstrap 
 
 ## Request-body memory budget
 
-Request bodies on every proxy route — Responses over HTTP and WebSocket, Chat Completions, embeddings, compact, Codex control, files, transcription, realtime call creation and public warmup — share one budget counted in bytes, replacing the HTTP body-reader count and the WebSocket large-body permits (audit NET-14, SEC-4). A declared length is checked against the free budget (503) and the route maximum (413) before reading but not reserved; every body is charged as its bytes arrive and the charge lasts until the request ends. A body must keep arriving: 10 s without a byte, or 2 minutes in total, ends the request with 408 `request_body_timeout` and releases the charge. Past the route maximum a body gets 413 even when the budget is full. The budget is one eighth of sizing memory (128 MiB at exactly 1 GiB, about 120 MiB on a VPS reporting 960 MiB, ~486 MiB on a 4 GB VPS) with a 50% per-key share; `--body-memory-budget` and `--body-memory-key-share` override it. Exhaustion returns 503 `local_capacity_exceeded` with Retry-After. Measured peak RSS is about 6× the retained body bytes, so a full budget reaches roughly the 75% Go soft limit: a 200 × 4 MiB burst on the 1 GiB profile peaked at about 800 MiB instead of 2624 MiB, and a 400 × 4 MiB burst on the 4 GiB profile at about 3.1 GiB instead of 5244 MiB. At exactly 1 GiB the 512 × 256 KiB capacity profile still fits; a real 1 GB VPS admits about 480–491 of those 512 at once. The budget is per process: two overlapping workers during an update would each have a full budget. Details and tuning: [budget-request-body-memory](../../changes/archive/2026-10-28-budget-request-body-memory/context.md) and [bound-stalled-request-bodies](../../changes/archive/2026-10-28-bound-stalled-request-bodies/context.md).
+Model requests share one budget across HTTP, multipart and Responses WebSocket.
+The former 32 MiB request and message ceiling and the 16 MiB ceiling on
+translation to Chat Completions have been removed. The proxy checks declared
+lengths before reading and charges bytes as they arrive, counting decoded
+gzip data. An HTTP upload that stalls for 10 seconds or exceeds two minutes
+ends with 408 `request_body_timeout`. Control operations, file metadata,
+Realtime session setup, audio files and individual fields retain their own
+limits. Reverse proxies and upstream providers can enforce separate limits.
+
+By default the shared budget is one eighth of sizing memory with a 64 MiB
+floor. A key gets 50% with a 32 MiB floor. For example, on a host reporting
+1 GiB, a single key with no other requests can send a 48 MiB body when the
+128 MiB budget has room. A key already holding 20 MiB would exceed its
+64 MiB share. The proxy returns 503 `local_capacity_exceeded` with Retry-After.
+Check the capacity card or `GET /api/runtime/capacity` before adjusting
+`--body-memory-budget` and `--body-memory-key-share`.
+
+In the earlier burst tests peak RSS was about six times the retained body bytes. The ratio depends on the payload. In those measurements, a 200 × 4 MiB burst on the 1 GiB profile peaked at about 800 MiB instead of 2624 MiB, and a 400 × 4 MiB burst on the 4 GiB profile at about 3.1 GiB instead of 5244 MiB. At exactly 1 GiB the 512 × 256 KiB capacity profile still fits; a real 1 GB VPS admits about 480–491 of those 512 at once. The budget is per process: two overlapping workers during an update would each have a full budget. For details see [budget-request-body-memory](../../changes/archive/2026-10-28-budget-request-body-memory/context.md) and [bound-stalled-request-bodies](../../changes/archive/2026-10-28-bound-stalled-request-bodies/context.md).
 
 ## Image generation routes (go-v1.6.0)
 
@@ -845,7 +861,7 @@ Video generation is a separate function. Grok accounts form their own pool in `v
 curl -sS -X POST https://<host>/video/v1/generations -H "Authorization: Bearer $CODEX_LB_API_KEY" -H 'Content-Type: application/json' -d '{"model":"grok-imagine-video-1.5","prompt":"The camera moves to the window.","image":{"url":"https://example.com/first.jpg"},"last_frame":{"url":"https://example.com/last.jpg"},"duration":8,"resolution":"720p"}'
 ```
 
-The answer is 202 with an `id`. Poll `GET /video/v1/generations/{id}` until `status` is `done`, `failed`, `expired` or `unknown`; `done` carries `video.url`, `video.duration` and `cost_usd`. `GET /video/v1/generations` lists the key's jobs. Images are public URLs or base64 data URLs, and a request body is at most 32 MiB.
+The answer is 202 with an `id`. Poll `GET /video/v1/generations/{id}` until `status` is `done`, `failed`, `expired` or `unknown`; `done` carries `video.url`, `video.duration` and `cost_usd`. `GET /video/v1/generations` lists the key's jobs. Images are public URLs or base64 data URLs. Creation uses the shared request-body memory budget.
 
 | model | text | first frame | last frame, keyframes, references |
 |---|---|---|---|

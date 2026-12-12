@@ -14,9 +14,8 @@ const (
 // 1 GiB VPS, the smallest supported production profile.
 const AssumedHostMemoryBytes int64 = 1 << 30
 
-// MaxRequestBodyBytes is the largest request body or WebSocket message a proxy
-// route accepts.
-const MaxRequestBodyBytes int64 = 32 << 20
+// MinBodyBudgetBytes is the floor for the configured budget and each key's share.
+const MinBodyBudgetBytes int64 = 32 << 20
 
 // DefaultBodyBudgetKeySharePct is the share of the request-body budget one API
 // key may hold unless the operator overrides it.
@@ -133,7 +132,7 @@ func PlanCapacity(host HostResources, overrides CapacityOverrides) CapacityPlan 
 		}
 	}
 	plan.MaxQueued = min(1024, max(64, plan.MaxGenerations/4))
-	plan.BodyBudgetBytes = max(2*MaxRequestBodyBytes, plan.SizingMemoryBytes/8)
+	plan.BodyBudgetBytes = max(2*MinBodyBudgetBytes, plan.SizingMemoryBytes/8)
 	if overrides.BodyBudgetBytes > 0 {
 		plan.BodyBudgetBytes = overrides.BodyBudgetBytes
 		plan.Overridden = append(plan.Overridden, "body_memory_budget")
@@ -143,9 +142,8 @@ func PlanCapacity(host HostResources, overrides CapacityOverrides) CapacityPlan 
 		share = min(100, overrides.BodyBudgetKeySharePct)
 		plan.Overridden = append(plan.Overridden, "body_memory_key_share")
 	}
-	// An idle key can always send one maximum-size body.
 	keyBytes := plan.BodyBudgetBytes/100*int64(share) + plan.BodyBudgetBytes%100*int64(share)/100 // no overflow for huge overrides
-	plan.BodyBudgetKeyBytes = max(keyBytes, min(plan.BodyBudgetBytes, MaxRequestBodyBytes))
+	plan.BodyBudgetKeyBytes = max(keyBytes, min(plan.BodyBudgetBytes, MinBodyBudgetBytes))
 	plan.UpstreamWebSockets = plan.MaxGenerations
 	plan.UpstreamConnsPerHost = plan.MaxGenerations
 	plan.SQLiteReaders = min(32, max(8, 2*host.CPUs+4))

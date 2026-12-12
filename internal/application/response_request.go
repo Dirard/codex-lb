@@ -12,7 +12,6 @@ import (
 	"codex-lb/internal/domain/pricing"
 )
 
-const maxResponseBody = 32 << 20
 const maxReplayBytes = 8 << 20
 const defaultOutputTokenEstimate = 2048
 
@@ -64,9 +63,6 @@ func (request *responseRequest) loadInput() error {
 func parseResponse(body json.RawMessage, key domain.APIKey, settings domain.RuntimeSettings, codex bool) (responseRequest, error) {
 	var request responseRequest
 	bad := &ProxyError{Code: "invalid_request", Status: 400, Message: "Invalid Responses request"}
-	if len(body) > maxResponseBody {
-		return request, &ProxyError{Code: "request_too_large", Status: 413, Message: "Request body is too large"}
-	}
 	var err error
 	request.Object, request.WireClean, err = decodeResponseObject(body)
 	if err != nil {
@@ -384,9 +380,5 @@ func replayBody(request responseRequest, history responseContext) (json.RawMessa
 		return nil, err
 	}
 	object["input"], _ = json.Marshal(prepared)
-	encoded, err := json.Marshal(object)
-	if len(encoded) > maxResponseBody {
-		return nil, errors.New("replay exceeds request limit")
-	}
-	return encoded, err
+	return json.Marshal(object)
 }

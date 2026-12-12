@@ -28,10 +28,7 @@ type toolCatalog struct {
 	allowed   map[string]bool
 }
 
-func decodeResponsesRequest(body []byte, maxBytes int64) (responsesWireRequest, error) {
-	if int64(len(body)) > maxBytes {
-		return responsesWireRequest{}, &Error{Code: ErrorCodeInvalidRequest, Message: "request body exceeds configured limit"}
-	}
+func decodeResponsesRequest(body []byte) (responsesWireRequest, error) {
 	// json.Unmarshal validates the whole body (including trailing data) before
 	// decoding, so a separate json.Valid scan is redundant.
 	var req responsesWireRequest

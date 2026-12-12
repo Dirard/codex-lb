@@ -131,7 +131,7 @@ func (h *CodexOperationsHandler) compact(w http.ResponseWriter, r *http.Request)
 	keyID := key.ID
 	lease := h.bodies.lease(keyID)
 	defer lease.release()
-	body, err := readOperationJSON(w, r, lease, domain.MaxRequestBodyBytes)
+	body, err := readOperationJSON(w, r, lease, 0)
 	if err != nil {
 		writeProxyError(w, err)
 		return
@@ -489,11 +489,11 @@ func parseTranscription(w http.ResponseWriter, r *http.Request, lease *bodyLease
 	default:
 		return application.CodexTranscriptionRequest{}, &application.ProxyError{Code: "unsupported_content_encoding", Status: 415, Message: "Unsupported request encoding"}
 	}
-	source, err := lease.open(w, r, domain.MaxRequestBodyBytes)
+	source, err := lease.open(w, r, 0)
 	if err != nil {
 		return application.CodexTranscriptionRequest{}, err
 	}
-	reader := multipart.NewReader(newChargedReader(r, source, lease, domain.MaxRequestBodyBytes, false), params["boundary"])
+	reader := multipart.NewReader(newChargedReader(r, source, lease, 0, false), params["boundary"])
 	var result application.CodexTranscriptionRequest
 	files := 0
 	for {

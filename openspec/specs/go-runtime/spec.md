@@ -518,9 +518,9 @@ The runtime SHALL admit up to the host-sized client WebSocket budget (4096 on a 
 - **THEN** its global connection slot SHALL be released without changing active generation or continuation ownership
 
 ### Requirement: Standby socket capacity does not multiply retained large input bodies
-Large incoming WebSocket messages across reading, queued and executing responses SHALL be bounded by the shared request-body budget in bytes, allowing a current and one staged next message per socket. A message larger than 4096 bytes MUST be charged to that budget, under the socket's key, before retaining data beyond its small prefix and keep the charge until handled or discarded; data read beyond the prefix is charged as it arrives. Waiting on an empty socket and receiving a short control frame (cancel, interrupt) MUST NOT be charged. The existing 32 MiB message limit SHALL remain enforced. Rejection, validation failure, completion, cancellation, disconnect and queue cleanup MUST release owned charges exactly once.
+Large incoming WebSocket messages across reading, queued and executing responses SHALL be bounded by the shared request-body budget in bytes, allowing a current and one staged next message per socket. A message larger than 4096 bytes MUST be charged to that budget, under the socket's key, before retaining data beyond its small prefix and keep the charge until handled or discarded; data read beyond the prefix is charged as it arrives. Waiting on an empty socket and receiving a short control frame (cancel, interrupt) MUST NOT be charged. The runtime SHALL admit Responses messages without a separate fixed message size limit. Rejection, validation failure, completion, cancellation, disconnect and queue cleanup MUST release owned charges exactly once.
 
-When the budget cannot hold a message, the runtime SHALL discard only the excess message with bounded scratch space under the existing message-size validation, return local capacity for that message, and keep the connection usable. It MUST NOT cancel the connection's active response, replay upstream work, or reclassify pressure as provider quota. The byte budget MUST NOT be presented as a hard process-memory limit.
+When the budget cannot hold a message, the runtime SHALL discard only the excess message with bounded scratch space, return local capacity for that message, and keep the connection usable. It MUST NOT cancel the connection's active response, replay upstream work, or reclassify pressure as provider quota. The byte budget MUST NOT be presented as a hard process-memory limit.
 
 #### Scenario: Short cancellation remains available at the large-body ceiling
 - **WHEN** the request-body budget is full and an active client sends a short response.cancel
@@ -534,6 +534,10 @@ When the budget cannot hold a message, the runtime SHALL discard only the excess
 #### Scenario: A queued frame outlives the client
 - **WHEN** a client disconnects with a queued or partially read large request or an upgrade fails
 - **THEN** cleanup SHALL leave no leaked connection slots or body charges
+
+#### Scenario: A large create fits the shared budget
+- **WHEN** a valid response.create larger than 32 MiB fits the free budget and key share
+- **THEN** the socket accepts it for normal processing and releases the charge when the turn ends
 
 ### Requirement: Codex interruption preserves the active response and its accounting
 
@@ -1808,11 +1812,13 @@ Deleting an automation job SHALL delete the job and its runs in one transaction 
 
 ### Requirement: Request bodies share a byte-weighted memory budget
 
-Every proxy route that reads a request body — Responses over HTTP and WebSocket, Chat Completions, embeddings, compact, Codex control, file creation, transcription, realtime call creation and public warmup — SHALL charge that body to one request-body budget counted in bytes and shared by all routes, under the authenticated key, as its bytes arrive and before retaining them, so that no retained byte is uncharged. A declared Content-Length above the route maximum SHALL be rejected with 413, and a declared length the free budget cannot hold SHALL be refused, both before any byte is read; a declared length MUST NOT be reserved, so a request that declares a length and sends nothing holds nothing. A gzip body SHALL be charged and bounded by its decoded bytes. Past the route maximum a body SHALL receive 413 even when the budget is full: the byte that proves it is too large is read without charge. The charge SHALL be held until the request finishes using the body and MUST be released exactly once on success, validation failure, upstream failure, client cancellation, disconnect and mid-read rejection.
+Every proxy route that reads a request body SHALL charge it to the shared request-body budget under the authenticated key as bytes arrive and before retaining them. Responses over HTTP and WebSocket, Chat Completions, embeddings, compact, image generation and edits, video generation and transcription SHALL have no fixed whole-request size limit. Responses parsing, preparation for either upstream protocol, safe replay and compact preparation MUST NOT impose a second request size limit. Validation of fields, audio files, compact history and replay eligibility SHALL remain in force.
+
+A declared Content-Length that exceeds the free budget or key share SHALL be refused before reading, without reserving any bytes. A gzip body SHALL be charged by decoded bytes. Where an operation has its own size limit (Codex control, file metadata, Realtime or Live session setup and warmup), a declared length above that limit SHALL receive 413 before reading. Reading past such a limit SHALL return 413 even when the last permitted byte fills the budget. The charge SHALL be released exactly once when the request finishes using the body, including on validation or upstream failure, cancellation, disconnect and mid-read rejection.
 
 A request body MUST keep arriving: when no byte arrives for 10 seconds, or the body is still incomplete 2 minutes after reading started (the server ReadTimeout), the request SHALL end with 408 `request_body_timeout` and release its charge. A body that keeps arriving more slowly is not cut short, and the deadline MUST NOT outlive the body into the response.
 
-The budget SHALL default to one eighth of the sizing memory and never less than 64 MiB (128 MiB at exactly 1 GiB; about 120 MiB on a VPS reporting 960 MiB). One API key SHALL hold at most its share of the budget (50% by default, never less than the smaller of the budget and the 32 MiB maximum body); keyless local traffic is one internal principal bounded only by the whole budget. `--body-memory-budget <size>` (at least 32 MiB) and `--body-memory-key-share <percent>` (1–100, where 100 disables the per-key bound) SHALL override the defaults; invalid values MUST fail startup naming the flag.
+The budget SHALL default to one eighth of the sizing memory and never less than 64 MiB (128 MiB at exactly 1 GiB; about 120 MiB on a VPS reporting 960 MiB). One API key SHALL hold at most its share of the budget (50% by default, never less than the smaller of the budget and the 32 MiB share floor); keyless local traffic is one internal principal bounded only by the whole budget. `--body-memory-budget <size>` (at least 32 MiB) and `--body-memory-key-share <percent>` (1–100, where 100 disables the per-key bound) SHALL override the defaults; invalid values MUST fail startup naming the flag.
 
 When the budget or the key's share cannot hold a body, the runtime SHALL return the existing 503 `local_capacity_exceeded` envelope with Retry-After without dispatching upstream, reserving key usage or changing account health. This local pressure MUST NOT be classified as provider quota or authorize failover. The budget counts request-body bytes; parsing, prepared payloads, history and outputs have additional workload-dependent costs, so it MUST NOT be presented as a hard process-memory limit. `GET /api/runtime/capacity` SHALL report the budget, the per-key bound, the retained bytes and the rejection count, and the dashboard capacity card SHALL show retained bytes against the budget.
 
@@ -1823,7 +1829,7 @@ When the budget or the key's share cannot hold a body, the runtime SHALL return 
 - **AND** once the requests finish the retained body bytes return to zero
 
 #### Scenario: A chunked or compressed body grows past the free budget
-- **WHEN** a body without a declared length, or a gzip body, decodes to more bytes than the budget has free but no more than the route maximum
+- **WHEN** a body without a declared length, or a gzip body, decodes to more bytes than the budget has free and stays within any operation-specific limit
 - **THEN** reading stops at the budget, the request receives 503 `local_capacity_exceeded` and its partial charge is released
 
 #### Scenario: Admitted requests fail independently
@@ -1848,9 +1854,14 @@ When the budget or the key's share cannot hold a body, the runtime SHALL return 
 - **THEN** the request ends with 408 `request_body_timeout` and its charge is released
 - **AND** a client that keeps sending slowly is served and its streamed response is not cut by the body deadline
 
+#### Scenario: Large model requests fit the available memory budget
+- **WHEN** a valid request larger than 32 MiB fits the free budget and key share, with a declared length, chunked transfer or gzip on a route that supports it
+- **THEN** the runtime processes the complete body and applies the usual validation and dispatch rules
+
 #### Scenario: An oversized body on a small budget
-- **WHEN** the key's free share is no larger than the 32 MiB maximum and a gzip or chunked body exceeds the maximum
-- **THEN** the request receives 413 `request_too_large` without Retry-After and is not counted as a budget refusal
+- **WHEN** an API key with 32 MiB available sends a larger Responses body
+- **THEN** the runtime returns 503 `local_capacity_exceeded` with Retry-After, counts one refusal and releases any partial charge
+- **AND** an oversized audio file within the budget still returns 413 `audio_too_large`
 
 ### Requirement: Writes serialize across processes of one installation
 Every write transaction of the writer and maintenance connections SHALL begin `IMMEDIATE`, so concurrent writers of two worker processes wait on the busy timeout instead of failing a read-then-write transaction with a stale snapshot.
@@ -2568,7 +2579,7 @@ Before any reservation or dispatch, a request SHALL be rejected with 400 `invali
 - `stream` is present and is not a boolean;
 - an edit has no `images`, more than 16 `images`, or an entry without a non-empty `image_url` or `file_id` string.
 
-An absent `model` SHALL become `gpt-image-2`. An enforced key model SHALL replace the image model only when the enforced model is itself an image model. A key with allowed models SHALL receive 403 `model_not_allowed` for an image model outside them. Bodies SHALL be charged to the shared request-body budget with the 32 MiB route maximum. The `model`, `quality`, `size`, `background`, `partial_images` and other generation fields SHALL be forwarded as sent, because the subscription endpoint decides which of them it honors.
+An absent `model` SHALL become `gpt-image-2`. An enforced key model SHALL replace the image model only when the enforced model is itself an image model. A key with allowed models SHALL receive 403 `model_not_allowed` for an image model outside them. Bodies SHALL be charged to the shared request-body budget without a separate route size limit. The `model`, `quality`, `size`, `background`, `partial_images` and other generation fields SHALL be forwarded as sent, because the subscription endpoint decides which of them it honors.
 
 A request with `stream: true` SHALL be sent with `Accept: text/event-stream`. Two kinds of upstream answer are possible:
 - **Event stream.** It SHALL be relayed to the client event by event with each `event:` name and `data:` payload unchanged, flushed as it arrives, and settled from the `usage` of its `image_generation.completed` or `image_edit.completed` event. If the stream ends without a completed event carrying `b64_json`, the client SHALL receive a final `error` event and the reservation SHALL be kept for reconciliation.
@@ -2675,7 +2686,7 @@ The runtime SHALL keep Grok accounts in a video pool separate from `accounts`, a
 
 The runtime SHALL serve `POST /video/v1/generations`, `GET /video/v1/generations/{id}` and `GET /video/v1/generations` to an active API key on the video allow list. Any other active key SHALL receive 403 `video_access_denied` before dispatch, and a request without a valid bearer key, including keyless local access, SHALL receive 401. A key SHALL see only its own jobs, and another key's job id SHALL answer 404.
 
-Creation SHALL accept `model`, `prompt`, `image`, `last_frame`, `keyframes`, `reference_images`, `reference_audios`, `duration`, `aspect_ratio` and `resolution`, and SHALL forward them unchanged to `https://api.x.ai/v1/videos/generations`. It SHALL reject with 400 and the parameter name any other field, any `file_id`, an unsupported model, a duration outside 1 to 15 seconds, more than four keyframes, `last_frame`, `keyframes` or references on a model other than `grok-imagine-video-1.5`, and a request with no prompt and no pinned frame. Bodies SHALL be charged to the shared request-body budget with the 32 MiB route maximum.
+Creation SHALL accept `model`, `prompt`, `image`, `last_frame`, `keyframes`, `reference_images`, `reference_audios`, `duration`, `aspect_ratio` and `resolution`, and SHALL forward them unchanged to `https://api.x.ai/v1/videos/generations`. It SHALL reject with 400 and the parameter name any other field, any `file_id`, an unsupported model, a duration outside 1 to 15 seconds, more than four keyframes, `last_frame`, `keyframes` or references on a model other than `grok-imagine-video-1.5`, and a request with no prompt and no pinned frame. Bodies SHALL be charged to the shared request-body budget without a separate route size limit.
 
 A job row SHALL be written before dispatch, and a successful creation SHALL answer 202 with the local `id`. An upstream 401 after one token refresh, 403 or 429 SHALL mark that attempt refused, take the account out of selection and move the request to another eligible account, trying at most four accounts. Any other failure, or one that may have executed, MUST NOT be sent to another account. When all tried accounts refused, the client SHALL receive 429 `video_pool_exhausted`.
 

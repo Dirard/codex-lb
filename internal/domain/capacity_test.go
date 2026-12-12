@@ -83,9 +83,9 @@ func TestPlanCapacityBodyBudgetOverrides(t *testing.T) {
 	if budget.BodyBudgetBytes != 1<<30 || budget.BodyBudgetKeyBytes != 512*mib || !slices.Equal(budget.Overridden, []string{"body_memory_budget"}) {
 		t.Fatalf("budget override = %+v", budget)
 	}
-	// A small share is floored so one idle key can still send a maximum-size body.
+	// A low percentage still grants the minimum share.
 	small := PlanCapacity(host, CapacityOverrides{BodyBudgetKeySharePct: 5})
-	if small.BodyBudgetBytes != 512*mib || small.BodyBudgetKeyBytes != MaxRequestBodyBytes || !slices.Equal(small.Overridden, []string{"body_memory_key_share"}) {
+	if small.BodyBudgetBytes != 512*mib || small.BodyBudgetKeyBytes != MinBodyBudgetBytes || !slices.Equal(small.Overridden, []string{"body_memory_key_share"}) {
 		t.Fatalf("small share = %+v", small)
 	}
 	whole := PlanCapacity(host, CapacityOverrides{BodyBudgetBytes: 100 * mib, BodyBudgetKeySharePct: 100})
@@ -96,8 +96,8 @@ func TestPlanCapacityBodyBudgetOverrides(t *testing.T) {
 	if huge.BodyBudgetKeyBytes != 1<<60 {
 		t.Fatalf("huge budget share overflowed: %d", huge.BodyBudgetKeyBytes)
 	}
-	tight := PlanCapacity(host, CapacityOverrides{BodyBudgetBytes: MaxRequestBodyBytes, BodyBudgetKeySharePct: 25})
-	if tight.BodyBudgetKeyBytes != MaxRequestBodyBytes {
-		t.Fatalf("per-key bound must admit one maximum-size body: %+v", tight)
+	tight := PlanCapacity(host, CapacityOverrides{BodyBudgetBytes: MinBodyBudgetBytes, BodyBudgetKeySharePct: 25})
+	if tight.BodyBudgetKeyBytes != MinBodyBudgetBytes {
+		t.Fatalf("key share below the minimum: %+v", tight)
 	}
 }

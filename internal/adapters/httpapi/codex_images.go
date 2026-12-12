@@ -51,7 +51,7 @@ func (h *CodexOperationsHandler) images(w http.ResponseWriter, r *http.Request, 
 	if edit && strings.HasPrefix(r.URL.Path, "/v1/") && mediaType(r.Header.Get("Content-Type")) == "multipart/form-data" {
 		body, err = parseImageEditForm(w, r, lease)
 	} else {
-		body, err = readOperationJSON(w, r, lease, domain.MaxRequestBodyBytes)
+		body, err = readOperationJSON(w, r, lease, 0)
 	}
 	if err != nil {
 		writeProxyError(w, err)
@@ -124,11 +124,11 @@ func parseImageEditForm(w http.ResponseWriter, r *http.Request, lease *bodyLease
 	default:
 		return nil, &application.ProxyError{Code: "unsupported_content_encoding", Status: 415, Message: "Unsupported request encoding"}
 	}
-	source, err := lease.open(w, r, domain.MaxRequestBodyBytes)
+	source, err := lease.open(w, r, 0)
 	if err != nil {
 		return nil, err
 	}
-	reader := multipart.NewReader(newChargedReader(r, source, lease, domain.MaxRequestBodyBytes, false), params["boundary"])
+	reader := multipart.NewReader(newChargedReader(r, source, lease, 0, false), params["boundary"])
 	object := map[string]any{}
 	var images []map[string]string
 	var mask map[string]string
@@ -197,7 +197,7 @@ func imageDataURL(part *multipart.Part, name string) (string, error) {
 	if name == "mask" {
 		param = "mask"
 	}
-	data, err := io.ReadAll(io.LimitReader(part, domain.MaxRequestBodyBytes+1))
+	data, err := io.ReadAll(part)
 	if failure := bodyFailure(err); failure != nil {
 		return "", failure
 	}

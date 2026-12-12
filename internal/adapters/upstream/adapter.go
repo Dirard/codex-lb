@@ -129,7 +129,7 @@ func prepareTarget(target Target) (Target, error) {
 }
 
 func prepareRequest(request Request, target Target) (responsesWireRequest, []responsesItem, toolCatalog, error) {
-	req, err := decodeResponsesRequest(request.Body, target.Capabilities.MaxRequestBodyBytes)
+	req, err := decodeResponsesRequest(request.Body)
 	if err != nil {
 		return req, nil, toolCatalog{}, err
 	}

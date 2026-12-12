@@ -46,7 +46,8 @@ func (p *ProxyHandler) websocket(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer connection.CloseNow()
-	connection.SetReadLimit(32 << 20)
+	// readWebSocketFrame charges incoming bytes and drains refused messages.
+	connection.SetReadLimit(-1)
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
 	type createFrame struct {
