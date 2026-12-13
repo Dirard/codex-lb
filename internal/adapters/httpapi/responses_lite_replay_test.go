@@ -36,6 +36,9 @@ func TestResponsesLiteQuotaFailoverRebuildsPrefixAndAnsweredTools(t *testing.T) 
 			call := calls.Add(1)
 			var body map[string]json.RawMessage
 			_ = json.Unmarshal(raw, &body)
+			if string(body["parallel_tool_calls"]) != "false" {
+				t.Errorf("attempt %d lost Lite tool policy", call)
+			}
 			if call == 2 {
 				if string(body["previous_response_id"]) != `"lite-first"` || r.Header.Get("ChatGPT-Account-ID") != "initial" {
 					t.Error("active continuation lost its account")

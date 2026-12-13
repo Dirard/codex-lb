@@ -611,6 +611,15 @@ enabled, Codex can remove an older recording and submit a smaller request
 before output starts. If only current recordings remain, shorten or split
 them. The proxy never edits the conversation or retries this error itself.
 
+## Tool calls in Responses Lite
+
+ChatGPT requires `parallel_tool_calls: false` on Lite requests. Omitting the
+field can cause `unsupported_value` even when the client sent the right value
+before the proxy rebuilt the request for compaction. The ChatGPT adapter sets
+the boolean on the final payload whenever it emits the Lite header or
+WebSocket marker. This keeps the ordinary tool policy and the allowlist for
+safe compact replay unchanged.
+
 ## Large Codex history after reconnecting
 
 A long-running ChatGPT WebSocket can expire while the conversation is still

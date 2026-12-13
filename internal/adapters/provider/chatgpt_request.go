@@ -133,6 +133,10 @@ func (a *Adapter) chatGPTWireBody(target *upstream.Target, body json.RawMessage,
 		return nil, err
 	}
 	target.Headers.Del(application.ResponsesLiteHeader)
+	if lite {
+		// Lite requires an explicit false even when compaction rebuilt the request.
+		object["parallel_tool_calls"] = json.RawMessage("false")
+	}
 	if lite && !websocket {
 		target.Headers.Set(application.ResponsesLiteHeader, "true")
 	}

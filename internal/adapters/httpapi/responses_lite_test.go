@@ -55,6 +55,12 @@ func TestResponsesLiteHTTPAndCompactWire(t *testing.T) {
 			return
 		}
 		lite := strings.Contains(string(body["input"]), `"type":"additional_tools"`)
+		if lite && string(body["parallel_tool_calls"]) != "false" {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadRequest)
+			fmt.Fprint(w, `{"error":{"code":"unsupported_value","type":"invalid_request_error","param":"parallel_tool_calls","message":"Responses Lite requires parallel_tool_calls to be false."}}`)
+			return
+		}
 		if (r.Header.Get(application.ResponsesLiteHeader) == "true") != lite ||
 			strings.Contains(strings.ToLower(string(body["client_metadata"])), application.ResponsesLiteMetadataKey) ||
 			strings.Contains(string(body["reasoning"]), "all_turns") != lite ||
@@ -63,6 +69,9 @@ func TestResponsesLiteHTTPAndCompactWire(t *testing.T) {
 		}
 		if lite && !strings.Contains(string(body["input"]), "inline instructions") {
 			t.Error("Lite prefix was extracted from input")
+		}
+		if !lite && !strings.Contains(string(body["input"]), `"type":"compaction_trigger"`) && string(body["parallel_tool_calls"]) != "true" {
+			t.Error("ordinary request lost the client's parallel tool setting")
 		}
 		if strings.Contains(string(body["input"]), `"type":"compaction_trigger"`) {
 			w.Header().Set("Content-Type", "text/event-stream")
@@ -117,8 +126,13 @@ func TestResponsesLiteHTTPAndCompactWire(t *testing.T) {
 				input = strings.TrimSuffix(input, "]") + `,{"type":"compaction_trigger"}]`
 			}
 			body := `{"model":"gpt-6-sol","stream":true,"instructions":"top-level instructions","input":` + input + `,"client_metadata":{"` + strings.ToUpper(application.ResponsesLiteMetadataKey) + `":"true","keep":"yes"}}`
+			if route.trigger {
+				body = `{"parallel_tool_calls":false,` + body[1:]
+			} else if route.base == server.URL {
+				body = `{"parallel_tool_calls":true,` + body[1:]
+			}
 			if status, result := liteHTTPPost(t, route.base+route.path, body); status != 200 {
-				t.Fatalf("%s: %d %s", route.path, status, result)
+				t.Errorf("%s lite=%t trigger=%t: %d %s", route.path, lite, route.trigger, status, result)
 			}
 		}
 	}
@@ -181,6 +195,9 @@ func TestResponsesLiteWebSocketAcceptedPrewarmAndConnectionIsolation(t *testing.
 			var metadata map[string]string
 			_ = json.Unmarshal(body["client_metadata"], &metadata)
 			lite := metadata[application.ResponsesLiteMetadataKey] == "true"
+			if lite && string(body["parallel_tool_calls"]) != "false" || !lite && string(body["parallel_tool_calls"]) != "true" {
+				t.Errorf("parallel_tool_calls=%s for Lite=%t", body["parallel_tool_calls"], lite)
+			}
 			if string(body["type"]) != `"response.create"` || metadata["keep"] != "yes" || strings.Contains(string(body["reasoning"]), "all_turns") != lite {
 				t.Error("invalid Lite WebSocket frame")
 			}
@@ -204,7 +221,7 @@ func TestResponsesLiteWebSocketAcceptedPrewarmAndConnectionIsolation(t *testing.
 	defer connection.CloseNow()
 	turn := func(c *websocket.Conn, model, previous, input string, prewarm, want bool) string {
 		t.Helper()
-		body := fmt.Sprintf(`{"type":"response.create","model":%q,"previous_response_id":%q,"input":%s,"generate":%v,"client_metadata":{"%s":"true","keep":"yes"}}`, model, previous, input, !prewarm, strings.ToUpper(application.ResponsesLiteMetadataKey))
+		body := fmt.Sprintf(`{"type":"response.create","model":%q,"previous_response_id":%q,"input":%s,"generate":%v,"parallel_tool_calls":true,"client_metadata":{"%s":"true","keep":"yes"}}`, model, previous, input, !prewarm, strings.ToUpper(application.ResponsesLiteMetadataKey))
 		id := liteSocketTurn(t, c, body)
 		if lite := <-received; lite != want {
 			t.Fatalf("model=%s previous=%s lite=%v want=%v", model, previous, lite, want)
