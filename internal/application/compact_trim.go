@@ -53,11 +53,11 @@ func trimCompactHistory(ctx context.Context, input []json.RawMessage, anchored b
 }
 
 func compactTooLarge() error {
-	return &ProxyError{Code: "responses_compact_input_too_large", Status: 400, Message: "Compact input exceeds the upstream size limit and cannot be trimmed without removing required state anchors", Param: "input"}
+	return &ProxyError{Code: "responses_compact_input_too_large", Status: 400, Message: "Compact input exceeds the local codex-lb budget and cannot be trimmed without removing required state", Param: "input"}
 }
 
 func compactTrimMarker(items, tokens int) json.RawMessage {
-	text := fmt.Sprintf("[compact trim] Omitted %d input items (~%d estimated tokens) before forwarding this oversized compact request upstream. Required compact state anchors and retained input items remain in their original order; omitted items may include terminal context.", items, tokens)
+	text := fmt.Sprintf("[compact trim] Omitted %d input items (~%d tokens).", items, tokens)
 	encoded, _ := json.Marshal(map[string]any{"type": "message", "role": "user", "content": []any{map[string]string{"type": "input_text", "text": text}}})
 	return encoded
 }
@@ -86,11 +86,14 @@ func (h *compactHistory) withMarkers(selected map[int]bool) []json.RawMessage {
 	return result
 }
 
+func (h *compactHistory) markerSize(items, tokens int) int {
+	return h.markerChars + len(strconv.Itoa(items)) + len(strconv.Itoa(tokens))
+}
+
 // selectedSize includes all omission markers and array framing without
 // repeatedly serializing retained megabytes during exact-budget backtracking.
 func (h *compactHistory) selectedSize(selected map[int]bool) int {
 	size, items, tokens := 0, 0, 0
-	markerSize := func() int { return h.markerChars + len(strconv.Itoa(items)) + len(strconv.Itoa(tokens)) }
 	for i := range h.input {
 		if !selected[i] {
 			items++
@@ -98,15 +101,43 @@ func (h *compactHistory) selectedSize(selected map[int]bool) int {
 			continue
 		}
 		if items > 0 {
-			size += markerSize()
+			size += h.markerSize(items, tokens)
 			items, tokens = 0, 0
 		}
 		size += h.chars[i] + 2
 	}
 	if items > 0 {
-		size += markerSize()
+		size += h.markerSize(items, tokens)
 	}
 	return max(2, size)
+}
+
+// A marker can cost more than the messages it replaces. Before rejecting
+// required state, restore such gaps without introducing unpaired tool items.
+func (h *compactHistory) fitRequired(required map[int]bool) bool {
+	size := h.selectedSize(required)
+	for i := 0; size > compactTokenBudget*4 && i < len(h.items); {
+		if required[i] {
+			i++
+			continue
+		}
+		start, chars, tokens, messages := i, 0, 0, true
+		for i < len(h.items) && !required[i] {
+			kind := h.items[i].kind
+			messages = messages && (kind == "" || kind == "message")
+			chars += h.chars[i] + 2
+			tokens += h.tokens[i]
+			i++
+		}
+		saving := h.markerSize(i-start, tokens) - chars
+		if messages && saving > 0 && !accountBoundItems(h.input[start:i]) {
+			for j := start; j < i; j++ {
+				required[j] = true
+			}
+			size -= saving
+		}
+	}
+	return size <= compactTokenBudget*4
 }
 
 func (h *compactHistory) terminalRequired(anchored bool) (map[int]bool, bool, bool) {
@@ -179,10 +210,13 @@ func (h *compactHistory) required(anchored bool, state map[int]bool) map[int]boo
 
 func (h *compactHistory) selectHistory(anchored bool) (map[int]bool, map[int]bool, error) {
 	state, priority, unusable := map[int]bool{}, map[int]bool{}, map[int]bool{}
-	lastUpdate := -1
+	lastUpdate, lastSummary := -1, -1
 	for i, item := range h.items {
-		if item.kind == "configuration_update" {
+		switch item.kind {
+		case "configuration_update":
 			lastUpdate = i
+		case "compaction", "compaction_summary":
+			lastSummary = i
 		}
 		if item.state {
 			state[i] = true
@@ -205,7 +239,16 @@ func (h *compactHistory) selectHistory(anchored bool) (map[int]bool, map[int]boo
 			return nil, required, compactTooLarge()
 		}
 	}
-	if h.selectedSize(required) > compactTokenBudget*4 {
+	// A previous summary can be the only remaining record of earlier turns.
+	// Reserve space for it only if the current state and its gaps still fit.
+	if lastSummary >= 0 && !required[lastSummary] {
+		candidate := maps.Clone(required)
+		candidate[lastSummary] = true
+		if h.fitRequired(candidate) {
+			required = candidate
+		}
+	}
+	if !h.fitRequired(required) {
 		return nil, required, nil
 	}
 	markerTokens := max(1, (h.markerChars+2+3)/4)
@@ -218,7 +261,7 @@ func (h *compactHistory) selectHistory(anchored bool) (map[int]bool, map[int]boo
 			delete(priority, i)
 		}
 	}
-	selected := maps.Clone(state)
+	selected := maps.Clone(required)
 	maps.Copy(selected, priority)
 	headCount, headTokens := 0, 0
 	for _, tokens := range h.tokens {

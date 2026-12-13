@@ -5,8 +5,10 @@ import (
 	"context"
 	"encoding/json"
 	"maps"
+	"regexp"
 	"sort"
 	"strings"
+	"time"
 )
 
 const compactTokenBudget = 100_000
@@ -42,6 +44,7 @@ type compactHistory struct {
 func newCompactHistory(ctx context.Context, input []json.RawMessage) (*compactHistory, error) {
 	h := &compactHistory{ctx: ctx, input: input, groups: map[compactPair]*compactPairGroup{}, callForOutput: map[int]int{}, outputForCall: map[int]int{}}
 	h.markerChars = compactInputSize([]json.RawMessage{compactTrimMarker(0, 0)}) - 2
+	lastSnapshot := make(map[string]int, 2)
 	for index, raw := range input {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -51,6 +54,14 @@ func newCompactHistory(ctx context.Context, input []json.RawMessage) (*compactHi
 		item := compactItem{kind: compactString(object["type"]), callID: compactString(object["call_id"])}
 		role := compactString(object["role"])
 		item.state = role == "system" || role == "developer" || item.kind == "additional_tools"
+		if role == "developer" && item.kind == "message" {
+			if kind := compactSnapshotKind(raw); kind != "" {
+				if previous, ok := lastSnapshot[kind]; ok {
+					h.items[previous].state = false
+				}
+				lastSnapshot[kind] = index
+			}
+		}
 		if item.kind == "function_call" {
 			var function struct {
 				Name string `json:"name"`
@@ -122,6 +133,42 @@ func newCompactHistory(ctx context.Context, input []json.RawMessage) (*compactHi
 		}
 	}
 	return h, nil
+}
+
+const compactSessionIDs = `(?: [0-9]+(?: \(in use\))?)+`
+
+var compactSessions = regexp.MustCompile(`^<command_sessions>(?:none|running` + compactSessionIDs +
+	`(?: \| exited; poll to collect` + compactSessionIDs + `)?|exited; poll to collect` + compactSessionIDs +
+	`)(?: \| [0-9]+ omitted)?(?: \| write_stdin unavailable)?</command_sessions>$`)
+
+// Only complete, standalone Codex snapshots supersede earlier developer messages.
+func compactSnapshotKind(raw json.RawMessage) string {
+	if len(raw) > 8<<10 {
+		return ""
+	}
+	object, clean, err := decodeResponseObject(raw)
+	if err != nil || !clean || !replayFields(object, "id", "type", "role", "content", "internal_chat_message_metadata_passthrough") {
+		return ""
+	}
+	var parts []json.RawMessage
+	if json.Unmarshal(object["content"], &parts) != nil || len(parts) != 1 {
+		return ""
+	}
+	part, clean, err := decodeResponseObject(parts[0])
+	if err != nil || !clean || len(part) != 2 || compactString(part["type"]) != "input_text" {
+		return ""
+	}
+	text := compactString(part["text"])
+	const clock = "<current_time_reminder>It is 2006-01-02 15:04:05 UTC.</current_time_reminder>"
+	if len(text) == len(clock) {
+		if parsed, err := time.Parse(clock, text); err == nil && parsed.Format(clock) == text {
+			return "current_time_reminder"
+		}
+	}
+	if compactSessions.MatchString(text) {
+		return "command_sessions"
+	}
+	return ""
 }
 
 func compactString(raw json.RawMessage) string {

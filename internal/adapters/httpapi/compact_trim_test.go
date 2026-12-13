@@ -3,6 +3,7 @@ package httpapi_test
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -13,28 +14,30 @@ import (
 
 	"codex-lb/internal/adapters/httpapi"
 	"codex-lb/internal/adapters/provider"
+	"codex-lb/internal/adapters/sqlite"
 	"codex-lb/internal/application"
 )
 
-func TestCompactRoutesTrimBeforeFileOwnershipAndAccounting(t *testing.T) {
+func compactTrimFixture(t *testing.T, check func([]byte)) (*httptest.Server, *httptest.Server, *sqlite.Store, *atomic.Int64) {
+	t.Helper()
 	var calls atomic.Int64
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls.Add(1)
 		body, _ := io.ReadAll(r.Body)
-		if !strings.Contains(string(body), "[compact trim]") || strings.Contains(string(body), "old-file") || !strings.Contains(string(body), "latest instruction") ||
-			!strings.Contains(string(body), `"type":"configuration_update"`) {
-			t.Error("upstream did not receive the prepared history")
+		if !strings.Contains(string(body), "[compact trim]") {
+			t.Error("missing omission marker")
 		}
+		check(body)
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = io.WriteString(w, `{"object":"response.compact","output":[{"type":"compaction","encrypted_content":"opaque"}],"usage":{"input_tokens":2,"output_tokens":1,"total_tokens":3}}`)
 	}))
-	defer upstream.Close()
+	t.Cleanup(upstream.Close)
 	responses, store, proxy := wireFixtureWithProxy(t, wireProvider(func(context.Context, application.ResponseTarget, json.RawMessage, func(application.ResponseEvent) error) (application.ResponseResult, error) {
 		t.Error("compact trigger reached the Responses provider")
 		return application.ResponseResult{}, nil
 	}))
 	adapter := provider.New(store, fixedTokenSource{}, nil, provider.Config{HTTPClient: upstream.Client(), ChatGPTBaseURL: upstream.URL + "/codex"})
-	defer adapter.Close()
+	t.Cleanup(func() { adapter.Close() })
 	operations := application.NewCodexOperations(store, store, adapter, time.Hour)
 	operations.ConfigureAdmission(proxy)
 	operations.ConfigureAccountSelection(proxy)
@@ -42,7 +45,17 @@ func TestCompactRoutesTrimBeforeFileOwnershipAndAccounting(t *testing.T) {
 	mux := http.NewServeMux()
 	httpapi.RegisterCodexOperationRoutes(mux, store, operations, nil)
 	standalone := httptest.NewServer(mux)
-	defer standalone.Close()
+	t.Cleanup(standalone.Close)
+	return standalone, responses, store, &calls
+}
+
+func TestCompactRoutesTrimBeforeFileOwnershipAndAccounting(t *testing.T) {
+	standalone, responses, store, calls := compactTrimFixture(t, func(body []byte) {
+		if strings.Contains(string(body), "old-file") || !strings.Contains(string(body), "latest instruction") ||
+			!strings.Contains(string(body), `"type":"configuration_update"`) {
+			t.Error("upstream did not receive the prepared history")
+		}
+	})
 	head := `{"role":"user","content":"` + strings.Repeat("x", 50_000) + `"}`
 	update := `{"type":"configuration_update","reasoning":{"effort":"high"}}`
 	old := `{"role":"assistant","content":[{"type":"input_text","text":"` + strings.Repeat("x", 500_000) + `"},{"type":"input_file","file_id":"old-file"}]}`
@@ -82,5 +95,68 @@ func TestCompactRoutesTrimBeforeFileOwnershipAndAccounting(t *testing.T) {
 	totals, err := store.UsageTotals(context.Background(), "wire-key", "wire-account")
 	if err != nil || totals.RequestCount != 3 || totals.Usage.InputTokens != 6 || totals.Usage.OutputTokens != 3 {
 		t.Fatalf("compact accounting: %+v %v", totals, err)
+	}
+}
+
+func TestCompactRoutesKeepLatestCodexSnapshots(t *testing.T) {
+	const instruction = "Preserve this developer instruction."
+	developer := func(text string) string {
+		return `{"type":"message","role":"developer","content":[{"type":"input_text","text":"` + text + `"}]},`
+	}
+	var history strings.Builder
+	start := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+	filler := `{"role":"assistant","content":[{"type":"output_text","text":"` + strings.Repeat("x", 800) + `"}]},`
+	var clock, sessions string
+	for i := range 950 {
+		if i == 475 {
+			history.WriteString(developer(instruction))
+		}
+		if i%2 == 0 {
+			clock = start.Add(time.Duration(i) * time.Second).Format("<current_time_reminder>It is 2006-01-02 15:04:05 UTC.</current_time_reminder>")
+			history.WriteString(developer(clock))
+		} else {
+			sessions = fmt.Sprintf("<command_sessions>running %d</command_sessions>", i)
+			history.WriteString(developer(sessions))
+		}
+		history.WriteString(filler)
+	}
+	// Force even the latest snapshots outside the ordinary retained tail.
+	history.WriteString(strings.Repeat(filler, 450))
+	history.WriteString(`{"role":"user","content":[{"type":"input_text","text":"continue"}]}`)
+	standalone, responses, store, calls := compactTrimFixture(t, func(body []byte) {
+		var request struct {
+			Input []struct {
+				Role    string
+				Content []struct{ Text string }
+			}
+		}
+		if err := json.Unmarshal(body, &request); err != nil {
+			t.Error(err)
+			return
+		}
+		want := []string{instruction, clock, sessions}
+		for _, item := range request.Input {
+			if item.Role == "developer" && len(item.Content) == 1 && len(want) > 0 && item.Content[0].Text == want[0] {
+				want = want[1:]
+			}
+		}
+		if len(want) > 0 {
+			t.Errorf("missing or reordered developer state: %v", want)
+		}
+	})
+	for i, route := range []struct{ url, trigger string }{
+		{standalone.URL + "/v1/responses/compact", ""},
+		{responses.URL + "/backend-api/codex/responses", `,{"type":"compaction_trigger"}`},
+	} {
+		status, result := liteHTTPPost(t, route.url, `{"model":"gpt-6-sol","stream":true,"input":[`+history.String()+route.trigger+`]}`)
+		n := int64(i + 1)
+		if status != http.StatusOK || calls.Load() != n {
+			t.Errorf("%s returned %d after %d calls: %.200s", route.url, status, calls.Load(), result)
+			continue
+		}
+		totals, err := store.UsageTotals(t.Context(), "wire-key", "wire-account")
+		if err != nil || totals.RequestCount != n || totals.Usage.InputTokens != 2*n || totals.Usage.OutputTokens != n {
+			t.Errorf("%s compact accounting: %+v %v", route.url, totals, err)
+		}
 	}
 }
