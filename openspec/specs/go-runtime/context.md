@@ -620,6 +620,21 @@ the boolean on the final payload whenever it emits the Lite header or
 WebSocket marker. This keeps the ordinary tool policy and the allowlist for
 safe compact replay unchanged.
 
+## Repeated Codex snapshots during compaction
+
+The local compact budget counts JSON framing, escaping and an omission marker
+for every gap. A long session can contain hundreds of developer messages with
+clock reminders and terminal snapshots. Protecting all of them can exhaust the
+budget before the first upstream call.
+
+For oversized histories the proxy protects the latest standalone
+`current_time_reminder` and `command_sessions` separately. Earlier versions
+can be trimmed. Mixed messages, unfamiliar forms and other instructions keep
+their normal protection. The last compaction summary takes priority over
+optional history when it fits alongside the required state and markers.
+If required state alone still exceeds the budget, the local HTTP 400 error
+is `responses_compact_input_too_large`. The client transcript is unchanged.
+
 ## Large Codex history after reconnecting
 
 A long-running ChatGPT WebSocket can expire while the conversation is still

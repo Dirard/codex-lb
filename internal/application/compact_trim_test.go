@@ -111,6 +111,86 @@ func TestCompactHistoryRetainsStateAndOnlyTheRequiredToolOccurrence(t *testing.T
 	}
 }
 
+func TestCompactHistoryProtectsCurrentSnapshotsAndInstructions(t *testing.T) {
+	const clock = "<current_time_reminder>It is 2026-12-13 12:00:00 UTC.</current_time_reminder>"
+	const commands = "<command_sessions>running 123</command_sessions>"
+	message := func(text string) json.RawMessage {
+		return json.RawMessage(fmt.Sprintf(`{"type":"message","role":"developer","content":[{"type":"input_text","text":%q}]}`, text))
+	}
+	oldTime, oldCommands := message(clock), message(commands)
+	newTime := message(strings.Replace(clock, "12:00:00", "12:01:00", 1))
+	newCommands := message("<command_sessions>running 123 (in use) | exited; poll to collect 42</command_sessions>")
+	mixed := []json.RawMessage{
+		message(clock + " Keep this instruction."),
+		message("<command_sessions>keep this instruction</command_sessions>"),
+		message("<current_time_reminder>It is 2026-13-77 12:00:00 UTC.</current_time_reminder>"),
+		message("<current_time_reminder>It is 2026-12-13  9:00:00 UTC.</current_time_reminder>"),
+		json.RawMessage(strings.Replace(string(oldTime), `"type":"input_text"`, `"type":"input_text","text":"instruction"`, 1)),
+		json.RawMessage(strings.Replace(string(oldTime), `"role":"developer"`, `"role":"system"`, 1)),
+		json.RawMessage(strings.Replace(string(oldTime), `"content":[`, `"content":[{"type":"input_text","text":"instruction"},`, 1)),
+		json.RawMessage(strings.Replace(string(oldCommands), `"content":[`, `"extension":"instruction","content":[`, 1)),
+	}
+	input := append([]json.RawMessage{oldTime, oldCommands}, mixed...)
+	input = append(input, newTime, newCommands, compactTestMessage("next", "user", 10))
+	if got := checkedCompactTrim(t, input, false); !reflect.DeepEqual(got, input) {
+		t.Fatal("fitting history changed")
+	}
+	h, err := newCompactHistory(t.Context(), input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, it := range h.items[:len(input)-1] {
+		if it.state != (i >= 2) {
+			t.Errorf("wrong protection for item %d: %t", i, it.state)
+		}
+	}
+	if compactInputSize([]json.RawMessage{compactTrimMarker(1, 100)}) > compactInputSize([]json.RawMessage{message("<command_sessions>none</command_sessions>")}) {
+		t.Fatal("a marker costs more than an isolated stale snapshot")
+	}
+}
+
+func TestCompactHistoryKeepsLatestSummaryWhenItFits(t *testing.T) {
+	directive := compactTestMessage("required", "developer", 80_000)
+	end := compactTestMessage("latest", "user", 5_000)
+	filler := compactTestMessage("large", "assistant", 450_000)
+	summary := func(kind string, size int) json.RawMessage {
+		return compactTestItem(map[string]any{"type": kind, "encrypted_content": strings.Repeat("x", size)})
+	}
+	for _, kind := range []string{"compaction", "compaction_summary"} {
+		old, current := summary(kind, 240_000), summary(kind, 100_000)
+		got := checkedCompactTrim(t, []json.RawMessage{directive, old, current, filler, end}, false)
+		if !containsCompactItem(got, current) || containsCompactItem(got, old) {
+			t.Errorf("%s lost the latest summary", kind)
+		}
+		huge := summary(kind, 320_000)
+		got = checkedCompactTrim(t, []json.RawMessage{directive, huge, filler, end}, false)
+		if containsCompactItem(got, huge) || !containsCompactItem(got, directive) || !containsCompactItem(got, end) {
+			t.Errorf("%s displaced mandatory state", kind)
+		}
+	}
+}
+
+func TestCompactHistoryKeepsShortMessagesCheaperThanTheirMarker(t *testing.T) {
+	short := json.RawMessage(`{"role":"user","content":"x"}`)
+	large := compactTestMessage("unrelated", "assistant", 500_000)
+	end := compactTestMessage("latest", "user", 10)
+	marker := compactTrimMarker(1, (compactInputSize([]json.RawMessage{large})+3)/4)
+	for _, kind := range []string{"compaction", "message"} {
+		makeState := func(n int) json.RawMessage {
+			if kind == "compaction" {
+				return compactTestItem(map[string]any{"type": kind, "encrypted_content": strings.Repeat("x", n)})
+			}
+			return compactTestMessage("instruction", "developer", n)
+		}
+		want := []json.RawMessage{compactTestMessage("start", "developer", 250_000), short, makeState(0), marker, end}
+		want[2] = makeState(4*compactTokenBudget - compactInputSize(want))
+		input := []json.RawMessage{want[0], short, want[2], large, end}
+		if got := checkedCompactTrim(t, input, false); !reflect.DeepEqual(got, want) {
+			t.Errorf("lost %s or short message on the exact budget boundary", kind)
+		}
+	}
+}
+
 func TestCompactHistoryPrioritizesCompleteHistoricalSideEffects(t *testing.T) {
 	for _, name := range []string{"exec", "collaboration", "functions.exec", "exec_command"} {
 		t.Run(name, func(t *testing.T) {
@@ -157,7 +237,7 @@ func TestCompactHistoryRejectsUntrimmableRequiredTails(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			_, err := trimCompactHistory(context.Background(), tc.input, tc.anchored)
-			if err == nil || !strings.Contains(err.Error(), "cannot be trimmed") {
+			if err == nil || !strings.Contains(err.Error(), "local") || !strings.Contains(err.Error(), "cannot be trimmed") {
 				t.Fatalf("required state was lost: %v", err)
 			}
 		})
