@@ -593,6 +593,24 @@ account capacity can narrow the eligible pool independently of cache affinity.
 No new setting, database schema or client configuration is required. Independent
 selection can trade some cross-thread cache reuse for distributing new work.
 
+## Combined audio input in Codex
+
+ChatGPT uses `audio_too_large` both for individual recordings and for the
+combined input. Codex recognizes the latter from the exact English message
+`The combined audio input is too large.` The subscription adapter preserves
+this distinction for HTTP, SSE and WebSocket input errors. It keeps provider
+diagnostics separate from the public error. A validation event inside an
+accepted stream still has the usual uncertain-usage rules.
+
+Codex 0.177.3 enables automatic audio compaction when the model advertises
+audio and the provider's display name is exactly `OpenAI`. For a custom
+`[model_providers.codex-lb]` entry, `name = "openai"` leaves this feature off.
+The identifier, endpoint and key can stay the same. The display name also
+affects the client's remote compaction defaults. With automatic compaction
+enabled, Codex can remove an older recording and submit a smaller request
+before output starts. If only current recordings remain, shorten or split
+them. The proxy never edits the conversation or retries this error itself.
+
 ## WebSocket liveness during long reasoning
 
 Native Codex watches application text frames, not merely protocol ping/pong.

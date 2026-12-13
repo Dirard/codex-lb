@@ -43,6 +43,9 @@ func (a *Adapter) callChatGPT(ctx context.Context, target *upstream.Target, body
 			}
 		}
 		result, err := a.call(ctx, *target, normalized, true, consume, firstUpstreamEvent)
+		if result.Failed && result.ErrorCode == "audio_too_large" {
+			return result, chatGPTAudioLimit(err, result.Response)
+		}
 		if err == nil && !result.Failed && !clientStream {
 			result.Response, err = output.fill(result.Response)
 		}
@@ -65,6 +68,37 @@ func (a *Adapter) callChatGPT(ctx context.Context, target *upstream.Target, body
 		return httpResult, httpErr
 	}
 	return result, callErr
+}
+
+// Codex uses the exact message to decide whether it may trim older recordings.
+func chatGPTAudioLimit(err error, body json.RawMessage) error {
+	if err == nil {
+		// A response.failed terminal has no transport error or proof of zero usage.
+		err = providerFailure("audio_too_large", 400, true)
+	}
+	var failure *application.ProviderFailure
+	if !errors.As(err, &failure) || failure.Code != "audio_too_large" {
+		return err
+	}
+	if failure.Status != 0 && failure.Status != 400 && failure.Status != 422 {
+		return err
+	}
+	var envelope struct {
+		Error struct{ Type, Code, Param, Message string }
+	}
+	if json.Unmarshal(body, &envelope) != nil {
+		return err
+	}
+	detail := envelope.Error
+	if detail.Code != failure.Code || (detail.Type != "" && detail.Type != "invalid_request_error") || (detail.Param != "" && detail.Param != "input") {
+		return err
+	}
+	switch message := strings.TrimSpace(detail.Message); message {
+	case "The combined audio input is too large.", "The audio input is too large.", "The audio input is too long.":
+		// Keep the original failure for settlement, including uncertain in-stream usage.
+		return errors.Join(err, &application.ProxyError{Status: 400, Code: failure.Code, Param: "input", Message: message})
+	}
+	return err
 }
 
 func (a *Adapter) chatGPTWireBody(target *upstream.Target, body json.RawMessage, trustedLite bool) (json.RawMessage, error) {
