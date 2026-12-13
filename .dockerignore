@@ -2,6 +2,9 @@
 **
 !go.mod
 !go.sum
+!sdk/
+!sdk/go/
+!sdk/go/go.mod
 !LICENSE
 !cmd/
 !cmd/**

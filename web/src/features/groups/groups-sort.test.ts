@@ -5,7 +5,7 @@ import type { GroupSummaryRow } from "@/features/groups/schemas";
 import { createGroupRow } from "@/test/mocks/overview-factories";
 
 function row(id: string | null, name: string, overrides: Partial<GroupSummaryRow> = {}): GroupSummaryRow {
-  return { ...createGroupRow({ id, name }), spend30dUsd: null, limits: [], accountIds: [], topKeys7d: [], ...overrides };
+  return { ...createGroupRow({ id, name }), imagesOnly: false, spend30dUsd: null, limits: [], accountIds: [], topKeys7d: [], ...overrides };
 }
 
 describe("sortGroupRows", () => {

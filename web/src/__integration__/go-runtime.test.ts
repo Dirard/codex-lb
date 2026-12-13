@@ -28,6 +28,7 @@ import { ShellStatusSchema } from "@/components/layout/shell-status";
 import { OverviewResponseSchema } from "@/features/overview/schemas";
 import { DirectorySchema } from "@/features/search/api";
 import { GroupsSummarySchema } from "@/features/groups/schemas";
+import { ImageSummarySchema } from "@/features/images/api";
 import { KeyBulkResponseSchema, KeyIdsSchema, KeysPageSchema } from "@/features/keys/schemas";
 import { GroupAdminAccountsSchema, GroupAdminSummarySchema, GroupKeySecretSchema } from "@/features/group-admin/schemas";
 
@@ -429,6 +430,36 @@ describe.skipIf(!binary)("Go runtime dashboard contracts", () => {
     const detached = ApiKeySchema.parse(await request(`/api/api-keys/${key.id}`, "PATCH", { groupId: null, usageSections: "" }));
     expect(detached.limits[0].maxValue).toBe(20000);
     expect(detached.usageSections).toBe("");
+    await request(`/api/api-keys/${key.id}`, "DELETE");
+    await request(`/api/account-groups/${group.id}`, "DELETE");
+  });
+
+  it("issues image-only access and keeps group inheritance separate from key settings", async () => {
+    const config = { name: "Image access", accountIds: [], limits: [], imagesOnly: true };
+    const group = AccountGroupSchema.parse(await request("/api/account-groups/", "POST", config));
+    expect(group.imagesOnly).toBe(true);
+    const key = ApiKeyCreateResponseSchema.parse(await request("/api/api-keys/", "POST", { name: "Artist", groupId: group.id }));
+    expect(key).toMatchObject({ imagesOnly: false, effectiveImagesOnly: true });
+
+    const images = ImageSummarySchema.parse(await request(`/api/images/summary?days=30&groupId=${group.id}`));
+    expect(images.keys).toMatchObject([{ id: key.id, effectiveImagesOnly: true, usage: { edits: 0, generations: 0 } }]);
+    expect(images.groups.find((row) => row.id === group.id)).toMatchObject({ imagesOnly: true, keyCount: 1 });
+    const groups = GroupsSummarySchema.parse(await request("/api/groups/summary"));
+    expect(groups.groups.find((row) => row.id === group.id)?.imagesOnly).toBe(true);
+    const keys = KeysPageSchema.parse(await request(`/api/keys?group=${group.id}`));
+    expect(keys.rows).toMatchObject([{ id: key.id, effectiveImagesOnly: true }]);
+    const headers = { Authorization: `Bearer ${key.key}`, "Content-Type": "application/json" };
+    const denied = await fetch(base + "/v1/responses", {
+      method: "POST", headers, body: JSON.stringify({ model: "gpt-image-2", input: "hello" }), signal: AbortSignal.timeout(4_000),
+    });
+    expect(denied.status).toBe(403);
+    expect(await denied.json()).toMatchObject({ error: { code: "images_only" } });
+    await request(`/api/api-keys/${key.id}`, "PATCH", { imagesOnly: true });
+    await request(`/api/account-groups/${group.id}`, "PUT", { ...config, imagesOnly: false });
+    const own = ApiKeySchema.parse(await request(`/api/api-keys/${key.id}`));
+    expect(own).toMatchObject({ imagesOnly: true, effectiveImagesOnly: true });
+    const detached = ApiKeySchema.parse(await request(`/api/api-keys/${key.id}`, "PATCH", { groupId: null }));
+    expect(detached).toMatchObject({ groupId: null, imagesOnly: true, effectiveImagesOnly: true });
     await request(`/api/api-keys/${key.id}`, "DELETE");
     await request(`/api/account-groups/${group.id}`, "DELETE");
   });

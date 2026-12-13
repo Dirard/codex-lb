@@ -2,6 +2,7 @@ package provider
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -11,6 +12,26 @@ import (
 	"codex-lb/internal/application"
 	"codex-lb/internal/domain"
 )
+
+func TestOperationAuthenticationRetryRespectsNewKeyScope(t *testing.T) {
+	var calls atomic.Int64
+	tokens := &refreshTokens{}
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		calls.Add(1)
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = w.Write([]byte(`{"error":{"code":"invalid_token"}}`))
+	}))
+	defer upstream.Close()
+	store := &sourceStore{credential: domain.AccountCredential{AccountID: "chatgpt"}, imagesOnly: true}
+	adapter := New(store, tokens, testCipher{}, Config{HTTPClient: upstream.Client(), ChatGPTBaseURL: upstream.URL + "/codex"})
+	defer adapter.Close()
+	target := application.CodexOperationTarget{Account: domain.Account{ID: "chatgpt", Kind: domain.AccountChatGPT}, KeyID: "key"}
+	_, err := adapter.Transcribe(t.Context(), target, application.CodexTranscriptionRequest{Audio: []byte("audio"), Filename: "test.wav", ContentType: "audio/wav"})
+	var failure *application.ProviderFailure
+	if !errors.As(err, &failure) || failure.Code != "images_only" || failure.Dispatched || calls.Load() != 1 || tokens.calls.Load() != 1 {
+		t.Fatalf("unexpected retry outcome: %v, calls=%d refreshes=%d", err, calls.Load(), tokens.calls.Load())
+	}
+}
 
 func TestOperationAuthenticationRetryDoesNotRepeatReportedBilling(t *testing.T) {
 	for _, test := range []struct {

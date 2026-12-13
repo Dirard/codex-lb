@@ -14,10 +14,15 @@ import {
 import { Input } from "@/components/ui/input";
 import { useModels } from "@/features/api-keys/hooks/use-models";
 
+function isImageModel(id: string) {
+  return id.toLowerCase().startsWith("gpt-image-");
+}
+
 export type ModelMultiSelectProps = {
   value: string[];
   onChange: (value: string[]) => void;
   placeholder?: string;
+  imagesOnly?: boolean;
   /**
    * The model ids to offer; the group administrator's editor passes its
    * summary's models and never reads the administrator's model catalog.
@@ -29,15 +34,22 @@ export function ModelMultiSelect({
   value,
   onChange,
   placeholder,
+  imagesOnly = false,
   options,
 }: ModelMultiSelectProps) {
   const { t } = useTranslation();
-  const placeholderLabel = placeholder ?? t("apiKeys.modelSelect.all");
+  const allModels = t(imagesOnly ? "imageAccess.allModels" : "apiKeys.modelSelect.all");
+  const placeholderLabel = placeholder ?? allModels;
   const catalog = useModels(options === undefined);
-  const models = useMemo(
-    () => (options ? options.map((id) => ({ id, name: id })) : catalog.data ?? []),
-    [options, catalog.data],
-  );
+  const models = useMemo(() => {
+    if (options) return options.map((id) => ({ id, name: id }));
+    const available = catalog.data ?? [];
+    if (!imagesOnly) return available;
+    // The Images API default need not be listed in the Codex model catalog.
+    const images = available.filter((model) => isImageModel(model.id));
+    const id = "gpt-image-2";
+    return images.some((model) => model.id === id) ? images : [{ id, name: id }, ...images];
+  }, [options, catalog.data, imagesOnly]);
   const isLoading = options === undefined && catalog.isLoading;
   const [search, setSearch] = useState("");
 
@@ -107,7 +119,7 @@ export function ModelMultiSelect({
             onCheckedChange={selectAll}
             onSelect={(e) => e.preventDefault()}
           >
-            {t("apiKeys.modelSelect.all")}
+            {allModels}
           </DropdownMenuCheckboxItem>
           <DropdownMenuSeparator />
           {filtered.map((model) => (
@@ -141,6 +153,9 @@ export function ModelMultiSelect({
             </Badge>
           ))}
         </div>
+      ) : null}
+      {imagesOnly && value.length > 0 && !value.some(isImageModel) ? (
+        <p role="alert" className="text-xs text-amber-700 dark:text-amber-300">{t("imageAccess.modelWarning")}</p>
       ) : null}
     </div>
   );

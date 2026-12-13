@@ -12,20 +12,21 @@ import { Label } from "@/components/ui/label";
 import { Sheet, SheetContent, SheetDescription, SheetFooter, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import { useAccountGroupMutations } from "@/features/account-groups/hooks/use-account-groups";
 import type { AccountGroup } from "@/features/account-groups/schemas";
+import { ImagesOnlySwitch } from "@/features/api-keys/components/image-access";
 import { LimitRulesEditor } from "@/features/api-keys/components/limit-rules-editor";
 import { normalizeLimitRules } from "@/features/api-keys/components/limit-rules-utils";
-import type { LimitRuleCreate } from "@/features/api-keys/schemas";
 import { GroupMembersSelect } from "@/features/groups/components/group-members-select";
 import type { GroupAccount, GroupSummaryRow } from "@/features/groups/schemas";
 import { HealthBar } from "@/features/overview/components/health-bar";
 import { agoLabel, percentLabel, usdLabel } from "@/features/overview/overview-format";
 import { getErrorMessageOrNull } from "@/utils/errors";
 
-type Draft = { name: string; accountIds: string[]; limits: LimitRuleCreate[] };
+type Draft = Pick<AccountGroup, "name" | "imagesOnly" | "accountIds" | "limits">;
 
-function draftOf(group: { name: string; accountIds: string[]; limits: LimitRuleCreate[] } | null): Draft {
+function draftOf(group: Draft | null): Draft {
   return {
     name: group?.name ?? "",
+    imagesOnly: group?.imagesOnly ?? false,
     accountIds: [...(group?.accountIds ?? [])],
     limits: (group?.limits ?? []).map((rule) => ({ ...rule, modelFilter: rule.modelFilter ?? null })),
   };
@@ -33,7 +34,12 @@ function draftOf(group: { name: string; accountIds: string[]; limits: LimitRuleC
 
 /** A canonical form of a draft for change detection. */
 function canonical(draft: Draft): string {
-  return JSON.stringify({ name: draft.name.trim(), accountIds: [...draft.accountIds].sort(), limits: normalizeLimitRules(draft.limits) });
+  return JSON.stringify({
+    name: draft.name.trim(),
+    imagesOnly: draft.imagesOnly,
+    accountIds: [...draft.accountIds].sort(),
+    limits: normalizeLimitRules(draft.limits),
+  });
 }
 
 export type GroupDetailSheetProps = {
@@ -66,7 +72,12 @@ export function GroupDetailSheet({ row, accounts, onClose, onCreated }: GroupDet
   const saveError = getErrorMessageOrNull(createMutation.error) || getErrorMessageOrNull(updateMutation.error);
 
   const save = async () => {
-    const payload = { name: draft.name.trim(), accountIds: draft.accountIds, limits: normalizeLimitRules(draft.limits) };
+    const payload = {
+      name: draft.name.trim(),
+      ...(draft.imagesOnly !== baseline.imagesOnly ? { imagesOnly: draft.imagesOnly } : {}),
+      accountIds: draft.accountIds,
+      limits: normalizeLimitRules(draft.limits),
+    };
     try {
       if (creating) {
         const created = await createMutation.mutateAsync(payload);
@@ -114,6 +125,13 @@ export function GroupDetailSheet({ row, accounts, onClose, onCreated }: GroupDet
               onChange={(event) => setDraft((current) => ({ ...current, name: event.target.value }))}
             />
           </div>
+
+          <ImagesOnlySwitch
+            scope="group"
+            checked={draft.imagesOnly}
+            disabled={busy}
+            onChange={(imagesOnly) => setDraft((current) => ({ ...current, imagesOnly }))}
+          />
 
           <div className="space-y-1">
             <p className="text-sm font-medium">{t("groups.sheet.members")}</p>

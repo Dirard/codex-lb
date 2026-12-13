@@ -248,14 +248,21 @@ func (s *Store) SetVideoUsageError(ctx context.Context, id, code string, now tim
 	return s.videoAccountUpdate(ctx, `UPDATE video_accounts SET usage_error=?,usage_checked_at=? WHERE id=?`, code, millis(now), id)
 }
 
-// IsVideoKeyAllowed reports whether the key is on the video allow list.
-func (s *Store) IsVideoKeyAllowed(ctx context.Context, keyID string) (bool, error) {
-	var found int
-	err := s.readDB.QueryRowContext(ctx, `SELECT 1 FROM video_allowed_keys WHERE api_key_id=?`, keyID).Scan(&found)
-	if errors.Is(err, sql.ErrNoRows) {
-		return false, nil
+// CheckVideoKey checks the serving key and the separate video allow list.
+func (s *Store) CheckVideoKey(ctx context.Context, keyID string, now time.Time) error {
+	return checkVideoKey(ctx, s.readDB, keyID, now)
+}
+
+func checkVideoKey(ctx context.Context, q rowQueryer, keyID string, now time.Time) error {
+	if err := checkGeneralKey(ctx, q, keyID, now); err != nil {
+		return err
 	}
-	return err == nil, err
+	var found int
+	err := q.QueryRowContext(ctx, `SELECT 1 FROM video_allowed_keys WHERE api_key_id=?`, keyID).Scan(&found)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrNotFound
+	}
+	return err
 }
 
 // ListVideoKeys returns usable keys with their allow-list state, listed first.
@@ -314,6 +321,10 @@ func (s *Store) DenyVideoKey(ctx context.Context, keyID string) error {
 func (s *Store) ReserveVideoJob(ctx context.Context, job domain.VideoJob, excluded map[string]bool, now time.Time) (domain.VideoAccount, error) {
 	var selected domain.VideoAccount
 	err := s.write(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		// Admission or a prior refusal may have outlived a permission change.
+		if err := checkVideoKey(ctx, tx, job.APIKeyID, now); err != nil {
+			return err
+		}
 		rows, err := tx.QueryContext(ctx, `SELECT a.id,
  (SELECT count(*) FROM video_jobs j WHERE j.account_id=a.id AND j.status IN ('dispatching','pending')) AS unfinished
  FROM video_accounts a WHERE a.status='active' AND a.cooldown_until<=?

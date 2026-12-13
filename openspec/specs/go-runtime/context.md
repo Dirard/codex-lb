@@ -927,6 +927,54 @@ Check the capacity card or `GET /api/runtime/capacity` before adjusting
 
 In the earlier burst tests peak RSS was about six times the retained body bytes. The ratio depends on the payload. In those measurements, a 200 × 4 MiB burst on the 1 GiB profile peaked at about 800 MiB instead of 2624 MiB, and a 400 × 4 MiB burst on the 4 GiB profile at about 3.1 GiB instead of 5244 MiB. At exactly 1 GiB the 512 × 256 KiB capacity profile still fits; a real 1 GB VPS admits about 480–491 of those 512 at once. The budget is per process: two overlapping workers during an update would each have a full budget. For details see [budget-request-body-memory](../../changes/archive/2026-10-28-budget-request-body-memory/context.md) and [bound-stalled-request-bodies](../../changes/archive/2026-10-28-bound-stalled-request-bodies/context.md).
 
+## Images in the dashboard
+
+Open **Images** at `/images` as a full administrator. The dashboard shows
+the last 24 hours, 7 days or 30 days of dedicated image generation and edit
+requests. The start rounds down to the hour to stay consistent with retained
+hourly data. The page shows the exact interval. It counts recorded attempts,
+including failed and cancelled ones.
+One attempt can ask for multiple files. A refused attempt followed by a
+successful attempt on a different account counts twice. A tool embedded in a
+general Responses call has no separate image request and is excluded.
+
+The totals include retained history for removed keys. The tables attribute
+activity to current keys and their current groups, including forks in their
+parent's group. General-purpose keys with image activity appear alongside
+image-only keys, even when the latter have no activity. Search and group
+selection narrow the key table. The authenticated endpoint is
+`GET /api/images/summary?days=7&offset=0` with optional `q` and `groupId`.
+Key pages contain up to 50 entries. The endpoint returns counts and cost in
+microdollars, no prompts, images or credentials.
+
+**Create group** and **Create key** start with **Images only** enabled on this
+page. Select the ChatGPT accounts for a group, then use **+** on its row to
+issue a key. An empty group has no providers. The ordinary group and key
+editors also expose the setting. The key's own setting persists across moves.
+Its effective scope includes its parent's and group's restrictions. Clear the
+key's own switch if the restriction should apply only while it belongs to
+the group. Existing account and model allowlists and budgets still apply.
+
+Image-only keys can call the four dedicated endpoints below and read their
+own usage and reports. They cannot invoke Responses, even with image tools,
+or use other model routes, file uploads, delegated administration or fork
+management. Supply input files inline or by multipart edit. A group admin
+role remains stored and resumes when the effective restriction is removed.
+Network-based anonymous access is an independent installation setting.
+On an allowed anonymous network, a recognized bearer keeps its own scope
+and usage counters even if general key authentication is disabled.
+
+SQLite schema 57 adds the two default-off flags and an index for image
+events. The minimum reader schema is 57 because older binaries cannot
+enforce these permissions. For a managed update from schema 56 the service
+drains requests and backs up the database before migrating. A subsequent
+downgrade to older code requires restoring the matching pre-update backup.
+
+The [Go Images SDK](../../../sdk/go/README.md) exposes generation, editing,
+and automatic selection between them with `Draw`. It can return partial
+frames when supplied by the provider. The client never invokes a text
+model to produce previews.
+
 ## Image generation routes (go-v1.6.0)
 
 Codex's built-in `$imagegen` posts JSON to `{base_url}/images/generations` and `/images/edits`. Behind codex-lb these are `/backend-api/codex/images/*`; OpenAI-compatible clients use `/v1/images/*`, where multipart edits are also accepted and converted to JSON data URLs.

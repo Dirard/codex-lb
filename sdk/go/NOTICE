@@ -1,0 +1,11 @@
+The images package adapts parts of the Go Images API and image handling
+from https://github.com/Dirard/codex/tree/main/sdk/go/images (OpenAI Codex,
+Apache License 2.0, see LICENSE-Codex) for the dedicated codex-lb routes.
+The following is the original Codex notice.
+
+OpenAI Codex
+Copyright 2025 OpenAI
+
+This project includes code derived from [Ratatui](https://github.com/ratatui/ratatui), licensed under the MIT license.
+Copyright (c) 2016-2022 Florian Dehau
+Copyright (c) 2023-2025 The Ratatui Developers

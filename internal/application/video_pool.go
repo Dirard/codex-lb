@@ -67,7 +67,7 @@ type VideoStore interface {
 	SaveVideoTokens(ctx context.Context, id string, version int64, access, refresh []byte, expires, now time.Time) (bool, error)
 	SaveVideoUsage(ctx context.Context, id string, percent float64, periodEnd, now time.Time) error
 	SetVideoUsageError(ctx context.Context, id, code string, now time.Time) error
-	IsVideoKeyAllowed(context.Context, string) (bool, error)
+	CheckVideoKey(context.Context, string, time.Time) error
 	ListVideoKeys(context.Context) ([]domain.VideoKeyAccess, error)
 	AllowVideoKey(ctx context.Context, keyID string, now time.Time) error
 	DenyVideoKey(ctx context.Context, keyID string) error
@@ -221,18 +221,19 @@ func (s *VideoService) DenyKey(ctx context.Context, keyID string) error {
 	return s.store.DenyVideoKey(ctx, keyID)
 }
 
-// KeyAllowed is the access check of the video REST surface; it runs before the
-// body is read. Internal principals are never allowed.
+// KeyAllowed runs before reading a request and again after token refresh.
 func (s *VideoService) KeyAllowed(ctx context.Context, keyID string) error {
-	if !domain.IsInternalKey(keyID) {
-		allowed, err := s.store.IsVideoKeyAllowed(ctx, keyID)
-		if err != nil {
-			return err
-		}
-		if allowed {
-			return nil
-		}
+	if domain.IsInternalKey(keyID) {
+		return videoAccessDenied()
 	}
+	err := s.store.CheckVideoKey(ctx, keyID, s.now())
+	if errors.Is(err, domain.ErrNotFound) {
+		return videoAccessDenied()
+	}
+	return err
+}
+
+func videoAccessDenied() error {
 	return &ProxyError{Code: "video_access_denied", Status: 403, Message: "This API key is not allowed to use video generation"}
 }
 

@@ -128,6 +128,7 @@ func ForkSettingsViolation(parent, fork APIKey) string {
 // only while both keys are.
 func InheritFromParent(fork, parent APIKey) APIKey {
 	fork.IsActive = fork.IsActive && parent.IsActive
+	fork.EffectiveImagesOnly = fork.OnlyImages() || parent.OnlyImages()
 	if parent.ExpiresAt != nil && (fork.ExpiresAt == nil || parent.ExpiresAt.Before(*fork.ExpiresAt)) {
 		fork.ExpiresAt = parent.ExpiresAt
 	}

@@ -191,6 +191,7 @@ type KeyPagePeriod struct {
 // KeyPageKey are the key's properties. AssignedAccounts is administrator
 // only; the owner sees only the counts.
 type KeyPageKey struct {
+	EffectiveImagesOnly           bool                  `json:"effectiveImagesOnly"`
 	ID                            string                `json:"id"`
 	Name                          string                `json:"name"`
 	Prefix                        string                `json:"prefix"`

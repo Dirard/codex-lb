@@ -32,6 +32,11 @@ func (testCipher) Decrypt(value []byte) ([]byte, error) {
 type sourceStore struct {
 	source     domain.ModelSource
 	credential domain.AccountCredential
+	imagesOnly bool
+}
+
+func (s *sourceStore) GetAPIKey(_ context.Context, id string) (domain.APIKey, error) {
+	return domain.APIKey{ID: id, IsActive: true, EffectiveImagesOnly: s.imagesOnly}, nil
 }
 
 func (s *sourceStore) ListModelSources(context.Context) ([]domain.ModelSource, error) {

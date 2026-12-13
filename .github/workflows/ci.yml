@@ -13,8 +13,6 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  GOLANGCI_LINT_VERSION: v2.5.0
-  GOVULNCHECK_VERSION: v1.6.0
   OPENSPEC_TELEMETRY: "0"
   CODEX_LB_REQUIRE_EMBEDDED_UI: "1"
 
@@ -38,10 +36,11 @@ jobs:
           npm --prefix web run build
       - run: go vet ./...
       - name: golangci-lint
-        run: go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@"${GOLANGCI_LINT_VERSION}" run ./...
+        run: make lint
       - run: go test ./...
+      - run: make test-sdk
       - name: govulncheck
-        run: go run golang.org/x/vuln/cmd/govulncheck@"${GOVULNCHECK_VERSION}" ./...
+        run: make vuln
 
   web:
     name: Dashboard (lint, typecheck, test, build)

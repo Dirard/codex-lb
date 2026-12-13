@@ -6,6 +6,7 @@ import { Link } from "react-router-dom";
 import { Badge } from "@/components/ui/badge";
 import { Skeleton } from "@/components/ui/skeleton";
 import { GroupAdminBadge } from "@/features/api-keys/components/group-admin-badge";
+import { ImagesOnlyBadge } from "@/features/api-keys/components/image-access";
 import { dateTimeLabel } from "@/features/key-page/key-page-format";
 import type { KeyPageKey, KeyPageMode } from "@/features/key-page/schemas";
 import { cn } from "@/lib/utils";
@@ -97,6 +98,7 @@ export function KeyPageHeader({
               <span className="font-mono text-xs text-muted-foreground">{identity.prefix}</span>
               <KeyStatusBadge status={identity.status} />
               {details?.groupAdmin ? <GroupAdminBadge /> : null}
+              {details?.effectiveImagesOnly ? <ImagesOnlyBadge /> : null}
             </div>
           ) : (
             <Skeleton className="mt-1 h-8 w-64" data-testid="key-page-header-skeleton" />

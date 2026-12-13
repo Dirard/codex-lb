@@ -5,6 +5,7 @@ import { useTranslation } from "react-i18next";
 import { SparklineChart } from "@/components/sparkline-chart";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { ImagesOnlyBadge } from "@/features/api-keys/components/image-access";
 import { GroupRowDetail } from "@/features/overview/components/group-row-detail";
 import { HealthBar } from "@/features/overview/components/health-bar";
 import type { OverviewAction } from "@/features/overview/components/overview-actions";
@@ -109,8 +110,9 @@ export function GroupHealthTable({
                       </Button>
                     </td>
                     <td className="px-2 py-2">
-                      <div className="flex items-center gap-2">
+                      <div className="flex flex-wrap items-center gap-2">
                         <span className="font-medium">{name}</span>
+                        {row.imagesOnly ? <ImagesOnlyBadge /> : null}
                         {row.attention !== "none" ? (
                           <Badge variant={row.attention === "critical" ? "destructive" : "secondary"} className="text-[10px]">
                             {t(`overview.severity.${row.attention}`)}

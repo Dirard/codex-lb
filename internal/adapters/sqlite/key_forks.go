@@ -31,6 +31,10 @@ func checkForkTx(ctx context.Context, tx *sql.Tx, fork domain.APIKey, inserting 
 	if parent.Fork != nil {
 		return fmt.Errorf("forks have no forks: %w", ErrInvalid)
 	}
+	// The parent or its group may have been restricted since authentication.
+	if fork.Fork.UpdatedBy == domain.KeyActorOwner && parent.OnlyImages() {
+		return domain.ErrImagesOnly
+	}
 	if field := domain.ForkViolation(parent, fork); field != "" {
 		return &domain.ForkExceedsParent{Field: field}
 	}
@@ -79,6 +83,39 @@ func disableExceedingForksTx(ctx context.Context, tx *sql.Tx, parent domain.APIK
 	return nil
 }
 
+// DeleteOwnedFork authorizes the parent and deletes its child in a single
+// transaction. A general administrator's DeleteAPIKey has a different scope.
+func (s *Store) DeleteOwnedFork(ctx context.Context, parent domain.APIKey, id string) error {
+	return s.write(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		current, err := scanKey(tx.QueryRowContext(ctx, "SELECT "+keyColumns+" FROM api_keys WHERE id=? AND deleted_at IS NULL", parent.ID))
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrNotFound
+		}
+		if err != nil {
+			return err
+		}
+		now := time.Now().UTC()
+		if current.KeyHash != parent.KeyHash || !current.IsActive || current.Fork != nil ||
+			current.ExpiresAt != nil && !current.ExpiresAt.After(now) {
+			return ErrNotFound
+		}
+		if current.OnlyImages() {
+			return domain.ErrImagesOnly
+		}
+		res, err := tx.ExecContext(ctx, `UPDATE api_keys SET is_active=0,deleted_at=?
+ WHERE id=? AND parent_key_id=? AND deleted_at IS NULL`, millis(now), id, current.ID)
+		if err != nil {
+			return err
+		}
+		if n, err := res.RowsAffected(); err != nil {
+			return err
+		} else if n == 0 {
+			return ErrNotFound
+		}
+		return nil
+	})
+}
+
 // ListKeyForks returns the stored settings of a parent's forks, oldest first.
 func (s *Store) ListKeyForks(ctx context.Context, parentID string) ([]domain.APIKey, error) {
 	rows, err := s.readDB.QueryContext(ctx, "SELECT id FROM api_keys WHERE parent_key_id=? AND deleted_at IS NULL ORDER BY created_at,id", parentID)
@@ -124,6 +161,7 @@ type keyServingScope struct {
 	group         sql.NullString
 	accountScoped bool
 	sourceScoped  bool
+	imagesOnly    bool
 	active        bool
 	expires       sql.NullInt64
 }
@@ -145,8 +183,9 @@ const keyServingScopeQuery = `SELECT k.parent_key_id,coalesce(p.id,k.id),
  ` + effectiveGroupColumn + `,
  CASE WHEN k.parent_key_id IS NULL THEN k.account_assignment_scope_enabled ELSE coalesce(p.account_assignment_scope_enabled,0) END,
  CASE WHEN k.parent_key_id IS NULL THEN k.source_assignment_scope_enabled ELSE coalesce(p.source_assignment_scope_enabled,0) END,
- ` + servingStateColumns + `
+ ` + servingStateColumns + `,` + effectiveImagesOnlyColumn + `
  FROM api_keys k LEFT JOIN api_keys p ON p.id=k.parent_key_id AND p.deleted_at IS NULL
+ LEFT JOIN account_groups g ON g.id=` + effectiveGroupColumn + `
  WHERE k.id=? AND k.deleted_at IS NULL`
 
 type rowQueryer interface {
@@ -157,7 +196,7 @@ type rowQueryer interface {
 func loadKeyServingScope(ctx context.Context, q rowQueryer, keyID string) (keyServingScope, error) {
 	var scope keyServingScope
 	err := q.QueryRowContext(ctx, keyServingScopeQuery, keyID).Scan(&scope.parentID, &scope.scopeID, &scope.group,
-		&scope.accountScoped, &scope.sourceScoped, &scope.active, &scope.expires)
+		&scope.accountScoped, &scope.sourceScoped, &scope.active, &scope.expires, &scope.imagesOnly)
 	return scope, err
 }
 

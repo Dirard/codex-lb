@@ -84,7 +84,7 @@ func (c *imageCooldowns) active(now time.Time) map[string]bool {
 // account. The reservation is settled once per attempt; only an image-limit
 // refusal before any output moves the request to another account.
 func (s *CodexOperations) ImagesWithOptions(ctx context.Context, options CodexOperationOptions, request CodexImageRequest) (CodexOperationResult, error) {
-	key, err := s.activeKey(ctx, options.KeyID)
+	key, err := activeProxyKey(ctx, s.store, options.KeyID, s.now())
 	if err != nil {
 		return CodexOperationResult{}, err
 	}

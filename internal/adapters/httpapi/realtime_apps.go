@@ -52,7 +52,7 @@ func (h *CodexOperationsHandler) realtimeCredential(r *http.Request, websocketUp
 		credential, err := h.ops.ResolveRealtimeClientSecret(r.Context(), value)
 		return credential, subprotocol, err
 	}
-	key, err := authenticateKeyValue(r, h.store, value)
+	key, err := application.RequireGeneralKey(authenticateKeyValue(r, h.store, value))
 	if err != nil {
 		return application.RealtimeCredential{}, "", err
 	}
@@ -211,7 +211,7 @@ func (h *CodexOperationsHandler) createAppLiveCall(w http.ResponseWriter, r *htt
 // createRealtimeClientSecret issues a client secret to a server that holds a
 // real API key; a client secret cannot mint another.
 func (h *CodexOperationsHandler) createRealtimeClientSecret(w http.ResponseWriter, r *http.Request) {
-	key, err := authenticateBearerKey(r, h.store)
+	key, err := application.RequireGeneralKey(authenticateBearerKey(r, h.store))
 	if err != nil {
 		writeProxyError(w, err)
 		return

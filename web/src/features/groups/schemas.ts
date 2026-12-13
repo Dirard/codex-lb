@@ -31,6 +31,7 @@ export const GroupKeySchema = z.object({
 
 /** An overview group row with the Groups page additions (use case 7). */
 export const GroupSummaryRowSchema = GroupRowSchema.extend({
+  imagesOnly: z.boolean().default(false),
   spend30dUsd: z.number().nullable(),
   limits: z.array(LimitTemplateSchema),
   accountIds: z.array(z.string()),

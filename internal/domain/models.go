@@ -105,6 +105,7 @@ type LimitRule struct {
 type AccountGroup struct {
 	ID         string      `json:"id"`
 	Name       string      `json:"name"`
+	ImagesOnly bool        `json:"imagesOnly"`
 	AccountIDs []string    `json:"accountIds"`
 	Limits     []LimitRule `json:"limits"`
 	KeyCount   int         `json:"keyCount"`
@@ -117,6 +118,8 @@ type APIKey struct {
 	KeyHash                       string      `json:"-"`
 	KeyPrefix                     string      `json:"keyPrefix"`
 	GroupID                       *string     `json:"groupId"`
+	ImagesOnly                    bool        `json:"imagesOnly"`
+	EffectiveImagesOnly           bool        `json:"effectiveImagesOnly"`
 	AllowedModels                 []string    `json:"allowedModels"`
 	ApplyToCodexModel             bool        `json:"applyToCodexModel"`
 	EnforcedModel                 *string     `json:"enforcedModel"`
@@ -146,6 +149,11 @@ type APIKey struct {
 	// LimitOverrides are a grouped key's own rules, never above the group's
 	// matching rule; Limits holds the effective, merged rules (R13, R14).
 	LimitOverrides []LimitRule `json:"limitOverrides"`
+}
+
+// OnlyImages includes the key's own setting even before inheritance is resolved.
+func (k APIKey) OnlyImages() bool {
+	return k.ImagesOnly || k.EffectiveImagesOnly
 }
 
 type UsageAmount struct {
@@ -193,15 +201,18 @@ type UsageTotals struct {
 }
 
 type ReservationRequest struct {
-	ID                string      `json:"-"`
-	APIKeyID          string      `json:"-"`
-	AccountID         string      `json:"-"`
-	AccountGeneration int64       `json:"-"`
-	RouteRevision     int64       `json:"-"`
-	Continuation      bool        `json:"-"`
-	Model             string      `json:"-"`
-	Budget            UsageAmount `json:"-"`
-	Now               time.Time   `json:"-"`
+	ID                string `json:"-"`
+	APIKeyID          string `json:"-"`
+	AccountID         string `json:"-"`
+	AccountGeneration int64  `json:"-"`
+	RouteRevision     int64  `json:"-"`
+	Continuation      bool   `json:"-"`
+	// ImageOperation is set only by the dedicated generation and edit handlers.
+	// Model names and tools in a general Responses request never grant access.
+	ImageOperation bool        `json:"-"`
+	Model          string      `json:"-"`
+	Budget         UsageAmount `json:"-"`
+	Now            time.Time   `json:"-"`
 	// Affinity, when set, is written only together with this reservation.
 	Affinity *AffinityCAS `json:"-"`
 }

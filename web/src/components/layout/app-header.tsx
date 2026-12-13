@@ -21,6 +21,7 @@ const CORE_NAV_ITEMS = [
   { to: "/groups", labelKey: "nav.groups" },
   { to: "/accounts", labelKey: "nav.accounts" },
   { to: "/keys", labelKey: "nav.keys" },
+  { to: "/images", labelKey: "nav.images" },
   { to: "/video", labelKey: "nav.video" },
   { to: "/reports", labelKey: "nav.reports" },
   { to: "/automations", labelKey: "nav.automations" },
@@ -78,7 +79,7 @@ export function AppHeader({
               to={item.to}
               className={({ isActive }) =>
                 cn(
-                  "relative inline-flex h-7 items-center rounded-md px-3.5 text-xs leading-none font-medium transition-colors duration-200",
+                  "relative inline-flex h-7 items-center rounded-md px-2 text-xs leading-none font-medium transition-colors duration-200 xl:px-3.5",
                   isActive
                     ? "bg-background text-foreground shadow-[var(--shadow-xs)]"
                     : "text-muted-foreground hover:text-foreground",

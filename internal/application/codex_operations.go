@@ -23,6 +23,7 @@ const (
 type CodexOperationTarget struct {
 	Account              domain.Account
 	KeyID                string
+	ImageOperation       bool
 	SessionID            string
 	TurnState            string
 	ConfirmedOwner       bool

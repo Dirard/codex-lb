@@ -173,6 +173,7 @@ func assembleOverview(now time.Time, loc *time.Location, shell domain.ShellStatu
 		}
 		id := ref.ID
 		row := groupRow(&id, ref.Name, members, keysWhere(keys, func(k overviewKey) bool { return k.key.GroupID != nil && *k.key.GroupID == id }), usage.DaysKnown, now)
+		row.ImagesOnly = ref.ImagesOnly
 		groups = append(groups, row)
 		runways = append(runways, domain.AlertRunwaySubject{ID: &id, Name: ref.Name, Windows: []domain.AlertWindow{
 			{Key: "5h", Health: row.Primary}, {Key: "weekly", Health: row.Secondary}}})

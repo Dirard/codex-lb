@@ -156,7 +156,7 @@ func (k APIKey) CanAdministerGroup() bool {
 
 // IsGroupAdmin reports whether a key currently administers its group (R4).
 func (k APIKey) IsGroupAdmin() bool {
-	return k.GroupAdmin && k.CanAdministerGroup()
+	return k.GroupAdmin && !k.OnlyImages() && k.CanAdministerGroup()
 }
 
 // GroupAdminGroupRef names a group administrator's group in its session.

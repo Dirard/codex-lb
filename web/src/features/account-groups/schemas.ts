@@ -5,6 +5,7 @@ import { LimitRuleCreateSchema } from "@/features/api-keys/schemas";
 export const AccountGroupSchema = z.object({
   id: z.string(),
   name: z.string().min(1).max(128),
+  imagesOnly: z.boolean().default(false),
   accountIds: z.array(z.string()),
   limits: z.array(LimitRuleCreateSchema),
   keyCount: z.number().int().nonnegative(),
@@ -14,6 +15,7 @@ export const AccountGroupListSchema = z.array(AccountGroupSchema);
 
 export const AccountGroupCreateRequestSchema = z.object({
   name: z.string().min(1).max(128),
+  imagesOnly: z.boolean().optional(),
   accountIds: z.array(z.string()),
   limits: z.array(LimitRuleCreateSchema),
 });

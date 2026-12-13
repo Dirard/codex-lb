@@ -58,28 +58,28 @@ func (s *Server) listGroups(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) saveGroup(w http.ResponseWriter, r *http.Request) {
 	var payload struct {
-		Name     string             `json:"name"`
-		Accounts []string           `json:"accountIds"`
-		Limits   []domain.LimitRule `json:"limits"`
+		Name       string             `json:"name"`
+		ImagesOnly *bool              `json:"imagesOnly"`
+		Accounts   []string           `json:"accountIds"`
+		Limits     []domain.LimitRule `json:"limits"`
 	}
 	if !decodeJSON(w, r, &payload) {
 		return
 	}
-	id := r.PathValue("id")
-	if id != "" {
-		if _, err := s.store.GetGroup(r.Context(), id); err != nil {
-			s.fail(w, err)
-			return
-		}
+	group := domain.AccountGroup{ID: r.PathValue("id"), Name: payload.Name, AccountIDs: payload.Accounts, Limits: payload.Limits}
+	var err error
+	if group.ID == "" {
+		group.ID = newID("grp_")
+		group.ImagesOnly = payload.ImagesOnly != nil && *payload.ImagesOnly
+		err = s.store.SaveGroup(r.Context(), group, time.Now().UTC())
 	} else {
-		id = newID("grp_")
+		err = s.store.UpdateGroup(r.Context(), group, payload.ImagesOnly, time.Now().UTC())
 	}
-	group := domain.AccountGroup{ID: id, Name: payload.Name, AccountIDs: payload.Accounts, Limits: payload.Limits}
-	if err := s.store.SaveGroup(r.Context(), group, time.Now().UTC()); err != nil {
+	if err != nil {
 		s.fail(w, err)
 		return
 	}
-	group, err := s.store.GetGroup(r.Context(), id)
+	group, err = s.store.GetGroup(r.Context(), group.ID)
 	if err != nil {
 		s.fail(w, err)
 		return

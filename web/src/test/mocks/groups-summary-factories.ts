@@ -86,6 +86,7 @@ export function createGroupsSummary(accounts: AccountSummary[], apiKeys: ApiKey[
       {
         id: group.id,
         name: group.name,
+        imagesOnly: group.imagesOnly,
         accountIds: group.accountIds,
         limits: group.limits.map((rule) => ({ ...rule, modelFilter: rule.modelFilter ?? null })),
       },

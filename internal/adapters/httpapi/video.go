@@ -52,7 +52,7 @@ func (h *VideoHandler) authorize(w http.ResponseWriter, r *http.Request) (string
 }
 
 func (h *VideoHandler) authorizeKey(w http.ResponseWriter, r *http.Request) (domain.APIKey, bool) {
-	key, err := authenticateBearerKey(r, h.store)
+	key, err := application.RequireGeneralKey(authenticateBearerKey(r, h.store))
 	if err == nil {
 		err = h.service.KeyAllowed(r.Context(), key.ID)
 	}
@@ -74,6 +74,16 @@ func (h *VideoHandler) create(w http.ResponseWriter, r *http.Request) {
 	body, err := readOperationJSON(w, r, lease, 0)
 	if err != nil {
 		writeVideoError(w, err)
+		return
+	}
+	// A queued generation or a large upload can outlive a permission
+	// change. The video pool only receives the id, so recheck it here.
+	current, ok := h.authorizeKey(w, r)
+	if !ok {
+		return
+	}
+	if current.ID != keyID {
+		writeVideoError(w, invalidKey())
 		return
 	}
 	job, err := h.service.Generate(r.Context(), keyID, body)

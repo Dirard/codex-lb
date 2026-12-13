@@ -139,9 +139,9 @@ func (p *Proxy) ConfigureCompaction(operations *CodexOperations) { p.compact = o
 
 func (p *Proxy) Respond(ctx context.Context, options ResponseOptions, body json.RawMessage, emit func(ResponseEvent) error) (ResponseResult, error) {
 	started := time.Now()
-	key, err := p.store.GetAPIKey(ctx, options.KeyID)
-	if err != nil || !key.IsActive || key.ExpiresAt != nil && !key.ExpiresAt.After(started) {
-		return ResponseResult{}, &ProxyError{Code: "invalid_api_key", Status: 401, Message: "Invalid or expired API key"}
+	key, err := RequireGeneralKey(activeProxyKey(ctx, p.store, options.KeyID, started))
+	if err != nil {
+		return ResponseResult{}, err
 	}
 	var route CapabilityRoute
 	if options.CapabilityRoute == nil {

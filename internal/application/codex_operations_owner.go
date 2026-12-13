@@ -9,11 +9,7 @@ import (
 )
 
 func (s *CodexOperations) activeKey(ctx context.Context, keyID string) (domain.APIKey, error) {
-	key, err := s.store.GetAPIKey(ctx, keyID)
-	if err != nil || !key.IsActive || key.ExpiresAt != nil && !key.ExpiresAt.After(s.now()) {
-		return domain.APIKey{}, &ProxyError{Code: "invalid_api_key", Status: 401, Message: "Invalid or expired API key"}
-	}
-	return key, nil
+	return RequireGeneralKey(activeProxyKey(ctx, s.store, keyID, s.now()))
 }
 
 func (s *CodexOperations) resolveConversationOwner(ctx context.Context, options CodexOperationOptions) (resolvedConversation, error) {

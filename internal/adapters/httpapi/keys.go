@@ -60,12 +60,6 @@ func (s *Server) saveKey(w http.ResponseWriter, r *http.Request) {
 		key = domain.APIKey{ID: newID("key_"), IsActive: true, CreatedAt: time.Now().UTC(), TrafficClass: "foreground", UsageSections: "upstream_limits,account_pool_usage"}
 		plain, key.KeyHash, key.KeyPrefix = issueKey()
 	}
-	// Decoding writes through the stored key's pointers, so keep its group.
-	var priorGroup *string
-	if key.GroupID != nil {
-		group := *key.GroupID
-		priorGroup = &group
-	}
 	payload := struct {
 		domain.APIKey
 		WeeklyTokenLimit json.RawMessage `json:"weeklyTokenLimit"`
@@ -77,6 +71,12 @@ func (s *Server) saveKey(w http.ResponseWriter, r *http.Request) {
 		GroupAdmin     *bool               `json:"groupAdmin"`
 		LimitOverrides *[]domain.LimitRule `json:"limitOverrides"`
 	}{APIKey: key}
+	// Decoding may write through pointers. Keep the original group intact
+	// for the write transaction's check against a concurrent move.
+	if key.GroupID != nil {
+		group := *key.GroupID
+		payload.GroupID = &group
+	}
 	if !decodeJSON(w, r, &payload) {
 		return
 	}
@@ -89,6 +89,7 @@ func (s *Server) saveKey(w http.ResponseWriter, r *http.Request) {
 		payload.APIKey.RequestPool = pool
 	}
 	// Server-owned fields cannot be patched through the dashboard wire format.
+	payload.EffectiveImagesOnly = key.EffectiveImagesOnly
 	payload.ID, payload.KeyHash, payload.KeyPrefix = key.ID, key.KeyHash, key.KeyPrefix
 	payload.CreatedAt, payload.LastUsedAt = key.CreatedAt, key.LastUsedAt
 	payload.Fork = nil
@@ -127,7 +128,7 @@ func (s *Server) saveKey(w http.ResponseWriter, r *http.Request) {
 	}
 	// A group role and own limits belong to the key's group: a group change
 	// clears them unless this request sets them again (R2).
-	groupChanged := id != "" && !sameGroup(priorGroup, payload.APIKey.GroupID)
+	groupChanged := id != "" && !sameGroup(key.GroupID, payload.APIKey.GroupID)
 	switch {
 	case payload.GroupAdmin != nil:
 		payload.APIKey.GroupAdmin = *payload.GroupAdmin
@@ -140,7 +141,12 @@ func (s *Server) saveKey(w http.ResponseWriter, r *http.Request) {
 	case groupChanged:
 		payload.APIKey.LimitOverrides = nil
 	}
-	if err := s.store.SaveAPIKey(r.Context(), payload.APIKey, time.Now().UTC()); err != nil {
+	if id == "" {
+		err = s.store.SaveAPIKey(r.Context(), payload.APIKey, time.Now().UTC())
+	} else {
+		err = s.store.UpdateAPIKey(r.Context(), key, payload.APIKey, time.Now().UTC())
+	}
+	if err != nil {
 		s.fail(w, err)
 		return
 	}
@@ -209,13 +215,14 @@ func (s *Server) regenerateKey(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, err)
 		return
 	}
+	prior := key
 	plain, hash, prefix := issueKey()
 	if key.Fork != nil {
 		plain, hash, prefix = issueForkKey()
 		key.Fork.UpdatedBy = domain.KeyActorAdmin
 	}
 	key.KeyHash, key.KeyPrefix = hash, prefix
-	if err := s.store.SaveAPIKey(r.Context(), key, time.Now().UTC()); err != nil {
+	if err := s.store.UpdateAPIKey(r.Context(), prior, key, time.Now().UTC()); err != nil {
 		s.fail(w, err)
 		return
 	}

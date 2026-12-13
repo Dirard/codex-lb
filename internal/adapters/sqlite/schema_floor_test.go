@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/url"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -66,15 +67,20 @@ func newerDatabase(t *testing.T, floor int) string {
 	return path
 }
 
-func TestSchemaFloorClassifiesMigrations41To56AsAdditive(t *testing.T) {
-	if SchemaVersion() != 56 || !additiveMigrations[56] || !additiveMigrations[55] || !additiveMigrations[54] || !additiveMigrations[53] || !additiveMigrations[52] || !additiveMigrations[51] || !additiveMigrations[50] || !additiveMigrations[49] || !additiveMigrations[48] || !additiveMigrations[47] || !additiveMigrations[46] || SchemaFloor() != 40 || !additiveMigrations[41] || !additiveMigrations[42] || !additiveMigrations[43] || !additiveMigrations[44] || !additiveMigrations[45] {
+func TestSchemaFloorRequiresImageAwareReaders(t *testing.T) {
+	for version := 41; version <= 56; version++ {
+		if !additiveMigrations[version] {
+			t.Fatalf("migration %d should be additive", version)
+		}
+	}
+	if SchemaVersion() != 57 || additiveMigrations[57] || SchemaFloor() != 57 {
 		t.Fatalf("schema %d floor %d", SchemaVersion(), SchemaFloor())
 	}
 	store, path := testStore(t)
 	if err := store.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if state := readSchemaFingerprint(t, path); state.version != 56 || state.floor != 40 {
+	if state := readSchemaFingerprint(t, path); state.version != SchemaVersion() || state.floor != SchemaFloor() {
 		t.Fatalf("fresh database records %+v", state)
 	}
 	// Reopening at the current schema applies nothing and keeps the floor.
@@ -131,7 +137,7 @@ func TestMigrationFrom40RecordsFloorAndLeavesReservationsUnowned(t *testing.T) {
 	if err := store.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if state := readSchemaFingerprint(t, path); state.version != SchemaVersion() || state.floor != 40 {
+	if state := readSchemaFingerprint(t, path); state.version != SchemaVersion() || state.floor != SchemaFloor() {
 		t.Fatalf("migrated database records %+v", state)
 	}
 }
@@ -206,7 +212,7 @@ func TestMigration48CorrectsModeratedJobsFromTheirAnswers(t *testing.T) {
 // any schema change, keeps WAL, and serves ordinary writes.
 func TestNewerDatabaseWithinFloorOpensUnchanged(t *testing.T) {
 	ctx := context.Background()
-	for _, floor := range []int{SchemaFloor(), SchemaVersion()} {
+	for _, floor := range slices.Compact([]int{SchemaFloor(), SchemaVersion()}) {
 		t.Run(fmt.Sprint(floor), func(t *testing.T) {
 			path := newerDatabase(t, floor)
 			before := readSchemaFingerprint(t, path)

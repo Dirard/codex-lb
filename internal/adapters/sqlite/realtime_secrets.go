@@ -21,6 +21,9 @@ func (s *Store) SaveRealtimeClientSecret(ctx context.Context, secret domain.Real
 		return fmt.Errorf("realtime client secret: %w", ErrInvalid)
 	}
 	return s.write(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		if err := checkGeneralKey(ctx, tx, secret.APIKeyID, secret.CreatedAt); err != nil {
+			return err
+		}
 		if _, err := tx.ExecContext(ctx, `DELETE FROM realtime_client_secrets WHERE secret_hash IN
  (SELECT secret_hash FROM realtime_client_secrets WHERE expires_at<=? LIMIT ?)`, millis(secret.CreatedAt), realtimeSecretPruneBatch); err != nil {
 			return err

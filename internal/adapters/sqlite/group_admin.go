@@ -3,19 +3,41 @@ package sqlite
 import (
 	"context"
 	"database/sql"
+	"errors"
+	"time"
 
 	"codex-lb/internal/domain"
 )
 
+// requireGroupAdminTx authorizes the same active credential and group in the
+// write transaction. IsGroupAdmin includes current key and group restrictions.
+func requireGroupAdminTx(ctx context.Context, tx *sql.Tx, admin domain.APIKey) error {
+	current, err := scanKey(tx.QueryRowContext(ctx, "SELECT "+keyColumns+" FROM api_keys WHERE id=? AND deleted_at IS NULL", admin.ID))
+	if errors.Is(err, sql.ErrNoRows) {
+		return domain.ErrGroupAdminRequired
+	}
+	if err != nil {
+		return err
+	}
+	if !current.IsGroupAdmin() || *current.GroupID != *admin.GroupID || current.KeyHash != admin.KeyHash ||
+		!current.IsActive || current.ExpiresAt != nil && !current.ExpiresAt.After(time.Now()) {
+		return domain.ErrGroupAdminRequired
+	}
+	return nil
+}
+
 // GroupKeySettings reads the settings a group administrator edits for every
 // non-deleted, non-internal key whose effective group is groupID, forks
 // included, in two statements (specs/group-admin-keys.md R5): allowed models
-// and efforts, the request pool and the own limits, keyed by key id.
+// and efforts, the request pool and the own limits, keyed by key id. Image
+// restrictions are read-only for a group administrator.
 func (s *Store) GroupKeySettings(ctx context.Context, groupID string) (map[string]domain.APIKey, error) {
 	settings := map[string]domain.APIKey{}
 	err := s.readSnapshot(ctx, func(tx *sql.Tx) error {
 		rows, err := tx.QueryContext(ctx, `SELECT k.id,k.allowed_models,k.allowed_reasoning_efforts,
- k.request_pool_rpm,k.request_pool_max_wait_seconds FROM api_keys k
+ k.request_pool_rpm,k.request_pool_max_wait_seconds,k.images_only,`+effectiveImagesOnlyColumn+`
+ FROM api_keys k LEFT JOIN api_keys p ON p.id=k.parent_key_id AND p.deleted_at IS NULL
+ JOIN account_groups g ON g.id=`+effectiveGroupColumn+`
  WHERE k.deleted_at IS NULL AND k.id NOT IN (?,?) AND `+keysOfGroupCondition,
 			domain.LocalProxyKeyID, domain.WarmupKeyID, groupID, groupID)
 		if err != nil {
@@ -25,7 +47,7 @@ func (s *Store) GroupKeySettings(ctx context.Context, groupID string) (map[strin
 			var key domain.APIKey
 			var models, efforts sql.NullString
 			var rpm, wait sql.NullInt64
-			if err := rows.Scan(&key.ID, &models, &efforts, &rpm, &wait); err != nil {
+			if err := rows.Scan(&key.ID, &models, &efforts, &rpm, &wait, &key.ImagesOnly, &key.EffectiveImagesOnly); err != nil {
 				rows.Close()
 				return err
 			}

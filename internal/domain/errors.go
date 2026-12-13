@@ -7,6 +7,7 @@ var (
 	ErrConflict                = errors.New("conflict")
 	ErrInvalid                 = errors.New("invalid data")
 	ErrLimitReached            = errors.New("API key limit reached")
+	ErrImagesOnly              = errors.New("this API key only allows image generation and editing")
 	ErrNoAccounts              = errors.New("no eligible accounts")
 	ErrPlanConfirmationPending = errors.New("plan downgrade confirmation pending")
 	// ErrForkLimitReached refuses a fork beyond MaxForksPerKey.
