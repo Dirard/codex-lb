@@ -89,6 +89,8 @@ func videoFailureReason(code, stored string) string {
 		return "xAI rejected this request"
 	case "video_token_unavailable":
 		return "The Grok account could not be authorized"
+	case "video_access_denied":
+		return "The API key no longer allows video generation"
 	case "http_401", "http_403":
 		return "xAI refused the Grok account"
 	case "http_429":
@@ -117,20 +119,32 @@ func (s *VideoService) Status(ctx context.Context, keyID, id string) (VideoJobVi
 	if job.Status != domain.VideoJobPending {
 		return viewVideoJob(job, nil), nil
 	}
-	return s.pollVideoJob(ctx, job)
+	return s.pollVideoJob(ctx, job, keyID)
 }
 
 // pollVideoJob reads one pending job at its own account and applies at most
 // one transition. A failed read leaves the job pending for the next poll.
-func (s *VideoService) pollVideoJob(ctx context.Context, job domain.VideoJob) (VideoJobView, error) {
+func (s *VideoService) pollVideoJob(ctx context.Context, job domain.VideoJob, callerKeyID string) (VideoJobView, error) {
 	token, version, err := s.accessToken(ctx, job.AccountID, -1)
 	if err != nil {
 		return viewVideoJob(job, nil), s.keepVideoJobPending(ctx, job, domain.VideoUpstreamAnswer{}, "token_unavailable")
+	}
+	// A user request can outlive its grant during token refresh. A background
+	// sweep still has to collect and settle a job that was already started.
+	if callerKeyID != "" {
+		if err := s.KeyAllowed(ctx, callerKeyID); err != nil {
+			return VideoJobView{}, err
+		}
 	}
 	response, err := s.upstream.GetVideo(ctx, token, job.UpstreamRequestID)
 	if err == nil && response.Status == videoStatusUnauthorized {
 		if token, _, err = s.accessToken(ctx, job.AccountID, version); err != nil {
 			return viewVideoJob(job, nil), s.keepVideoJobPending(ctx, job, domain.VideoUpstreamAnswer{}, "token_unavailable")
+		}
+		if callerKeyID != "" {
+			if err := s.KeyAllowed(ctx, callerKeyID); err != nil {
+				return VideoJobView{}, err
+			}
 		}
 		response, err = s.upstream.GetVideo(ctx, token, job.UpstreamRequestID)
 	}
@@ -295,7 +309,7 @@ func (s *VideoService) Sweep(ctx context.Context) error {
 		go func() {
 			defer group.Done()
 			defer func() { <-slots }()
-			_, errs[index] = s.pollVideoJob(ctx, job)
+			_, errs[index] = s.pollVideoJob(ctx, job, "")
 		}()
 	}
 	group.Wait()

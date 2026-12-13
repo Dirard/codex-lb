@@ -3,10 +3,8 @@ package httpapi
 import (
 	"bytes"
 	"encoding/json"
-	"errors"
 	"net/http"
 	"strings"
-	"time"
 
 	"codex-lb/internal/application"
 	"codex-lb/internal/domain"
@@ -81,23 +79,9 @@ func (h *CodexOperationsHandler) publicWarmup(w http.ResponseWriter, r *http.Req
 }
 
 func (h *CodexOperationsHandler) publicWarmupKey(r *http.Request) (domain.APIKey, error) {
-	values := r.Header.Values("Authorization")
-	if len(values) != 1 {
+	key, err := authenticateBearerKey(r, h.store)
+	if err == nil && domain.IsInternalKey(key.ID) {
 		return domain.APIKey{}, invalidKey()
 	}
-	parts := strings.Fields(values[0])
-	if len(parts) != 2 || !strings.EqualFold(parts[0], "Bearer") || len(parts[1]) > 4096 {
-		return domain.APIKey{}, invalidKey()
-	}
-	key, err := findKeyBySecret(r.Context(), h.store, parts[1])
-	if errors.Is(err, domain.ErrNotFound) {
-		return domain.APIKey{}, invalidKey()
-	}
-	if err != nil {
-		return domain.APIKey{}, err
-	}
-	if domain.IsInternalKey(key.ID) || !key.IsActive || key.ExpiresAt != nil && !key.ExpiresAt.After(time.Now()) {
-		return domain.APIKey{}, invalidKey()
-	}
-	return key, nil
+	return application.RequireGeneralKey(key, err)
 }

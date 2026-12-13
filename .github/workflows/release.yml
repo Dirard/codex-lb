@@ -70,6 +70,8 @@ jobs:
       - run: go vet ./...
       - if: steps.verified.outputs.commit == ''
         run: go test ./...
+      - if: steps.verified.outputs.commit == ''
+        run: make test-sdk
       - name: Build archives
         env:
           SKIP_WEB_BUILD: "1"

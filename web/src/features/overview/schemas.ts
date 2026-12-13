@@ -105,6 +105,7 @@ export const TopKeySchema = z.object({
 export const GroupRowSchema = z.object({
   id: z.string().nullable(),
   name: z.string(),
+  imagesOnly: z.boolean().optional(),
   attention: z.enum(["none", "warning", "critical"]),
   accounts: HealthCountsSchema,
   primary: WindowHealthSchema,

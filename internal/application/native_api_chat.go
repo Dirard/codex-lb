@@ -102,10 +102,9 @@ func (s *NativeAPIService) directChat(
 }
 
 func prepareNativeChat(ctx context.Context, store NativeAPIStore, keyID string, body json.RawMessage) (domain.APIKey, responseRequest, json.RawMessage, error) {
-	now := time.Now()
-	key, err := store.GetAPIKey(ctx, keyID)
-	if err != nil || !key.IsActive || key.ExpiresAt != nil && !key.ExpiresAt.After(now) {
-		return domain.APIKey{}, responseRequest{}, nil, &ProxyError{Code: "invalid_api_key", Status: 401, Message: "Invalid or expired API key"}
+	key, err := RequireGeneralKey(activeProxyKey(ctx, store, keyID, time.Now()))
+	if err != nil {
+		return domain.APIKey{}, responseRequest{}, nil, err
 	}
 	var request struct {
 		Model    string          `json:"model"`

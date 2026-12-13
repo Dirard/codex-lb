@@ -118,23 +118,24 @@ type KeyLimitSummary struct {
 // KeyListRow is one row of the keys table; period spend is null while the
 // rollups are unusable.
 type KeyListRow struct {
-	ID            string            `json:"id"`
-	Name          string            `json:"name"`
-	Prefix        string            `json:"prefix"`
-	GroupID       *string           `json:"groupId"`
-	GroupName     *string           `json:"groupName"`
-	ParentID      *string           `json:"parentId"`
-	ParentName    *string           `json:"parentName"`
-	Status        string            `json:"status"`
-	ExpiresAt     *time.Time        `json:"expiresAt"`
-	LastUsedAt    *time.Time        `json:"lastUsedAt"`
-	CreatedAt     time.Time         `json:"createdAt"`
-	SpendTodayUSD float64           `json:"spendTodayUsd"`
-	Spend7dUSD    *float64          `json:"spend7dUsd"`
-	Spend30dUSD   *float64          `json:"spend30dUsd"`
-	MaxLimit      *LimitState       `json:"maxLimit"`
-	LimitsSummary []KeyLimitSummary `json:"limitsSummary"`
-	GroupAdmin    bool              `json:"groupAdmin"`
+	EffectiveImagesOnly bool              `json:"effectiveImagesOnly"`
+	ID                  string            `json:"id"`
+	Name                string            `json:"name"`
+	Prefix              string            `json:"prefix"`
+	GroupID             *string           `json:"groupId"`
+	GroupName           *string           `json:"groupName"`
+	ParentID            *string           `json:"parentId"`
+	ParentName          *string           `json:"parentName"`
+	Status              string            `json:"status"`
+	ExpiresAt           *time.Time        `json:"expiresAt"`
+	LastUsedAt          *time.Time        `json:"lastUsedAt"`
+	CreatedAt           time.Time         `json:"createdAt"`
+	SpendTodayUSD       float64           `json:"spendTodayUsd"`
+	Spend7dUSD          *float64          `json:"spend7dUsd"`
+	Spend30dUSD         *float64          `json:"spend30dUsd"`
+	MaxLimit            *LimitState       `json:"maxLimit"`
+	LimitsSummary       []KeyLimitSummary `json:"limitsSummary"`
+	GroupAdmin          bool              `json:"groupAdmin"`
 }
 
 // KeysPage is GET /api/keys.

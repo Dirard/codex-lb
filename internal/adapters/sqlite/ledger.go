@@ -30,6 +30,10 @@ func (s *Store) ReserveUsage(ctx context.Context, req domain.ReservationRequest)
 		if !scope.active || (scope.expires.Valid && scope.expires.Int64 < millis(req.Now)) {
 			return ErrNoAccounts
 		}
+		// A queued request or failover may outlive its original permissions.
+		if scope.imagesOnly && !req.ImageOperation {
+			return domain.ErrImagesOnly
+		}
 		// A fork reserves within its parent's accounts and limits as well.
 		if req.AccountID != "" {
 			if err := checkReservedAccountTx(ctx, tx, req, scope); err != nil {

@@ -7,21 +7,21 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
-import { useAccountGroups } from "@/features/account-groups/hooks/use-account-groups";
+import type { useAccountGroups } from "@/features/account-groups/hooks/use-account-groups";
 import { getErrorMessageOrNull } from "@/utils/errors";
 
 export const NO_GROUP_VALUE = "__no_group__";
 
 export type GroupSelectProps = {
+  groupsQuery: ReturnType<typeof useAccountGroups>["groupsQuery"];
   value: string | null;
   onChange: (value: string | null) => void;
   id?: string;
   disabled?: boolean;
 };
 
-export function GroupSelect({ value, onChange, id, disabled = false }: GroupSelectProps) {
+export function GroupSelect({ groupsQuery, value, onChange, id, disabled = false }: GroupSelectProps) {
   const { t } = useTranslation();
-  const { groupsQuery } = useAccountGroups();
   const groups = groupsQuery.data ?? [];
   const loadError = getErrorMessageOrNull(groupsQuery.error);
   const pending = groupsQuery.isPending;

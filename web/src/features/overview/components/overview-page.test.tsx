@@ -119,6 +119,7 @@ describe("OverviewPage", () => {
           createOverview({
             groups: [
               createGroupRow({
+                imagesOnly: true,
                 problemAccounts: [{ id: "acc_p", label: "Paused one", status: "paused", health: "paused",
                   primaryRemainingPercent: 40, primaryResetAt: null, secondaryRemainingPercent: 70, secondaryResetAt: null, action: "resume" }],
                 topKeys: [{ id: "key_t", name: "Top key", spendTodayUsd: 2, spend7dUsd: 9, maxLimitPercent: 50, errorRateLastHour: 0, lastUsedAt: null }],
@@ -132,6 +133,7 @@ describe("OverviewPage", () => {
 
     expect(await screen.findByText("No alerts")).toBeInTheDocument();
     expect(screen.getByText("No keys need attention")).toBeInTheDocument();
+    expect(screen.getByText("Images only")).toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: "Expand Team A" }));
     expect(screen.getByText("Paused one")).toBeInTheDocument();
     expect(screen.getByRole("link", { name: "Top key" })).toHaveAttribute("href", "/keys/key_t");

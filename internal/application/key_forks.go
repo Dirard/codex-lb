@@ -15,7 +15,7 @@ type KeyForkStore interface {
 	GetStoredAPIKey(context.Context, string) (domain.APIKey, error)
 	ListKeyForks(context.Context, string) ([]domain.APIKey, error)
 	SaveAPIKey(context.Context, domain.APIKey, time.Time) error
-	DeleteAPIKey(context.Context, string) error
+	DeleteOwnedFork(context.Context, domain.APIKey, string) error
 }
 
 // KeyForks lets the holder of a key manage forks of it: child keys that never
@@ -42,6 +42,9 @@ func forkNotFound() error {
 
 // authorize admits a real key that is not a fork.
 func authorizeForkParent(parent domain.APIKey) error {
+	if parent.OnlyImages() {
+		return ImagesOnlyError()
+	}
 	if parent.ID == "" || domain.IsInternalKey(parent.ID) || parent.Fork != nil {
 		return forkManagementForbidden()
 	}
@@ -107,8 +110,8 @@ func (s *KeyForks) Update(ctx context.Context, parent domain.APIKey, id string, 
 
 // Delete deletes one of the parent's forks.
 func (s *KeyForks) Delete(ctx context.Context, parent domain.APIKey, id string) error {
-	if _, err := s.Get(ctx, parent, id); err != nil {
+	if err := authorizeForkParent(parent); err != nil {
 		return err
 	}
-	return s.store.DeleteAPIKey(ctx, id)
+	return s.store.DeleteOwnedFork(ctx, parent, id)
 }

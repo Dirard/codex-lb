@@ -84,7 +84,7 @@ func v41Database(t testing.TB, n int) string {
 }
 
 // Migration 42 is DDL plus one state row: on a database of production size
-// it takes milliseconds, leaves every event unfolded and keeps the floor, while
+// it takes milliseconds and leaves every event unfolded, while
 // a schema 41 worker keeps inserting through its own connection.
 func TestUsageRollupMigrationIsAdditiveAndFastBesideAnOlderWriter(t *testing.T) {
 	ctx := context.Background()
@@ -136,7 +136,7 @@ func TestUsageRollupMigrationIsAdditiveAndFastBesideAnOlderWriter(t *testing.T) 
 		t.Fatalf("migration of %d events took %s", events, opened)
 	}
 	t.Logf("migration 41->%d with %d events opened in %s", SchemaVersion(), events, opened)
-	if state := readSchemaFingerprint(t, path); state.version != SchemaVersion() || state.floor != 40 {
+	if state := readSchemaFingerprint(t, path); state.version != SchemaVersion() || state.floor != SchemaFloor() {
 		t.Fatalf("migrated database records %+v", state)
 	}
 	var layout, folded, foldedRows, journal, rollups, total int64

@@ -42,6 +42,7 @@ type xaiStub struct {
 	creates   []videoCreate
 	gets      []string
 	refreshes map[string]int
+	onRefresh func()
 	revoked   []string
 	create    func(account string, index int) (int, string, http.Header)
 	get       func(account, id string) (int, string)
@@ -133,6 +134,9 @@ func (x *xaiStub) serve(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		x.refreshes[account]++
+		if x.onRefresh != nil {
+			x.onRefresh()
+		}
 		count := x.refreshes[account]
 		_, _ = fmt.Fprintf(w, `{"access_token":"access-%s-%d","refresh_token":"refresh-%s-%d","expires_in":21600,"token_type":"Bearer"}`, account, count, account, count)
 		return
@@ -413,6 +417,118 @@ func TestVideoAccessIsDeniedUntilTheKeyIsListed(t *testing.T) {
 	}
 	if w := f.request(http.MethodPost, "/video/v1/generations", videoPinnedBody); w.Code != 401 {
 		t.Fatalf("an inactive listed key: %d", w.Code)
+	}
+}
+
+func TestVideoImagesOnlyAfterAdmission(t *testing.T) {
+	f := newVideoFixture(t, "one")
+	admission := &restrictAtAdmission{t: t, store: f.store}
+	f.service.ConfigureAdmission(admission)
+	w := f.request(http.MethodPost, "/video/v1/generations", videoPinnedBody)
+	if code, _ := errorParam(t, w.Body.Bytes()); w.Code != http.StatusForbidden || code != "images_only" {
+		t.Fatalf("queued generation: %d %s", w.Code, w.Body)
+	}
+	entries, err := f.store.VideoJobEntries(t.Context(), nil, 10)
+	if err != nil || len(entries) != 0 || len(f.stub.createCalls()) != 0 || admission.released != 1 {
+		t.Fatalf("queued generation left a job, a call or a lease: %+v %v", entries, err)
+	}
+}
+
+func TestVideoImagesOnlyStopsRetriesAndRefresh(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		status      int
+		duringToken bool
+	}{
+		{"next account", http.StatusTooManyRequests, false},
+		{"before refresh", http.StatusUnauthorized, false},
+		{"during refresh", http.StatusUnauthorized, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newVideoFixture(t, "one", "two")
+			ctx := t.Context()
+			group := domain.AccountGroup{ID: "art", Name: "Art"}
+			if err := f.store.SaveGroup(ctx, group, time.Now()); err != nil {
+				t.Fatal(err)
+			}
+			key, err := f.store.GetAPIKey(ctx, "wire-key")
+			if err != nil {
+				t.Fatal(err)
+			}
+			key.GroupID = &group.ID
+			if err := f.store.SaveAPIKey(ctx, key, time.Now()); err != nil {
+				t.Fatal(err)
+			}
+			group.ImagesOnly = true
+			restrict := func() {
+				if err := f.store.SaveGroup(ctx, group, time.Now()); err != nil {
+					t.Error(err)
+				}
+			}
+			f.stub.create = func(_ string, index int) (int, string, http.Header) {
+				if index != 0 {
+					return 200, `{"request_id":"unexpected"}`, nil
+				}
+				if !tc.duringToken {
+					restrict()
+				}
+				return tc.status, `{}`, nil
+			}
+			if tc.duringToken {
+				f.stub.onRefresh = restrict
+			}
+			w := f.request(http.MethodPost, "/video/v1/generations", videoPinnedBody)
+			if code, _ := errorParam(t, w.Body.Bytes()); w.Code != http.StatusForbidden || code != "images_only" {
+				t.Fatalf("access changed during generation: %d %s", w.Code, w.Body)
+			}
+			f.stub.mu.Lock()
+			refreshed := len(f.stub.refreshes) > 0
+			f.stub.mu.Unlock()
+			entries, err := f.store.VideoJobEntries(ctx, nil, 10)
+			if err != nil || len(entries) != 1 || entries[0].Status != domain.VideoJobRefused ||
+				len(f.stub.createCalls()) != 1 || refreshed != tc.duringToken {
+				t.Fatalf("unexpected retry or unfinished job: %+v %v, refreshed=%v", entries, err, refreshed)
+			}
+		})
+	}
+}
+
+func TestVideoImagesOnlyStopsUserPollAfterRefresh(t *testing.T) {
+	f := newVideoFixture(t, "one")
+	id := f.createJob(t)
+	f.stub.reject401["one-0"] = true
+	f.stub.onRefresh = func() {
+		key, err := f.store.GetAPIKey(t.Context(), "wire-key")
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		key.ImagesOnly = true
+		if err = f.store.SaveAPIKey(t.Context(), key, time.Now()); err != nil {
+			t.Error(err)
+		}
+	}
+	f.stub.get = func(string, string) (int, string) {
+		t.Error("attempted to poll job after restriction")
+		return 200, `{"status":"pending"}`
+	}
+	w := f.request(http.MethodGet, "/video/v1/generations/"+id, "")
+	if code, _ := errorParam(t, w.Body.Bytes()); w.Code != http.StatusForbidden || code != "images_only" {
+		t.Fatalf("status after restriction: %d %s", w.Code, w.Body)
+	}
+}
+
+func TestVideoImagesOnlyKeepsPendingJobSettlement(t *testing.T) {
+	f := newVideoFixture(t, "one")
+	id := f.createJob(t)
+	restrictWireKey(t, f.store)
+	f.service.ConfigureClock(func() time.Time { return time.Now().Add(time.Minute) })
+	if err := f.service.Sweep(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	job, err := f.store.GetVideoJob(t.Context(), id)
+	if err != nil || job.Status != domain.VideoJobDone || job.CostMicrodollars == nil || *job.CostMicrodollars != 180000 {
+		t.Fatalf("a pending job lost its settlement: %s %v", job.Status, err)
 	}
 }
 

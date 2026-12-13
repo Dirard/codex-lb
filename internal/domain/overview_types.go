@@ -44,7 +44,8 @@ type OverviewAccount struct {
 }
 
 type OverviewGroupRef struct {
-	ID, Name string
+	ID, Name   string
+	ImagesOnly bool
 }
 
 // OverviewKey is one non-deleted, non-internal key with its active limits;
@@ -60,7 +61,9 @@ type OverviewKey struct {
 	CreatedAt  time.Time
 	Limits     []LimitRule
 	// GroupAdmin is the key's own group-administrator flag (R1).
-	GroupAdmin bool
+	GroupAdmin          bool
+	ImagesOnly          bool
+	EffectiveImagesOnly bool
 }
 
 // Status is active, disabled or expired.
@@ -156,6 +159,7 @@ type KeyCounts struct {
 
 type GroupRow struct {
 	ID              *string          `json:"id"`
+	ImagesOnly      bool             `json:"imagesOnly"`
 	Name            string           `json:"name"`
 	Attention       string           `json:"attention"`
 	Accounts        HealthCounts     `json:"accounts"`

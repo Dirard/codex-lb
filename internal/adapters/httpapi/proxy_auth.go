@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"codex-lb/internal/application"
 	"codex-lb/internal/domain"
 )
 
@@ -39,6 +40,12 @@ func (s *Server) keylessClient(r *http.Request) bool {
 }
 
 func authenticateProxyKey(r *http.Request, store ProxyRepository) (domain.APIKey, error) {
+	return application.RequireGeneralKey(resolveProxyKey(r, store))
+}
+
+// resolveProxyKey also accepts restricted keys. Only the dedicated Images
+// handlers use it directly, keeping the decision independent of request data.
+func resolveProxyKey(r *http.Request, store ProxyRepository) (domain.APIKey, error) {
 	usagePath := strings.TrimSuffix(r.URL.Path, "/")
 	if allowed, _ := r.Context().Value(localProxyAccess{}).(bool); allowed && len(r.Header.Values("X-Codex-Lb-Required-Capability")) == 0 && usagePath != "/v1/usage" && usagePath != "/api/codex/usage" {
 		settings, err := store.LoadSettings(r.Context())
@@ -46,6 +53,14 @@ func authenticateProxyKey(r *http.Request, store ProxyRepository) (domain.APIKey
 			return domain.APIKey{}, err
 		}
 		if !settings.APIKeyAuthEnabled {
+			// Keep recognized keys bound to their own ledger. Their scope
+			// may change while waiting. Local tools can still use placeholders.
+			if value := bearerKeyValue(r); value != "" {
+				key, err := findKeyBySecret(r.Context(), store, value)
+				if !errors.Is(err, domain.ErrNotFound) {
+					return activeBearerKey(key, err)
+				}
+			}
 			return store.GetAPIKey(r.Context(), domain.LocalProxyKeyID)
 		}
 	}
@@ -56,15 +71,19 @@ func authenticateProxyKey(r *http.Request, store ProxyRepository) (domain.APIKey
 func authenticateBearerKey(r *http.Request, store interface {
 	FindAPIKeyByHash(context.Context, string) (domain.APIKey, error)
 }) (domain.APIKey, error) {
+	return authenticateKeyValue(r, store, bearerKeyValue(r))
+}
+
+func bearerKeyValue(r *http.Request) string {
 	values := r.Header.Values("Authorization")
 	if len(values) != 1 {
-		return domain.APIKey{}, invalidKey()
+		return ""
 	}
 	parts := strings.Fields(values[0])
 	if len(parts) != 2 || !strings.EqualFold(parts[0], "Bearer") || len(parts[1]) > 4096 {
-		return domain.APIKey{}, invalidKey()
+		return ""
 	}
-	return authenticateKeyValue(r, store, parts[1])
+	return parts[1]
 }
 
 // authenticateKeyValue accepts a credential that hashes to an active,
@@ -75,7 +94,10 @@ func authenticateKeyValue(r *http.Request, store interface {
 	if value == "" || len(value) > 4096 {
 		return domain.APIKey{}, invalidKey()
 	}
-	key, err := findKeyBySecret(r.Context(), store, value)
+	return activeBearerKey(findKeyBySecret(r.Context(), store, value))
+}
+
+func activeBearerKey(key domain.APIKey, err error) (domain.APIKey, error) {
 	if errors.Is(err, domain.ErrNotFound) || err == nil && (!key.IsActive || key.ExpiresAt != nil && !key.ExpiresAt.After(time.Now())) {
 		return domain.APIKey{}, invalidKey()
 	}

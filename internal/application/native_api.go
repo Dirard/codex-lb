@@ -251,10 +251,9 @@ func (s *NativeAPIService) recordNativeDiagnostic(ctx context.Context, options R
 }
 
 func nativeEmbeddingsModel(ctx context.Context, store NativeAPIStore, keyID string, body json.RawMessage) (domain.APIKey, string, error) {
-	now := time.Now()
-	key, err := store.GetAPIKey(ctx, keyID)
-	if err != nil || !key.IsActive || key.ExpiresAt != nil && !key.ExpiresAt.After(now) {
-		return domain.APIKey{}, "", &ProxyError{Code: "invalid_api_key", Status: 401, Message: "Invalid or expired API key"}
+	key, err := RequireGeneralKey(activeProxyKey(ctx, store, keyID, time.Now()))
+	if err != nil {
+		return domain.APIKey{}, "", err
 	}
 	var request struct {
 		Model string          `json:"model"`

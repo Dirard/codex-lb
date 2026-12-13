@@ -264,6 +264,9 @@ func proxyError(err error) (int, string, string) {
 		return status, upstream.Code, providerFailureMessage(upstream.Code)
 	}
 	switch {
+	case errors.Is(err, domain.ErrImagesOnly):
+		denied := application.ImagesOnlyError()
+		return denied.Status, denied.Code, denied.Message
 	case errors.Is(err, domain.ErrLimitReached):
 		return 429, "api_key_limit_exceeded", "This API key's configured limit has been reached"
 	case errors.Is(err, domain.ErrNoAccounts):
@@ -284,6 +287,10 @@ func proxyError(err error) (int, string, string) {
 // providerFailureMessage says in words why the upstream call gave no answer.
 func providerFailureMessage(code string) string {
 	switch code {
+	case "images_only":
+		return application.ImagesOnlyError().Message
+	case "invalid_api_key":
+		return "Invalid or expired API key"
 	case "upstream_timeout":
 		return "The upstream provider did not start answering within the time limit"
 	case "upstream_unavailable":

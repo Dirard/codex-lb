@@ -15,13 +15,14 @@ import (
 type GroupAdminStore interface {
 	GetAPIKey(context.Context, string) (domain.APIKey, error)
 	GetStoredAPIKey(context.Context, string) (domain.APIKey, error)
-	SaveAPIKey(context.Context, domain.APIKey, time.Time) error
+	// All writes recheck the authenticated administrator in their transaction.
+	CreateGroupKey(ctx context.Context, admin, key domain.APIKey, now time.Time) error
 	// SaveGroupKey writes key, changed from prior, only while it is still an
 	// editable key of the group and its settings are still prior's (R10).
-	SaveGroupKey(ctx context.Context, groupID string, prior, key domain.APIKey, now time.Time) error
+	SaveGroupKey(ctx context.Context, admin, prior, key domain.APIKey, now time.Time) error
 	// DeleteGroupKey deletes a key only while it is an editable key of the
 	// group (R10).
-	DeleteGroupKey(ctx context.Context, groupID, id string) error
+	DeleteGroupKey(ctx context.Context, admin domain.APIKey, id string) error
 	GetGroup(context.Context, string) (domain.AccountGroup, error)
 	OverviewEntities(context.Context, time.Time) (domain.OverviewEntities, error)
 	RecentAccountQuotaHistory(context.Context, time.Time, time.Time) ([]domain.AccountQuota, error)
@@ -289,7 +290,7 @@ func (s *GroupAdminService) CreateKey(ctx context.Context, admin domain.APIKey, 
 	if err := change(&key); err != nil {
 		return domain.GroupAdminKey{}, "", err
 	}
-	if err := s.store.SaveAPIKey(ctx, key, now); err != nil {
+	if err := s.store.CreateGroupKey(ctx, admin, key, now); err != nil {
 		return domain.GroupAdminKey{}, "", err
 	}
 	stored, err := s.store.GetStoredAPIKey(ctx, id)
@@ -313,7 +314,7 @@ func (s *GroupAdminService) UpdateKey(ctx context.Context, admin domain.APIKey, 
 	if err := change(&key); err != nil {
 		return domain.GroupAdminKey{}, err
 	}
-	if err := s.store.SaveGroupKey(ctx, groupID, prior, key, s.now().UTC()); err != nil {
+	if err := s.store.SaveGroupKey(ctx, admin, prior, key, s.now().UTC()); err != nil {
 		return domain.GroupAdminKey{}, err
 	}
 	stored, err := s.store.GetStoredAPIKey(ctx, keyID)
@@ -337,7 +338,7 @@ func (s *GroupAdminService) RegenerateKey(ctx context.Context, admin domain.APIK
 	key := prior
 	_, plain, hash, prefix := s.issue()
 	key.KeyHash, key.KeyPrefix = hash, prefix
-	if err := s.store.SaveGroupKey(ctx, groupID, prior, key, s.now().UTC()); err != nil {
+	if err := s.store.SaveGroupKey(ctx, admin, prior, key, s.now().UTC()); err != nil {
 		return domain.GroupAdminKey{}, "", err
 	}
 	stored, err := s.store.GetStoredAPIKey(ctx, keyID)
@@ -357,7 +358,7 @@ func (s *GroupAdminService) DeleteKey(ctx context.Context, admin domain.APIKey, 
 	if _, err := s.editableKey(ctx, groupID, keyID); err != nil {
 		return err
 	}
-	return s.store.DeleteGroupKey(ctx, groupID, keyID)
+	return s.store.DeleteGroupKey(ctx, admin, keyID)
 }
 
 // view is a stored key as its group administrator sees it after a write.

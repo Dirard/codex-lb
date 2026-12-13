@@ -417,8 +417,9 @@ func keyPageProperties(key domain.APIKey, entry domain.OverviewKey, entities dom
 		TrafficClass: key.TrafficClass, ServiceTier: key.EnforcedServiceTier, UsageSections: []string{},
 		AccountAssignmentScopeEnabled: key.AccountAssignmentScopeEnabled, SourceAssignmentScopeEnabled: key.SourceAssignmentScopeEnabled,
 		AssignedAccountCount: len(key.AssignedAccountIDs), AssignedSourceCount: len(key.AssignedSourceIDs),
-		RequestPool: key.RequestPool, Forks: []domain.KeyPageFork{}, GroupAdmin: key.GroupAdmin,
-		LimitOverrides: nonNilRules(key.LimitOverrides)}
+		RequestPool: key.RequestPool, Forks: []domain.KeyPageFork{}, GroupAdmin: key.IsGroupAdmin(),
+		EffectiveImagesOnly: key.OnlyImages(),
+		LimitOverrides:      nonNilRules(key.LimitOverrides)}
 	if key.Fork != nil && admin {
 		props.Parent = &domain.KeyPageKeyRef{ID: key.Fork.ParentID, Name: key.Fork.ParentName}
 	}

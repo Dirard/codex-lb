@@ -273,14 +273,16 @@ func TestGroupKeyWritesRecheckTheKeyInTheTransaction(t *testing.T) {
 		return key
 	}
 
+	adminA := saveGroupAdminActor(t, s, groupA)
+	adminB := saveGroupAdminActor(t, s, groupB)
 	moved := save("moved")
 	if err := s.MoveAPIKeyToGroup(ctx, "moved", &groupB, now); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.SaveGroupKey(ctx, groupA, moved, renamed(moved), now); !errors.Is(err, domain.ErrKeyNotInGroup) {
+	if err := s.SaveGroupKey(ctx, adminA, moved, renamed(moved), now); !errors.Is(err, domain.ErrKeyNotInGroup) {
 		t.Fatalf("stale write after a move: %v", err)
 	}
-	if err := s.DeleteGroupKey(ctx, groupA, "moved"); !errors.Is(err, domain.ErrKeyNotInGroup) {
+	if err := s.DeleteGroupKey(ctx, adminA, "moved"); !errors.Is(err, domain.ErrKeyNotInGroup) {
 		t.Fatalf("delete after a move: %v", err)
 	}
 	if got, err := s.GetStoredAPIKey(ctx, "moved"); err != nil || got.GroupID == nil || *got.GroupID != groupB || got.Name != "moved" {
@@ -293,10 +295,10 @@ func TestGroupKeyWritesRecheckTheKeyInTheTransaction(t *testing.T) {
 	if err := s.SaveAPIKey(ctx, flagged, now); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.SaveGroupKey(ctx, groupA, promoted, renamed(promoted), now); !errors.Is(err, domain.ErrKeyProtected) {
+	if err := s.SaveGroupKey(ctx, adminA, promoted, renamed(promoted), now); !errors.Is(err, domain.ErrKeyProtected) {
 		t.Fatalf("stale write after the flag: %v", err)
 	}
-	if err := s.DeleteGroupKey(ctx, groupA, "promoted"); !errors.Is(err, domain.ErrKeyProtected) {
+	if err := s.DeleteGroupKey(ctx, adminA, "promoted"); !errors.Is(err, domain.ErrKeyProtected) {
 		t.Fatalf("delete after the flag: %v", err)
 	}
 	if got, err := s.GetStoredAPIKey(ctx, "promoted"); err != nil || !got.GroupAdmin || got.Name != "promoted" {
@@ -309,7 +311,7 @@ func TestGroupKeyWritesRecheckTheKeyInTheTransaction(t *testing.T) {
 	if err := s.SaveAPIKey(ctx, fresh, now); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.SaveGroupKey(ctx, groupA, rotated, renamed(rotated), now); !errors.Is(err, ErrConflict) {
+	if err := s.SaveGroupKey(ctx, adminA, rotated, renamed(rotated), now); !errors.Is(err, ErrConflict) {
 		t.Fatalf("stale write after a new secret: %v", err)
 	}
 	if got, err := s.GetStoredAPIKey(ctx, "rotated"); err != nil || got.KeyHash != fresh.KeyHash || got.Name != "rotated" {
@@ -322,16 +324,16 @@ func TestGroupKeyWritesRecheckTheKeyInTheTransaction(t *testing.T) {
 	if err := s.SaveAPIKey(ctx, fork, now); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.DeleteGroupKey(ctx, groupA, "fork"); !errors.Is(err, domain.ErrKeyProtected) {
+	if err := s.DeleteGroupKey(ctx, adminA, "fork"); !errors.Is(err, domain.ErrKeyProtected) {
 		t.Fatalf("delete of a fork: %v", err)
 	}
-	if err := s.DeleteGroupKey(ctx, groupB, "plain"); !errors.Is(err, domain.ErrKeyNotInGroup) {
+	if err := s.DeleteGroupKey(ctx, adminB, "plain"); !errors.Is(err, domain.ErrKeyNotInGroup) {
 		t.Fatalf("delete from another group: %v", err)
 	}
-	if err := s.SaveGroupKey(ctx, groupA, plain, renamed(plain), now); err != nil {
+	if err := s.SaveGroupKey(ctx, adminA, plain, renamed(plain), now); err != nil {
 		t.Fatalf("current write: %v", err)
 	}
-	if err := s.DeleteGroupKey(ctx, groupA, "plain"); err != nil {
+	if err := s.DeleteGroupKey(ctx, adminA, "plain"); err != nil {
 		t.Fatalf("delete: %v", err)
 	}
 	for _, id := range []string{"plain", "fork"} {

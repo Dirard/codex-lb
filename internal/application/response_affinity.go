@@ -48,6 +48,9 @@ func (a *requestAffinity) cas(accountID string, now time.Time) *domain.AffinityC
 // reservationError keeps a failed soft-affinity write distinguishable from a
 // reservation refusal; neither leaves a reservation behind.
 func reservationError(err error) error {
+	if errors.Is(err, domain.ErrImagesOnly) {
+		return ImagesOnlyError()
+	}
 	if errors.Is(err, domain.ErrAffinityPersistence) {
 		return &ProxyError{Code: "affinity_persistence_failed", Status: 503, Message: "Routing affinity could not be persisted; retry the request"}
 	}

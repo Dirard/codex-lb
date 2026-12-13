@@ -14,6 +14,16 @@ import (
 func validateRules(rules []domain.LimitRule) error { return domain.ValidateLimitRules(rules) }
 
 func (s *Store) SaveGroup(ctx context.Context, g domain.AccountGroup, now time.Time) error {
+	return s.saveGroup(ctx, g, now, false, nil)
+}
+
+// UpdateGroup applies a dashboard edit to an existing group. An omitted
+// restriction keeps the value current when the writer acquires the lock.
+func (s *Store) UpdateGroup(ctx context.Context, g domain.AccountGroup, imagesOnly *bool, now time.Time) error {
+	return s.saveGroup(ctx, g, now, true, imagesOnly)
+}
+
+func (s *Store) saveGroup(ctx context.Context, g domain.AccountGroup, now time.Time, updateOnly bool, imagesOnly *bool) error {
 	g.Name = strings.TrimSpace(g.Name)
 	if g.ID == "" || g.Name == "" || len(g.Name) > 128 || now.IsZero() {
 		return fmt.Errorf("group: %w", ErrInvalid)
@@ -41,10 +51,24 @@ func (s *Store) SaveGroup(ctx context.Context, g domain.AccountGroup, now time.T
 				return err
 			}
 		}
-		_, err := tx.ExecContext(ctx, `INSERT INTO account_groups(id,name,created_at) VALUES(?,?,?)
- ON CONFLICT(id) DO UPDATE SET name=excluded.name`, g.ID, g.Name, millis(g.CreatedAt))
-		if err != nil {
-			return fmt.Errorf("save group: %w", err)
+		if updateOnly {
+			result, err := tx.ExecContext(ctx, `UPDATE account_groups SET name=?,images_only=coalesce(?,images_only) WHERE id=?`,
+				g.Name, imagesOnly, g.ID)
+			if err != nil {
+				return fmt.Errorf("update group: %w", err)
+			}
+			if n, err := result.RowsAffected(); err != nil {
+				return err
+			} else if n == 0 {
+				return ErrNotFound
+			}
+		} else {
+			_, err := tx.ExecContext(ctx, `INSERT INTO account_groups(id,name,created_at,images_only) VALUES(?,?,?,?)
+ ON CONFLICT(id) DO UPDATE SET name=excluded.name,images_only=excluded.images_only`,
+				g.ID, g.Name, millis(g.CreatedAt), boolInt(g.ImagesOnly))
+			if err != nil {
+				return fmt.Errorf("save group: %w", err)
+			}
 		}
 		if _, err := tx.ExecContext(ctx, "DELETE FROM account_group_accounts WHERE group_id=?", g.ID); err != nil {
 			return err
@@ -98,9 +122,9 @@ func (s *Store) SaveGroup(ctx context.Context, g domain.AccountGroup, now time.T
 func (s *Store) GetGroup(ctx context.Context, id string) (domain.AccountGroup, error) {
 	g := domain.AccountGroup{ID: id, AccountIDs: []string{}, Limits: []domain.LimitRule{}}
 	var created int64
-	err := s.readDB.QueryRowContext(ctx, `SELECT name,created_at,
+	err := s.readDB.QueryRowContext(ctx, `SELECT name,created_at,images_only,
  (SELECT count(*) FROM api_keys k WHERE `+keysOfGroupCondition+`) FROM account_groups WHERE id=?`, id, id, id).
-		Scan(&g.Name, &created, &g.KeyCount)
+		Scan(&g.Name, &created, &g.ImagesOnly, &g.KeyCount)
 	if errors.Is(err, sql.ErrNoRows) {
 		return g, ErrNotFound
 	}

@@ -14,12 +14,17 @@ import (
 	"codex-lb/internal/domain"
 )
 
+// A key's own setting and its current group's restriction are read together.
+// A fork stores no group and takes the parent's restriction when we read it.
+const keyImagesOnlyColumn = `images_only OR EXISTS(
+ SELECT 1 FROM account_groups g WHERE g.id=api_keys.group_id AND g.images_only=1)`
+
 const keyColumns = `id,name,key_hash,key_prefix,group_id,allowed_models,apply_to_codex_model,
  enforced_model,allowed_reasoning_efforts,enforced_reasoning_effort,enforced_service_tier,
  traffic_class,transport_policy_override,usage_sections,account_assignment_scope_enabled,
  source_assignment_scope_enabled,expires_at,is_active,created_at,last_used_at,
  request_pool_rpm,request_pool_max_wait_seconds,parent_key_id,fork_created_by,fork_updated_by,fork_updated_at,
- ` + groupAdminColumn
+ ` + groupAdminColumn + `,images_only,` + keyImagesOnlyColumn
 
 func encodeList(values []string) (any, error) {
 	if values == nil {
@@ -70,7 +75,8 @@ func scanKey(row scanner) (domain.APIKey, error) {
 		&k.ApplyToCodexModel, &enforcedModel, &efforts, &enforcedEffort, &tier,
 		&k.TrafficClass, &transport, &k.UsageSections, &k.AccountAssignmentScopeEnabled,
 		&k.SourceAssignmentScopeEnabled, &expires, &k.IsActive, &created, &lastUsed,
-		&poolRPM, &poolWait, &parent, &createdBy, &updatedBy, &updatedAt, &k.GroupAdmin)
+		&poolRPM, &poolWait, &parent, &createdBy, &updatedBy, &updatedAt, &k.GroupAdmin,
+		&k.ImagesOnly, &k.EffectiveImagesOnly)
 	if err != nil {
 		return k, err
 	}
@@ -104,6 +110,53 @@ func (s *Store) SaveAPIKey(ctx context.Context, k domain.APIKey, now time.Time) 
 	return s.saveAPIKey(ctx, k, now, nil)
 }
 
+// UpdateAPIKey commits a dashboard edit or rotation only while the access
+// settings read before decoding the request still apply. In particular a
+// rename cannot restore an old secret, group or image restriction.
+func (s *Store) UpdateAPIKey(ctx context.Context, prior, k domain.APIKey, now time.Time) error {
+	if prior.ID != k.ID {
+		return ErrInvalid
+	}
+	return s.saveAPIKey(ctx, k, now, func(ctx context.Context, tx *sql.Tx) error {
+		var matches bool
+		err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM api_keys
+ WHERE id=? AND deleted_at IS NULL AND key_hash=? AND group_id IS ? AND images_only=? AND is_active=?
+ AND `+groupAdminColumn+`=?)`, prior.ID, prior.KeyHash, nullableString(prior.GroupID), boolInt(prior.ImagesOnly),
+			boolInt(prior.IsActive), boolInt(prior.GroupAdmin)).Scan(&matches)
+		if err != nil {
+			return err
+		}
+		if !matches {
+			return ErrConflict
+		}
+		return nil
+	})
+}
+
+// CreateGroupKey checks the actor again after the upload and writer queue,
+// before any new credential can be persisted.
+func (s *Store) CreateGroupKey(ctx context.Context, admin, k domain.APIKey, now time.Time) error {
+	if !admin.IsGroupAdmin() || k.GroupID == nil || *k.GroupID != *admin.GroupID {
+		return domain.ErrGroupAdminRequired
+	}
+	if k.GroupAdmin || k.ImagesOnly || k.Fork != nil {
+		return domain.ErrKeyProtected
+	}
+	return s.saveAPIKey(ctx, k, now, func(ctx context.Context, tx *sql.Tx) error {
+		if err := requireGroupAdminTx(ctx, tx, admin); err != nil {
+			return err
+		}
+		var exists bool
+		if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM api_keys WHERE id=?)", k.ID).Scan(&exists); err != nil {
+			return err
+		}
+		if exists {
+			return ErrConflict
+		}
+		return nil
+	})
+}
+
 // SaveGroupKey is a group administrator's write of an existing key of its
 // group (specs/group-admin-keys.md R10). In the write transaction the key
 // must still be a plain key of groupID, or the write answers
@@ -111,12 +164,21 @@ func (s *Store) SaveAPIKey(ctx context.Context, k domain.APIKey, now time.Time) 
 // still be prior's, the stored copy the change was applied to, or the write
 // answers ErrConflict. A stale copy therefore never undoes a concurrent
 // administrator change such as a move, the group-admin flag or a new secret.
-func (s *Store) SaveGroupKey(ctx context.Context, groupID string, prior, k domain.APIKey, now time.Time) error {
-	if groupID == "" || k.ID == "" || k.ID != prior.ID || k.GroupID == nil || *k.GroupID != groupID {
+func (s *Store) SaveGroupKey(ctx context.Context, admin, prior, k domain.APIKey, now time.Time) error {
+	if !admin.IsGroupAdmin() {
+		return domain.ErrGroupAdminRequired
+	}
+	if k.ID == "" || k.ID != prior.ID || k.GroupID == nil || *k.GroupID != *admin.GroupID {
 		return domain.ErrKeyNotInGroup
 	}
+	if k.GroupAdmin || k.ImagesOnly != prior.ImagesOnly {
+		return domain.ErrKeyProtected
+	}
 	return s.saveAPIKey(ctx, k, now, func(ctx context.Context, tx *sql.Tx) error {
-		current, err := editableGroupKeyTx(ctx, tx, groupID, k.ID)
+		if err := requireGroupAdminTx(ctx, tx, admin); err != nil {
+			return err
+		}
+		current, err := editableGroupKeyTx(ctx, tx, *admin.GroupID, k.ID)
 		if err != nil {
 			return err
 		}
@@ -139,13 +201,19 @@ func (s *Store) SaveGroupKey(ctx context.Context, groupID string, prior, k domai
 // DeleteGroupKey is a group administrator's delete (R9, R10): in one write
 // transaction the key must still be a plain key of groupID; it then goes
 // with its forks, as DeleteAPIKey.
-func (s *Store) DeleteGroupKey(ctx context.Context, groupID, id string) error {
-	if groupID == "" || id == "" || domain.IsInternalKey(id) {
+func (s *Store) DeleteGroupKey(ctx context.Context, admin domain.APIKey, id string) error {
+	if !admin.IsGroupAdmin() {
+		return domain.ErrGroupAdminRequired
+	}
+	if id == "" || domain.IsInternalKey(id) {
 		return domain.ErrKeyNotInGroup
 	}
 	deletedAt := time.Now().UTC().UnixMilli()
 	return s.write(ctx, func(ctx context.Context, tx *sql.Tx) error {
-		if _, err := editableGroupKeyTx(ctx, tx, groupID, id); err != nil {
+		if err := requireGroupAdminTx(ctx, tx, admin); err != nil {
+			return err
+		}
+		if _, err := editableGroupKeyTx(ctx, tx, *admin.GroupID, id); err != nil {
 			return err
 		}
 		_, err := tx.ExecContext(ctx, `UPDATE api_keys SET is_active=0,deleted_at=?
@@ -266,15 +334,26 @@ func (s *Store) saveAPIKey(ctx context.Context, k domain.APIKey, now time.Time, 
 			}
 		}
 		var priorGroup, priorParent sql.NullString
-		err := tx.QueryRowContext(ctx, "SELECT group_id,parent_key_id FROM api_keys WHERE id=? AND deleted_at IS NULL", k.ID).Scan(&priorGroup, &priorParent)
+		var priorImagesOnly, rotating bool
+		err := tx.QueryRowContext(ctx, `SELECT group_id,parent_key_id,images_only,key_hash<>?
+ FROM api_keys WHERE id=? AND deleted_at IS NULL`, k.KeyHash, k.ID).Scan(&priorGroup, &priorParent, &priorImagesOnly, &rotating)
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return err
 		}
 		inserting := errors.Is(err, sql.ErrNoRows)
+		// Neither a rotation nor an owner's fork edit can change the image
+		// restriction, even with a copy read before an administrator's update.
+		ownerEdit := k.Fork != nil && k.Fork.UpdatedBy == domain.KeyActorOwner
+		if (rotating || ownerEdit) && priorImagesOnly != k.ImagesOnly {
+			return ErrConflict
+		}
 		// The own rules stored for the key's unchanged group: a save may keep
 		// them although the group was lowered below them since (R14).
 		var priorOwn []domain.LimitRule
 		sameGroup := !inserting && k.GroupID != nil && priorGroup.Valid && priorGroup.String == *k.GroupID
+		if rotating && !sameGroup && (priorGroup.Valid || k.GroupID != nil) {
+			return ErrConflict
+		}
 		if sameGroup {
 			if priorOwn, err = ownLimits(ctx, tx, k.ID); err != nil {
 				return err
@@ -310,8 +389,8 @@ func (s *Store) saveAPIKey(ctx context.Context, k domain.APIKey, now time.Time, 
  transport_policy_override,usage_sections,account_assignment_scope_enabled,
  source_assignment_scope_enabled,expires_at,is_active,created_at,last_used_at,
  request_pool_rpm,request_pool_max_wait_seconds,parent_key_id,fork_created_by,fork_updated_by,fork_updated_at,
- group_admin_group_id
-) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET
+ group_admin_group_id,images_only
+) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET
  name=excluded.name,key_hash=excluded.key_hash,key_prefix=excluded.key_prefix,group_id=excluded.group_id,
  allowed_models=excluded.allowed_models,apply_to_codex_model=excluded.apply_to_codex_model,
  enforced_model=excluded.enforced_model,allowed_reasoning_efforts=excluded.allowed_reasoning_efforts,
@@ -323,14 +402,14 @@ func (s *Store) saveAPIKey(ctx context.Context, k domain.APIKey, now time.Time, 
  expires_at=excluded.expires_at,is_active=excluded.is_active,last_used_at=excluded.last_used_at,
  request_pool_rpm=excluded.request_pool_rpm,request_pool_max_wait_seconds=excluded.request_pool_max_wait_seconds,
  fork_updated_by=excluded.fork_updated_by,fork_updated_at=excluded.fork_updated_at,
- group_admin_group_id=excluded.group_admin_group_id
+ group_admin_group_id=excluded.group_admin_group_id,images_only=excluded.images_only
  WHERE api_keys.deleted_at IS NULL`, k.ID, k.Name, k.KeyHash, k.KeyPrefix, nullableString(k.GroupID),
 			allowed, boolInt(k.ApplyToCodexModel), nullableString(k.EnforcedModel), efforts,
 			nullableString(k.EnforcedReasoningEffort), nullableString(k.EnforcedServiceTier), k.TrafficClass,
 			nullableString(k.TransportPolicyOverride), k.UsageSections,
 			boolInt(k.AccountAssignmentScopeEnabled), boolInt(k.SourceAssignmentScopeEnabled),
 			optionalMillis(k.ExpiresAt), boolInt(k.IsActive), millis(k.CreatedAt), optionalMillis(k.LastUsedAt),
-			poolRPM, poolWait, parentID, forkCreatedBy, forkUpdatedBy, forkUpdatedAt, groupAdminGroup)
+			poolRPM, poolWait, parentID, forkCreatedBy, forkUpdatedBy, forkUpdatedAt, groupAdminGroup, boolInt(k.ImagesOnly))
 		if err != nil {
 			return err
 		}
@@ -432,20 +511,22 @@ func (s *Store) GetAPIKey(ctx context.Context, id string) (domain.APIKey, error)
 	return domain.InheritFromParent(k, parent), nil
 }
 
-// GetStoredAPIKey returns the key's own settings, as an editor changes them.
+// GetStoredAPIKey returns the key's own settings and reports the effective
+// image restriction separately, including a fork's parent and current group.
 func (s *Store) GetStoredAPIKey(ctx context.Context, id string) (domain.APIKey, error) {
 	k, err := s.storedKey(ctx, id)
 	if err != nil || k.Fork == nil {
 		return k, err
 	}
-	var name string
-	if err := s.readDB.QueryRowContext(ctx, "SELECT name FROM api_keys WHERE id=? AND deleted_at IS NULL", k.Fork.ParentID).Scan(&name); err != nil {
+	var parentImagesOnly bool
+	if err := s.readDB.QueryRowContext(ctx, "SELECT name,"+keyImagesOnlyColumn+" FROM api_keys WHERE id=? AND deleted_at IS NULL",
+		k.Fork.ParentID).Scan(&k.Fork.ParentName, &parentImagesOnly); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return domain.APIKey{}, ErrNotFound
 		}
 		return domain.APIKey{}, err
 	}
-	k.Fork.ParentName = name
+	k.EffectiveImagesOnly = k.ImagesOnly || parentImagesOnly
 	return k, nil
 }
 
@@ -565,7 +646,11 @@ func (s *Store) FindAPIKeyByHash(ctx context.Context, hash string) (domain.APIKe
 	if err != nil {
 		return domain.APIKey{}, err
 	}
-	return s.GetAPIKey(ctx, id)
+	k, err := s.GetAPIKey(ctx, id)
+	if err == nil && k.KeyHash != hash {
+		return domain.APIKey{}, ErrNotFound // rotated between the two reads
+	}
+	return k, err
 }
 
 func (s *Store) ListAPIKeys(ctx context.Context) ([]domain.APIKey, error) {

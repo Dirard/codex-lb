@@ -1,5 +1,6 @@
 import { useMemo, useReducer } from "react";
 import { zodResolver } from "@hookform/resolvers/zod";
+import { skipToken, useQuery } from "@tanstack/react-query";
 import { useForm } from "react-hook-form";
 import { useTranslation } from "react-i18next";
 import { z } from "zod";
@@ -28,7 +29,9 @@ import {
 import { GroupSelect } from "@/features/account-groups/components/group-select";
 import { useAccountGroups } from "@/features/account-groups/hooks/use-account-groups";
 import { useAccounts } from "@/features/accounts/hooks/use-accounts";
+import { getApiKey } from "@/features/api-keys/api";
 import { ExpiryPicker } from "@/features/api-keys/components/expiry-picker";
+import { ImagesOnlySwitch } from "@/features/api-keys/components/image-access";
 import { LimitRulesEditor } from "@/features/api-keys/components/limit-rules-editor";
 import { AccountMultiSelect } from "@/features/api-keys/components/account-multi-select";
 import { ModelMultiSelect } from "@/features/api-keys/components/model-multi-select";
@@ -113,6 +116,8 @@ function hasSelectionChange(initialIds: string[], nextIds: string[]): boolean {
 
 type ApiKeyEditDraft = {
   groupId: string | null;
+  /** Until explicitly changed, follow the server's own setting across refetches. */
+  imagesOnly?: boolean;
   selectedModels: string[];
   selectedAccountIds: string[];
   selectedSourceIds: string[];
@@ -191,6 +196,20 @@ function ApiKeyEditForm({ apiKey, busy, onSubmit, onClose }: ApiKeyEditFormProps
   const selectedGroup = grouped
     ? (groupsQuery.data ?? []).find((group) => group.id === draft.groupId) ?? null
     : null;
+  const imagesOnly = draft.imagesOnly ?? apiKey.imagesOnly;
+  // When the fork has its own restriction, its effective flag alone cannot
+  // tell us whether clearing it will leave the parent's restriction in force.
+  const parentId = apiKey.imagesOnly ? apiKey.fork?.parentId : undefined;
+  const parent = useQuery({
+    queryKey: ["api-keys", "detail", parentId],
+    queryFn: parentId ? () => getApiKey(parentId) : skipToken,
+  });
+  const inherited = Boolean(
+    selectedGroup?.imagesOnly ||
+    (!groupChanged && !apiKey.imagesOnly && apiKey.effectiveImagesOnly) ||
+    (parentId && parent.data?.effectiveImagesOnly),
+  );
+  const effectiveImagesOnly = imagesOnly || inherited;
   // The group's rules cap the key's own limits (R13). In the key's own group a
   // stored rule above a group rule lowered since is capped and can be kept;
   // only a new or raised rule must stay within the group (R14).
@@ -225,6 +244,7 @@ function ApiKeyEditForm({ apiKey, busy, onSubmit, onClose }: ApiKeyEditFormProps
       (apiKey.sourceAssignmentScopeEnabled && draft.selectedSourceIds.length === 0 && draft.clearSourceScope);
     const payload: ApiKeyUpdateRequest = {
       name: values.name,
+      ...(imagesOnly !== apiKey.imagesOnly ? { imagesOnly } : {}),
       allowedModels: draft.selectedModels.length > 0 ? draft.selectedModels : null,
       applyToCodexModel: draft.applyToCodexModel,
       enforcedModel: draft.enforcedModel.trim() ? draft.enforcedModel.trim() : null,
@@ -253,8 +273,8 @@ function ApiKeyEditForm({ apiKey, busy, onSubmit, onClose }: ApiKeyEditFormProps
     if (!isFork && groupChanged) {
       payload.groupId = draft.groupId;
     }
-    // Only a grouped key has the flag and own limits. A group change clears
-    // both on the server unless this request sets them again (R2).
+    // The group admin role and limit overrides belong to a group. A move
+    // clears them unless this request sets them again (R2).
     if (grouped && !isFork && (groupChanged ? draft.groupAdmin : draft.groupAdmin !== apiKey.groupAdmin)) {
       payload.groupAdmin = draft.groupAdmin;
     }
@@ -281,7 +301,7 @@ function ApiKeyEditForm({ apiKey, busy, onSubmit, onClose }: ApiKeyEditFormProps
       <form onSubmit={form.handleSubmit(handleSubmit)}>
         <div className="grid gap-x-6 sm:grid-cols-2">
           {/* Left column — General */}
-          <div className="max-h-[55vh] space-y-3 overflow-y-auto overscroll-contain pl-1 pr-2">
+          <div className="space-y-3 pl-1 pr-2 sm:max-h-[55vh] sm:overflow-y-auto sm:overscroll-contain">
             <h4 className="sticky top-0 bg-background pb-1 text-xs font-semibold uppercase tracking-wider text-muted-foreground">{t("apiKeys.form.general")}</h4>
 
             <FormField
@@ -305,9 +325,21 @@ function ApiKeyEditForm({ apiKey, busy, onSubmit, onClose }: ApiKeyEditFormProps
               </div>
             ) : null}
 
+            <ImagesOnlySwitch
+              scope="key"
+              checked={imagesOnly}
+              inherited={inherited}
+              disabled={busy}
+              onChange={(imagesOnly) => updateDraft({ imagesOnly })}
+            />
+
             <div className="space-y-1">
               <div className="text-sm font-medium">{t("apiKeys.form.allowedModels")}</div>
-              <ModelMultiSelect value={draft.selectedModels} onChange={(selectedModels) => updateDraft({ selectedModels })} />
+              <ModelMultiSelect
+                imagesOnly={effectiveImagesOnly}
+                value={draft.selectedModels}
+                onChange={(selectedModels) => updateDraft({ selectedModels })}
+              />
             </div>
 
             <div className="flex items-center gap-2 rounded-md border p-2 text-sm">
@@ -326,8 +358,9 @@ function ApiKeyEditForm({ apiKey, busy, onSubmit, onClose }: ApiKeyEditFormProps
             <div className="space-y-1">
               <label htmlFor="edit-api-key-group" className="text-sm font-medium">{t("apiKeys.form.group")}</label>
               <GroupSelect
+                groupsQuery={groupsQuery}
                 value={draft.groupId}
-                // The flag and own limits belong to one group: a new selection starts without them.
+                // A move resets the group admin role and limits. Image access stays with the key.
                 onChange={(groupId) => updateDraft({ groupId, groupAdmin: false, limitOverrides: [] })}
                 id="edit-api-key-group"
               />
@@ -339,11 +372,14 @@ function ApiKeyEditForm({ apiKey, busy, onSubmit, onClose }: ApiKeyEditFormProps
                   <label htmlFor="edit-api-key-group-admin" className="text-sm font-medium">
                     {t("apiKeys.groupAdmin.switch")}
                   </label>
-                  <p className="text-xs text-muted-foreground">{t("apiKeys.groupAdmin.hint")}</p>
+                  <p className="text-xs text-muted-foreground">
+                    {t(effectiveImagesOnly ? "imageAccess.adminPaused" : "apiKeys.groupAdmin.hint")}
+                  </p>
                 </div>
                 <Switch
                   id="edit-api-key-group-admin"
                   checked={draft.groupAdmin}
+                  disabled={effectiveImagesOnly && !draft.groupAdmin}
                   onCheckedChange={(groupAdmin) => updateDraft({ groupAdmin })}
                 />
               </div>
@@ -534,7 +570,7 @@ function ApiKeyEditForm({ apiKey, busy, onSubmit, onClose }: ApiKeyEditFormProps
           </div>
 
           {/* Right column — Limits */}
-          <div className="max-h-[55vh] space-y-3 overflow-y-auto overscroll-contain pl-1 pr-2 max-sm:mt-3 max-sm:border-t max-sm:pt-3">
+          <div className="space-y-3 pl-1 pr-2 max-sm:mt-3 max-sm:border-t max-sm:pt-3 sm:max-h-[55vh] sm:overflow-y-auto sm:overscroll-contain">
             <h4 className="sticky top-0 bg-background pb-1 text-xs font-semibold uppercase tracking-wider text-muted-foreground">{t("apiKeys.form.limits")}</h4>
             {grouped ? (
               // A fork's limits are bound to its parent; it has no own limits.
@@ -634,7 +670,7 @@ export function ApiKeyEditDialog({ open, busy, apiKey, onOpenChange, onSubmit }:
   const { t } = useTranslation();
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="sm:max-w-3xl">
+      <DialogContent className="max-h-[calc(100dvh-2rem)] overflow-y-auto sm:max-w-3xl">
         <DialogHeader>
           <DialogTitle>{t("apiKeys.editDialog.title")}</DialogTitle>
           <DialogDescription>{t("apiKeys.editDialog.description")}</DialogDescription>

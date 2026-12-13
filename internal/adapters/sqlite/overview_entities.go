@@ -159,14 +159,14 @@ func listAccountHealth(ctx context.Context, tx *sql.Tx) ([]domain.OverviewAccoun
 }
 
 func listGroupRefs(ctx context.Context, tx *sql.Tx) ([]domain.OverviewGroupRef, error) {
-	rows, err := tx.QueryContext(ctx, `SELECT id,name FROM account_groups ORDER BY name,id`)
+	rows, err := tx.QueryContext(ctx, `SELECT id,name,images_only FROM account_groups ORDER BY name,id`)
 	if err != nil {
 		return nil, err
 	}
 	var groups []domain.OverviewGroupRef
 	for rows.Next() {
 		var group domain.OverviewGroupRef
-		if err := rows.Scan(&group.ID, &group.Name); err != nil {
+		if err := rows.Scan(&group.ID, &group.Name, &group.ImagesOnly); err != nil {
 			rows.Close()
 			return nil, err
 		}
@@ -175,14 +175,18 @@ func listGroupRefs(ctx context.Context, tx *sql.Tx) ([]domain.OverviewGroupRef, 
 	return groups, closeRows(rows)
 }
 
+// The list projections join the key k, its parent p and effective group g.
+const effectiveImagesOnlyColumn = `(k.images_only OR coalesce(p.images_only,0) OR coalesce(g.images_only,0))`
+
 // listKeyRows reads the non-deleted, non-internal keys and their active
 // limits in two statements.
 func listKeyRows(ctx context.Context, tx *sql.Tx, now time.Time) ([]domain.OverviewKey, error) {
 	// A fork serves only while its parent does, until the earlier expiry.
 	// A fork belongs to its parent's group.
 	rows, err := tx.QueryContext(ctx, `SELECT k.id,k.name,k.key_prefix,`+effectiveGroupColumn+`,`+servingStateColumns+`,k.last_used_at,k.created_at,k.parent_key_id,
- coalesce(k.group_admin_group_id=k.group_id,0)
+ coalesce(k.group_admin_group_id=k.group_id,0),k.images_only,`+effectiveImagesOnlyColumn+`
  FROM api_keys k LEFT JOIN api_keys p ON p.id=k.parent_key_id AND p.deleted_at IS NULL
+ LEFT JOIN account_groups g ON g.id=`+effectiveGroupColumn+`
  WHERE k.deleted_at IS NULL AND k.id NOT IN (?,?) ORDER BY k.created_at,k.id`, domain.LocalProxyKeyID, domain.WarmupKeyID)
 	if err != nil {
 		return nil, err
@@ -194,7 +198,8 @@ func listKeyRows(ctx context.Context, tx *sql.Tx, now time.Time) ([]domain.Overv
 		var group, parent sql.NullString
 		var expires, lastUsed sql.NullInt64
 		var created int64
-		if err := rows.Scan(&key.ID, &key.Name, &key.Prefix, &group, &key.IsActive, &expires, &lastUsed, &created, &parent, &key.GroupAdmin); err != nil {
+		if err := rows.Scan(&key.ID, &key.Name, &key.Prefix, &group, &key.IsActive, &expires, &lastUsed, &created, &parent,
+			&key.GroupAdmin, &key.ImagesOnly, &key.EffectiveImagesOnly); err != nil {
 			rows.Close()
 			return nil, err
 		}

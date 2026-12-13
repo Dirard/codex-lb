@@ -11,6 +11,7 @@ export function invalidateEntityViews(queryClient: QueryClient): Promise<unknown
     queryClient.invalidateQueries({ queryKey: ["overview"] }),
     queryClient.invalidateQueries({ queryKey: ["shell", "status"] }),
     queryClient.invalidateQueries({ queryKey: ["groups", "summary"] }),
+    queryClient.invalidateQueries({ queryKey: ["images"] }),
     // The keys list shows each key's group and limits.
     queryClient.invalidateQueries({ queryKey: ["keys"] }),
   ]);

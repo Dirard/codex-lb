@@ -190,6 +190,9 @@ func (s *VideoService) Generate(ctx context.Context, keyID string, body json.Raw
 		if errors.Is(err, domain.ErrNoAccounts) {
 			return VideoJobView{}, s.noVideoAccount(ctx, len(excluded) != 0)
 		}
+		if errors.Is(err, domain.ErrNotFound) {
+			return VideoJobView{}, videoAccessDenied()
+		}
 		if err != nil {
 			return VideoJobView{}, err
 		}
@@ -221,18 +224,29 @@ func (s *VideoService) noVideoAccount(ctx context.Context, refused bool) error {
 // dispatchVideo runs one attempt. retry means this account refused before
 // execution and the request may try another one.
 func (s *VideoService) dispatchVideo(ctx context.Context, job domain.VideoJob, generation VideoGeneration) (VideoJobView, bool, error) {
-	token, version, err := s.accessToken(ctx, job.AccountID, -1)
-	if err != nil {
-		// Nothing was sent, so this account can simply be skipped.
-		return VideoJobView{}, true, s.finishAttempt(ctx, job.ID, domain.VideoJobRefused, "video_token_unavailable", domain.VideoUpstreamAnswer{})
-	}
-	response, err := s.upstream.CreateVideo(ctx, token, generation.Body)
-	if err == nil && response.Status == videoStatusUnauthorized {
-		token, _, err = s.accessToken(ctx, job.AccountID, version)
-		if err != nil {
+	var response VideoUpstreamResponse
+	var err error
+	usedVersion := int64(-1)
+	for attempt := 0; attempt < 2; attempt++ {
+		if attempt != 0 {
+			// A 401 permits one refresh, provided the key still allows it.
+			if err := s.checkVideoDispatch(ctx, job); err != nil {
+				return VideoJobView{}, false, err
+			}
+		}
+		token, version, tokenErr := s.accessToken(ctx, job.AccountID, usedVersion)
+		if tokenErr != nil {
 			return VideoJobView{}, true, s.finishAttempt(ctx, job.ID, domain.VideoJobRefused, "video_token_unavailable", domain.VideoUpstreamAnswer{})
 		}
+		// Obtaining the token may have waited on a shared refresh.
+		if err := s.checkVideoDispatch(ctx, job); err != nil {
+			return VideoJobView{}, false, err
+		}
 		response, err = s.upstream.CreateVideo(ctx, token, generation.Body)
+		if err != nil || response.Status != videoStatusUnauthorized {
+			break
+		}
+		usedVersion = version
 	}
 	if err != nil {
 		return VideoJobView{}, false, s.videoMayHaveExecuted(ctx, job.ID, err, videoNoAnswer(err, s.now().UTC()))
@@ -284,6 +298,17 @@ func (s *VideoService) dispatchVideo(ctx context.Context, job domain.VideoJob, g
 	default:
 		return VideoJobView{}, false, s.videoMayHaveExecuted(ctx, job.ID, errors.New("upstream server error"), answer)
 	}
+}
+
+// A local refusal ends the dispatching row without creating a billable job.
+func (s *VideoService) checkVideoDispatch(ctx context.Context, job domain.VideoJob) error {
+	if err := s.KeyAllowed(ctx, job.APIKeyID); err != nil {
+		if finishErr := s.finishAttempt(ctx, job.ID, domain.VideoJobRefused, "video_access_denied", domain.VideoUpstreamAnswer{}); finishErr != nil {
+			return finishErr
+		}
+		return err
+	}
+	return nil
 }
 
 func (s *VideoService) finishAttempt(ctx context.Context, id string, status domain.VideoJobStatus, code string, answer domain.VideoUpstreamAnswer) error {

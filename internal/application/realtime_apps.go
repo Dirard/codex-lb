@@ -98,6 +98,9 @@ func (s *CodexOperations) IssueRealtimeClientSecret(ctx context.Context, keyID s
 	now := s.now().UTC()
 	secret := domain.RealtimeClientSecret{Hash: realtimeSecretHash(value), APIKeyID: key.ID, SessionEncrypted: encrypted, ExpiresAt: now.Add(ttl), CreatedAt: now}
 	if err := secrets.SaveRealtimeClientSecret(ctx, secret); err != nil {
+		if errors.Is(err, domain.ErrNotFound) {
+			return CodexOperationResult{}, invalidRealtimeCredential()
+		}
 		return CodexOperationResult{}, err
 	}
 	answer, _ := json.Marshal(struct {

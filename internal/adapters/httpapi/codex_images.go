@@ -36,7 +36,7 @@ func (h *CodexOperationsHandler) registerImageRoutes(mux *http.ServeMux) {
 }
 
 func (h *CodexOperationsHandler) images(w http.ResponseWriter, r *http.Request, edit bool) {
-	key, err := h.authenticate(r)
+	key, err := resolveProxyKey(r, h.store)
 	if err != nil {
 		writeProxyError(w, err)
 		return

@@ -24,8 +24,10 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { GroupSelect } from "@/features/account-groups/components/group-select";
+import { useAccountGroups } from "@/features/account-groups/hooks/use-account-groups";
 import { AccountMultiSelect } from "@/features/api-keys/components/account-multi-select";
 import { ExpiryPicker } from "@/features/api-keys/components/expiry-picker";
+import { ImagesOnlySwitch } from "@/features/api-keys/components/image-access";
 import { LimitRulesEditor } from "@/features/api-keys/components/limit-rules-editor";
 import { ModelMultiSelect } from "@/features/api-keys/components/model-multi-select";
 import { ReasoningEffortsMultiSelect } from "@/features/api-keys/components/reasoning-efforts-multi-select";
@@ -61,18 +63,19 @@ type FormValues = {
 export type ApiKeyCreateDialogProps = {
   open: boolean;
   busy: boolean;
+  defaultImagesOnly?: boolean;
+  defaultGroupId?: string | null;
   onOpenChange: (open: boolean) => void;
   onSubmit: (payload: ApiKeyCreateRequest) => Promise<void>;
 };
 
-type ApiKeyCreateFormProps = {
-  busy: boolean;
+type ApiKeyCreateFormProps = Omit<ApiKeyCreateDialogProps, "open" | "onOpenChange"> & {
   onClose: () => void;
-  onSubmit: (payload: ApiKeyCreateRequest) => Promise<void>;
 };
 
 type ApiKeyCreateDraft = {
   groupId: string | null;
+  imagesOnly: boolean;
   selectedModels: string[];
   selectedAccountIds: string[];
   selectedSourceIds: string[];
@@ -89,8 +92,7 @@ type ApiKeyCreateDraft = {
   requestPool: RequestPoolDraft;
 };
 
-const initialApiKeyCreateDraft: ApiKeyCreateDraft = {
-  groupId: null,
+const initialApiKeyCreateDraft = {
   selectedModels: [],
   selectedAccountIds: [],
   selectedSourceIds: [],
@@ -105,7 +107,7 @@ const initialApiKeyCreateDraft: ApiKeyCreateDraft = {
   transportPolicyOverride: null,
   applyToCodexModel: false,
   requestPool: requestPoolDraft(null),
-};
+} satisfies Omit<ApiKeyCreateDraft, "groupId" | "imagesOnly">;
 
 function apiKeyCreateDraftReducer(
   state: ApiKeyCreateDraft,
@@ -114,8 +116,15 @@ function apiKeyCreateDraftReducer(
   return { ...state, ...patch };
 }
 
-function ApiKeyCreateForm({ busy, onClose, onSubmit }: ApiKeyCreateFormProps) {
+function ApiKeyCreateForm({
+  busy,
+  defaultImagesOnly = false,
+  defaultGroupId = null,
+  onClose,
+  onSubmit,
+}: ApiKeyCreateFormProps) {
   const { t } = useTranslation();
+  const { groupsQuery } = useAccountGroups();
   const formSchema = z.object({
     name: z.string().min(1, t("apiKeys.validation.nameRequired")),
   });
@@ -124,7 +133,13 @@ function ApiKeyCreateForm({ busy, onClose, onSubmit }: ApiKeyCreateFormProps) {
     defaultValues: { name: "" },
   });
 
-  const [draft, updateDraft] = useReducer(apiKeyCreateDraftReducer, initialApiKeyCreateDraft);
+  const [draft, updateDraft] = useReducer(apiKeyCreateDraftReducer, {
+    ...initialApiKeyCreateDraft,
+    imagesOnly: defaultImagesOnly,
+    groupId: defaultGroupId,
+  });
+  const inherited = groupsQuery.data?.find((group) => group.id === draft.groupId)?.imagesOnly ?? false;
+  const effectiveImagesOnly = draft.imagesOnly || inherited;
 
   const handleSubmit = async (values: FormValues) => {
     const requestPool = parseRequestPool(draft.requestPool);
@@ -135,25 +150,24 @@ function ApiKeyCreateForm({ busy, onClose, onSubmit }: ApiKeyCreateFormProps) {
     const validLimits = draft.limitRules.filter((rule) => rule.maxValue > 0);
     const payload: ApiKeyCreateRequest = {
       name: values.name,
+      ...(draft.imagesOnly ? { imagesOnly: true } : {}),
       allowedModels: draft.selectedModels.length > 0 ? draft.selectedModels : undefined,
-      applyToCodexModel: draft.applyToCodexModel,
       ...(grouped ? { groupId: draft.groupId } : {}),
       ...(!grouped && draft.selectedAccountIds.length > 0
         ? { assignedAccountIds: draft.selectedAccountIds }
         : {}),
-      ...(draft.selectedSourceIds.length > 0 ? { assignedSourceIds: draft.selectedSourceIds } : {}),
       usageSections: draft.usageSections,
-      enforcedModel: draft.enforcedModel.trim() ? draft.enforcedModel.trim() : null,
-      enforcedReasoningEffort:
-        draft.enforcedReasoningEffort === "none"
-          ? null
-          : draft.enforcedReasoningEffort as ReasoningEffortType,
-      ...(draft.selectedReasoningEfforts.length > 0
-        ? { allowedReasoningEfforts: draft.selectedReasoningEfforts }
-        : {}),
-      enforcedServiceTier: draft.enforcedServiceTier === "none" ? null : draft.enforcedServiceTier as ServiceTierType,
-      trafficClass: draft.trafficClass,
-      transportPolicyOverride: draft.transportPolicyOverride,
+      ...(!effectiveImagesOnly ? {
+        ...(draft.selectedSourceIds.length > 0 ? { assignedSourceIds: draft.selectedSourceIds } : {}),
+        applyToCodexModel: draft.applyToCodexModel,
+        enforcedModel: draft.enforcedModel.trim() || null,
+        enforcedReasoningEffort:
+          draft.enforcedReasoningEffort === "none" ? null : draft.enforcedReasoningEffort as ReasoningEffortType,
+        ...(draft.selectedReasoningEfforts.length > 0 ? { allowedReasoningEfforts: draft.selectedReasoningEfforts } : {}),
+        enforcedServiceTier: draft.enforcedServiceTier === "none" ? null : draft.enforcedServiceTier as ServiceTierType,
+        trafficClass: draft.trafficClass,
+        transportPolicyOverride: draft.transportPolicyOverride,
+      } : {}),
       expiresAt: draft.expiresAt?.toISOString(),
       ...(!grouped && validLimits.length > 0 ? { limits: validLimits } : {}),
       ...(requestPool ? { requestPool } : {}),
@@ -194,27 +208,29 @@ function ApiKeyCreateForm({ busy, onClose, onSubmit }: ApiKeyCreateFormProps) {
             />
 
             <div className="space-y-1">
-              <p className="text-sm font-medium">{t("apiKeys.form.allowedModels")}</p>
-              <ModelMultiSelect value={draft.selectedModels} onChange={(selectedModels) => updateDraft({ selectedModels })} />
-            </div>
-
-            <div className="flex items-center gap-2 rounded-md border p-2 text-sm">
-              <Checkbox
-                id="create-api-key-apply-to-codex-model"
-                checked={draft.applyToCodexModel}
-                onCheckedChange={(checked) => updateDraft({ applyToCodexModel: checked === true })}
-              />
-              <label htmlFor="create-api-key-apply-to-codex-model" className="cursor-pointer">
-                {t("apiKeys.form.applyToCodexModel")}
-              </label>
-            </div>
-
-            <div className="space-y-1">
               <label htmlFor="create-api-key-group" className="text-sm font-medium">{t("apiKeys.form.group")}</label>
               <GroupSelect
+                groupsQuery={groupsQuery}
                 value={draft.groupId}
                 onChange={(groupId) => updateDraft({ groupId })}
                 id="create-api-key-group"
+              />
+            </div>
+
+            <ImagesOnlySwitch
+              scope="key"
+              checked={draft.imagesOnly}
+              inherited={inherited}
+              disabled={busy}
+              onChange={(imagesOnly) => updateDraft({ imagesOnly })}
+            />
+
+            <div className="space-y-1">
+              <p className="text-sm font-medium">{t("apiKeys.form.allowedModels")}</p>
+              <ModelMultiSelect
+                imagesOnly={effectiveImagesOnly}
+                value={draft.selectedModels}
+                onChange={(selectedModels) => updateDraft({ selectedModels })}
               />
             </div>
 
@@ -230,114 +246,129 @@ function ApiKeyCreateForm({ busy, onClose, onSubmit }: ApiKeyCreateFormProps) {
             </div>
 
             <div className="space-y-1">
-              <p className="text-sm font-medium">{t("apiKeys.form.assignedModelSources")}</p>
-              <ModelSourceMultiSelect
-                value={draft.selectedSourceIds}
-                onChange={(selectedSourceIds) => updateDraft({ selectedSourceIds })}
-              />
-            </div>
-
-            <div className="space-y-1">
               <label className="text-sm font-medium">{t("apiKeys.form.usageSections")}</label>
               <UsageSectionsMultiSelect value={draft.usageSections} onChange={(usageSections) => updateDraft({ usageSections })} />
             </div>
 
-            <div className="space-y-1">
-              <label htmlFor="create-api-key-enforced-model" className="text-sm font-medium">{t("apiKeys.form.enforcedModel")}</label>
-              <Input
-                id="create-api-key-enforced-model"
-                value={draft.enforcedModel}
-                onChange={(e) => updateDraft({ enforcedModel: e.target.value })}
-                placeholder="e.g. gpt-5.3-codex"
-                autoComplete="off"
-              />
-            </div>
+            {!effectiveImagesOnly ? (
+              <>
+                <div className="flex items-center gap-2 rounded-md border p-2 text-sm">
+                  <Checkbox
+                    id="create-api-key-apply-to-codex-model"
+                    checked={draft.applyToCodexModel}
+                    onCheckedChange={(checked) => updateDraft({ applyToCodexModel: checked === true })}
+                  />
+                  <label htmlFor="create-api-key-apply-to-codex-model" className="cursor-pointer">
+                    {t("apiKeys.form.applyToCodexModel")}
+                  </label>
+                </div>
 
-            <div className="space-y-1">
-              <label htmlFor="create-api-key-enforced-reasoning" className="text-sm font-medium">{t("apiKeys.form.enforcedReasoning")}</label>
-              <Select
-                value={draft.enforcedReasoningEffort}
-                disabled={draft.selectedReasoningEfforts.length > 0}
-                onValueChange={(enforcedReasoningEffort) => updateDraft({ enforcedReasoningEffort, selectedReasoningEfforts: [] })}
-              >
-                <SelectTrigger id="create-api-key-enforced-reasoning">
-                  <SelectValue placeholder={t("common.options.none")} />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="none">{t("common.options.none")}</SelectItem>
-                  {REASONING_EFFORTS.map((effort) => (
-                    <SelectItem key={effort} value={effort}>{t(`common.reasoning.${effort}`)}</SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-            </div>
+                <div className="space-y-1">
+                  <p className="text-sm font-medium">{t("apiKeys.form.assignedModelSources")}</p>
+                  <ModelSourceMultiSelect
+                    value={draft.selectedSourceIds}
+                    onChange={(selectedSourceIds) => updateDraft({ selectedSourceIds })}
+                  />
+                </div>
 
-            <div className="space-y-1">
-              <p className="text-sm font-medium">{t("apiKeys.form.allowedReasoningEfforts")}</p>
-              <ReasoningEffortsMultiSelect
-                value={draft.selectedReasoningEfforts}
-                disabled={draft.enforcedReasoningEffort !== "none"}
-                onChange={(selectedReasoningEfforts) => updateDraft({
-                  selectedReasoningEfforts,
-                  enforcedReasoningEffort: selectedReasoningEfforts.length > 0 ? "none" : draft.enforcedReasoningEffort,
-                })}
-              />
-            </div>
+                <div className="space-y-1">
+                  <label htmlFor="create-api-key-enforced-model" className="text-sm font-medium">{t("apiKeys.form.enforcedModel")}</label>
+                  <Input
+                    id="create-api-key-enforced-model"
+                    value={draft.enforcedModel}
+                    onChange={(e) => updateDraft({ enforcedModel: e.target.value })}
+                    placeholder="e.g. gpt-5.3-codex"
+                    autoComplete="off"
+                  />
+                </div>
 
-            <div className="space-y-1">
-              <label htmlFor="create-api-key-enforced-service-tier" className="text-sm font-medium">{t("apiKeys.form.enforcedServiceTier")}</label>
-              <Select value={draft.enforcedServiceTier} onValueChange={(enforcedServiceTier) => updateDraft({ enforcedServiceTier })}>
-                <SelectTrigger id="create-api-key-enforced-service-tier">
-                  <SelectValue placeholder={t("common.options.none")} />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="none">{t("common.options.none")}</SelectItem>
-                  <SelectItem value="auto">{t("common.serviceTier.auto")}</SelectItem>
-                  <SelectItem value="default">{t("common.serviceTier.default")}</SelectItem>
-                  <SelectItem value="priority">{t("common.serviceTier.priority")}</SelectItem>
-                  <SelectItem value="flex">{t("common.serviceTier.flex")}</SelectItem>
-                  <SelectItem value="ultrafast">{t("common.serviceTier.ultrafast")}</SelectItem>
-                </SelectContent>
-              </Select>
-            </div>
+                <div className="space-y-1">
+                  <label htmlFor="create-api-key-enforced-reasoning" className="text-sm font-medium">{t("apiKeys.form.enforcedReasoning")}</label>
+                  <Select
+                    value={draft.enforcedReasoningEffort}
+                    disabled={draft.selectedReasoningEfforts.length > 0}
+                    onValueChange={(enforcedReasoningEffort) => updateDraft({ enforcedReasoningEffort, selectedReasoningEfforts: [] })}
+                  >
+                    <SelectTrigger id="create-api-key-enforced-reasoning">
+                      <SelectValue placeholder={t("common.options.none")} />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="none">{t("common.options.none")}</SelectItem>
+                      {REASONING_EFFORTS.map((effort) => (
+                        <SelectItem key={effort} value={effort}>{t(`common.reasoning.${effort}`)}</SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                </div>
 
-            <div className="space-y-1">
-              <FormLabel htmlFor="create-api-key-traffic-class">{t("apiKeys.form.trafficClass")}</FormLabel>
-              <Select value={draft.trafficClass} onValueChange={(value) => updateDraft({ trafficClass: value as TrafficClass })}>
-                <SelectTrigger id="create-api-key-traffic-class">
-                  <SelectValue placeholder={t("common.traffic.foreground")} />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="foreground">{t("common.traffic.foreground")}</SelectItem>
-                  <SelectItem value="opportunistic">{t("common.traffic.opportunistic")}</SelectItem>
-                </SelectContent>
-              </Select>
-            </div>
+                <div className="space-y-1">
+                  <p className="text-sm font-medium">{t("apiKeys.form.allowedReasoningEfforts")}</p>
+                  <ReasoningEffortsMultiSelect
+                    value={draft.selectedReasoningEfforts}
+                    disabled={draft.enforcedReasoningEffort !== "none"}
+                    onChange={(selectedReasoningEfforts) => updateDraft({
+                      selectedReasoningEfforts,
+                      enforcedReasoningEffort: selectedReasoningEfforts.length > 0 ? "none" : draft.enforcedReasoningEffort,
+                    })}
+                  />
+                </div>
 
-            <div className="space-y-1">
-              <FormLabel htmlFor="create-api-key-transport-policy">{t("apiKeys.form.httpClientRouting")}</FormLabel>
-              <Select
-                value={draft.transportPolicyOverride ?? TRANSPORT_POLICY_FOLLOW_GLOBAL}
-                onValueChange={(value) =>
-                  updateDraft({
-                    transportPolicyOverride:
-                      value === TRANSPORT_POLICY_FOLLOW_GLOBAL ? null : value as TransportPolicyOverride,
-                  })
-                }
-              >
-                <SelectTrigger id="create-api-key-transport-policy">
-                  <SelectValue placeholder={t("apiKeys.transport.followGlobal")} />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value={TRANSPORT_POLICY_FOLLOW_GLOBAL}>{t("apiKeys.transport.followGlobal")}</SelectItem>
-                  {Object.entries(TRANSPORT_POLICY_LABELS).map(([value, label]) => (
-                    <SelectItem key={value} value={value}>
-                      {t(label)}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-            </div>
+                <div className="space-y-1">
+                  <label htmlFor="create-api-key-enforced-service-tier" className="text-sm font-medium">{t("apiKeys.form.enforcedServiceTier")}</label>
+                  <Select value={draft.enforcedServiceTier} onValueChange={(enforcedServiceTier) => updateDraft({ enforcedServiceTier })}>
+                    <SelectTrigger id="create-api-key-enforced-service-tier">
+                      <SelectValue placeholder={t("common.options.none")} />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="none">{t("common.options.none")}</SelectItem>
+                      <SelectItem value="auto">{t("common.serviceTier.auto")}</SelectItem>
+                      <SelectItem value="default">{t("common.serviceTier.default")}</SelectItem>
+                      <SelectItem value="priority">{t("common.serviceTier.priority")}</SelectItem>
+                      <SelectItem value="flex">{t("common.serviceTier.flex")}</SelectItem>
+                      <SelectItem value="ultrafast">{t("common.serviceTier.ultrafast")}</SelectItem>
+                    </SelectContent>
+                  </Select>
+                </div>
+
+                <div className="space-y-1">
+                  <FormLabel htmlFor="create-api-key-traffic-class">{t("apiKeys.form.trafficClass")}</FormLabel>
+                  <Select value={draft.trafficClass} onValueChange={(value) => updateDraft({ trafficClass: value as TrafficClass })}>
+                    <SelectTrigger id="create-api-key-traffic-class">
+                      <SelectValue placeholder={t("common.traffic.foreground")} />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="foreground">{t("common.traffic.foreground")}</SelectItem>
+                      <SelectItem value="opportunistic">{t("common.traffic.opportunistic")}</SelectItem>
+                    </SelectContent>
+                  </Select>
+                </div>
+
+                <div className="space-y-1">
+                  <FormLabel htmlFor="create-api-key-transport-policy">{t("apiKeys.form.httpClientRouting")}</FormLabel>
+                  <Select
+                    value={draft.transportPolicyOverride ?? TRANSPORT_POLICY_FOLLOW_GLOBAL}
+                    onValueChange={(value) =>
+                      updateDraft({
+                        transportPolicyOverride:
+                          value === TRANSPORT_POLICY_FOLLOW_GLOBAL ? null : value as TransportPolicyOverride,
+                      })
+                    }
+                  >
+                    <SelectTrigger id="create-api-key-transport-policy">
+                      <SelectValue placeholder={t("apiKeys.transport.followGlobal")} />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value={TRANSPORT_POLICY_FOLLOW_GLOBAL}>{t("apiKeys.transport.followGlobal")}</SelectItem>
+                      {Object.entries(TRANSPORT_POLICY_LABELS).map(([value, label]) => (
+                        <SelectItem key={value} value={value}>
+                          {t(label)}
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                </div>
+              </>
+            ) : null}
 
             <div className="space-y-1">
               <p className="text-sm font-medium">{t("apiKeys.form.expiry")}</p>
@@ -374,7 +405,7 @@ function ApiKeyCreateForm({ busy, onClose, onSubmit }: ApiKeyCreateFormProps) {
   );
 }
 
-export function ApiKeyCreateDialog({ open, busy, onOpenChange, onSubmit }: ApiKeyCreateDialogProps) {
+export function ApiKeyCreateDialog({ open, onOpenChange, ...formProps }: ApiKeyCreateDialogProps) {
   const { t } = useTranslation();
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
@@ -384,7 +415,7 @@ export function ApiKeyCreateDialog({ open, busy, onOpenChange, onSubmit }: ApiKe
             <DialogTitle>{t("apiKeys.createDialog.title")}</DialogTitle>
             <DialogDescription>{t("apiKeys.createDialog.description")}</DialogDescription>
           </DialogHeader>
-          <ApiKeyCreateForm busy={busy} onClose={() => onOpenChange(false)} onSubmit={onSubmit} />
+          <ApiKeyCreateForm {...formProps} onClose={() => onOpenChange(false)} />
         </DialogContent>
       ) : null}
     </Dialog>

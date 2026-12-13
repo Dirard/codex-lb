@@ -4,6 +4,7 @@ import { useTranslation } from "react-i18next";
 import { Link } from "react-router-dom";
 
 import { Badge } from "@/components/ui/badge";
+import { ImagesOnlyBadge } from "@/features/api-keys/components/image-access";
 import { HealthBar } from "@/features/overview/components/health-bar";
 import { clockLabel, percentLabel, untilLabel, usdLabel } from "@/features/overview/overview-format";
 import type { WindowHealth } from "@/features/overview/schemas";
@@ -99,7 +100,7 @@ export function GroupsTable({ rows, onOpen }: { rows: GroupSummaryRow[]; onOpen:
                   onClick={grouped ? () => onOpen(row.id as string) : undefined}
                 >
                   <td className="px-2 py-2">
-                    <div className="flex items-center gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
                       {grouped ? (
                         <button
                           type="button"
@@ -114,6 +115,7 @@ export function GroupsTable({ rows, onOpen }: { rows: GroupSummaryRow[]; onOpen:
                       ) : (
                         <span className="font-medium">{name}</span>
                       )}
+                      {row.imagesOnly ? <ImagesOnlyBadge /> : null}
                       {row.attention !== "none" ? (
                         <Badge variant={row.attention === "critical" ? "destructive" : "secondary"} className="text-[10px]">
                           {t(`overview.severity.${row.attention}`)}

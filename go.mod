@@ -1,10 +1,12 @@
 module codex-lb
 
-go 1.26.0
+go 1.27.5
 
-toolchain go1.26.12
+// Exercise the SDK against the real HTTP handlers in integration tests.
+replace github.com/Dirard/codex-lb/sdk/go => ./sdk/go
 
 require (
+	github.com/Dirard/codex-lb/sdk/go v0.0.0
 	github.com/coder/websocket v1.8.15
 	github.com/fernet/fernet-go v0.0.0-20240119011108-303da6aec611
 	github.com/google/uuid v1.6.0

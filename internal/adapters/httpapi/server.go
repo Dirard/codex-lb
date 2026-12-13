@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"codex-lb/internal/application"
 	"codex-lb/internal/domain"
@@ -36,10 +37,13 @@ type Repository interface {
 	application.KeyUsageReportRepository
 	application.AccountViewsRepository
 	application.GroupsSummaryRepository
+	application.ImagesSummaryRepository
 	application.KeysListRepository
 	application.KeysBulkRepository
 	application.KeyForkStore
 	application.GroupAdminStore
+	UpdateAPIKey(ctx context.Context, prior, key domain.APIKey, now time.Time) error
+	UpdateGroup(ctx context.Context, group domain.AccountGroup, imagesOnly *bool, now time.Time) error
 }
 
 type Config struct {
@@ -187,6 +191,7 @@ func (s *Server) adminRoutes() *http.ServeMux {
 	s.registerKeyPageRoutes(admin)
 	s.registerKeyUsageReportRoutes(admin)
 	s.registerGroupsSummaryRoutes(admin)
+	s.registerImagesSummaryRoutes(admin)
 	s.registerKeysRoutes(admin)
 	s.registerVideoAdminRoutes(admin)
 	s.registerAffinityRoutes(admin)

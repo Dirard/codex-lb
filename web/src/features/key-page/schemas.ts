@@ -104,6 +104,7 @@ export const KeyPageKeySchema = z.object({
   requestPool: RequestPoolSchema.nullable().default(null),
   /** Administrator and group administrator. */
   groupAdmin: z.boolean().default(false),
+  effectiveImagesOnly: z.boolean().optional(),
   /** Administrator and group administrator: own rules below the group's. */
   limitOverrides: LimitOverridesSchema,
   /** Administrator only: a fork's parent. */

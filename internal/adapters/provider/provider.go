@@ -26,6 +26,7 @@ var _ application.ResponseProvider = (*Adapter)(nil)
 type SourceStore interface {
 	application.ModelSourceRepository
 	GetAccountCredential(context.Context, string) (domain.AccountCredential, error)
+	GetAPIKey(context.Context, string) (domain.APIKey, error)
 }
 
 // ChatGPTTokenSource is the narrow refresh boundary owned by the ChatGPT
@@ -215,6 +216,9 @@ func (a *Adapter) respondExternal(
 		if upstreamTarget.Credential, _, err = a.grokToken(ctx, source, tokenVersion); err != nil {
 			return result, err
 		}
+		if err := a.checkRetryKey(ctx, target.KeyID, false); err != nil {
+			return result, err
+		}
 		result, callErr = a.call(ctx, upstreamTarget, body, stream, emit, target.OnFirstUpstreamEvent)
 	}
 	result.Response = names.restoreResponse(result.Response)
@@ -321,8 +325,27 @@ func (a *Adapter) respondChatGPT(
 		}
 		return result, providerFailure("chatgpt_token_refresh_failed", http.StatusUnauthorized, false)
 	}
+	if err := a.checkRetryKey(ctx, target.KeyID, false); err != nil {
+		return result, err
+	}
 	upstreamTarget.Credential = token
 	return a.callChatGPT(ctx, &upstreamTarget, body, stream, target.ResponsesLite, emit, target.OnFirstUpstreamEvent)
+}
+
+// Authentication retries reuse the original reservation. A token refresh may
+// have waited while the administrator changed access to this key or group.
+func (a *Adapter) checkRetryKey(ctx context.Context, id string, imageOperation bool) error {
+	if domain.IsInternalKey(id) {
+		return nil
+	}
+	key, err := a.store.GetAPIKey(ctx, id)
+	if err != nil || !key.IsActive || key.ExpiresAt != nil && !key.ExpiresAt.After(time.Now()) {
+		return providerFailure("invalid_api_key", http.StatusUnauthorized, false)
+	}
+	if !imageOperation && key.OnlyImages() {
+		return providerFailure("images_only", http.StatusForbidden, false)
+	}
+	return nil
 }
 
 func (a *Adapter) call(

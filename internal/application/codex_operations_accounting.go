@@ -113,7 +113,8 @@ func (s *CodexOperations) billedAdmitted(
 		return CodexOperationResult{}, err
 	}
 	budget := requestBudget(requestBody, price)
-	if imageRequestKind(requestKind) {
+	target.ImageOperation = imageRequestKind(requestKind)
+	if target.ImageOperation {
 		budget = imageBudget(requestBody, price)
 	}
 	if requestKind == "transcription" && budget.CostMicrodollars == 0 {
@@ -130,7 +131,8 @@ func (s *CodexOperations) billedAdmitted(
 	attemptAt := s.now()
 	_, err = s.store.ReserveUsage(ctx, domain.ReservationRequest{
 		ID: id, APIKeyID: key.ID, AccountID: account.ID, AccountGeneration: account.Generation, RouteRevision: account.RouteRevision, Continuation: true,
-		Model: model, Budget: budget, Now: attemptAt, Affinity: target.affinity.cas(account.ID, attemptAt),
+		ImageOperation: target.ImageOperation,
+		Model:          model, Budget: budget, Now: attemptAt, Affinity: target.affinity.cas(account.ID, attemptAt),
 	})
 	if err != nil {
 		return CodexOperationResult{}, reservationError(err)
@@ -268,6 +270,11 @@ func (s *CodexOperations) contentFree(
 		return CodexOperationResult{}, err
 	}
 	defer release()
+	// No usage reservation rechecks permissions for these calls. Admission
+	// may have waited, or a previous Realtime account may have refused.
+	if _, err := s.activeKey(ctx, options.KeyID); err != nil {
+		return CodexOperationResult{}, err
+	}
 	attemptAt := s.now()
 	result, callErr := callSafely(call)
 	status := "success"

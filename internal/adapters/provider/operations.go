@@ -69,6 +69,9 @@ func (a *Adapter) FinalizeFile(ctx context.Context, target application.CodexOper
 			return result, ctx.Err()
 		case <-time.After(250 * time.Millisecond):
 		}
+		if err := a.checkRetryKey(ctx, target.KeyID, false); err != nil {
+			return application.CodexOperationResult{}, err
+		}
 	}
 }
 
@@ -165,6 +168,9 @@ func (a *Adapter) chatGPTBody(ctx context.Context, target application.CodexOpera
 	refreshed, refreshErr := a.chatgpt.ForceRefresh(ctx, target.Account, token)
 	if refreshErr != nil {
 		return result, providerFailure("chatgpt_token_unavailable", 0, false)
+	}
+	if err := a.checkRetryKey(ctx, target.KeyID, target.ImageOperation); err != nil {
+		return result, err
 	}
 	headers.Set("Authorization", "Bearer "+refreshed)
 	return a.operation(ctx, method, endpoint, body, contentType, headers, readSuccess)

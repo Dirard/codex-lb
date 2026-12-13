@@ -71,6 +71,7 @@ const OauthStartPayloadSchema = z.looseObject({
 });
 
 const ApiKeyCreatePayloadSchema = z.looseObject({
+  imagesOnly: z.boolean().optional(),
   name: z.string().optional(),
   trafficClass: z.enum(TRAFFIC_CLASSES).optional(),
   transportPolicyOverride: z.enum(["smart", "always_http", "always_websocket"]).nullable().optional(),
@@ -87,6 +88,7 @@ const LimitRulePayloadSchema = z.object({
 });
 
 const AccountGroupPayloadSchema = z.looseObject({
+  imagesOnly: z.boolean().optional(),
   name: z.string().optional(),
   accountIds: z.array(z.string()).optional(),
   limits: z.array(LimitRulePayloadSchema).optional(),
@@ -97,6 +99,7 @@ const FirewallIpCreatePayloadSchema = z.looseObject({
 });
 
 const ApiKeyUpdatePayloadSchema = z.looseObject({
+  imagesOnly: z.boolean().optional(),
   name: z.string().optional(),
   allowedModels: z.array(z.string()).nullable().optional(),
   trafficClass: z.enum(TRAFFIC_CLASSES).optional(),
@@ -1980,6 +1983,7 @@ export const handlers = [
     const group = createAccountGroup({
       id: `group_${sequence}`,
       name: payload.name ?? `Group ${sequence}`,
+      imagesOnly: payload.imagesOnly ?? false,
       accountIds,
       limits: payload.limits ?? [],
       keyCount: 0,
@@ -2013,6 +2017,7 @@ export const handlers = [
     }
     const updated = createAccountGroup({
       ...existing,
+      imagesOnly: payload.imagesOnly ?? existing.imagesOnly,
       name: payload.name ?? existing.name,
       accountIds,
       limits: payload.limits ?? [],
@@ -2024,6 +2029,7 @@ export const handlers = [
       apiKey.groupId === groupId
         ? createApiKey({
             ...apiKey,
+            effectiveImagesOnly: apiKey.imagesOnly || updated.imagesOnly,
             assignedAccountIds: accountIds,
             accountAssignmentScopeEnabled: true,
             limits: materializeGroupLimits(updated, apiKey.limits),
@@ -2094,6 +2100,8 @@ export const handlers = [
       ...createApiKey({
         id: `key_${sequence}`,
         name: payload?.name ?? `API Key ${sequence}`,
+        imagesOnly: payload?.imagesOnly ?? false,
+        effectiveImagesOnly: Boolean(payload?.imagesOnly || group?.imagesOnly),
         groupId: group?.id ?? null,
         accountAssignmentScopeEnabled:
           group !== undefined || (payload?.assignedAccountIds?.length ?? 0) > 0,
@@ -2187,9 +2195,13 @@ export const handlers = [
       }));
     }
 
+    const imagesOnly = payload.imagesOnly ?? existing.imagesOnly;
+    const groupId = payload.groupId === undefined ? existing.groupId : payload.groupId;
     const updated = createApiKey({
       ...existing,
       ...overrides,
+      imagesOnly,
+      effectiveImagesOnly: imagesOnly || Boolean(state.accountGroups.find((group) => group.id === groupId)?.imagesOnly),
       id: keyId,
     });
     state.apiKeys = state.apiKeys.map((item) =>

@@ -1,9 +1,9 @@
 VERSION ?= go-dev
 OPENSPEC ?= npx --yes @fission-ai/openspec@1.12.0
-GOLANGCI_LINT ?= golangci-lint
-GOVULNCHECK ?= govulncheck
+GOLANGCI_LINT ?= go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.16.0
+GOVULNCHECK ?= go run golang.org/x/vuln/cmd/govulncheck@v1.11.0
 
-.PHONY: build web-deps web-build web-check test test-web-contract race vet lint vuln spec-validate check release
+.PHONY: build web-deps web-build web-check test test-sdk test-web-contract race vet lint vuln spec-validate check release
 
 web-deps:
 	npm --prefix web run install:deps
@@ -16,6 +16,9 @@ build: web-build
 
 test:
 	go test ./...
+
+test-sdk:
+	cd sdk/go && go vet ./... && go test ./...
 
 race:
 	go test -race -timeout 30m ./...
@@ -33,7 +36,7 @@ spec-validate:
 	OPENSPEC_TELEMETRY=0 $(OPENSPEC) validate --specs --no-interactive
 
 # The complete local gate; CI runs the same targets.
-check: vet lint test vuln spec-validate
+check: vet lint test test-sdk vuln spec-validate
 
 web-check:
 	npm --prefix web run lint

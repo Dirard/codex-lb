@@ -137,6 +137,23 @@ func errorField(answer forkAnswer, field string) string {
 	return value
 }
 
+func TestImagesOnlyParentCannotIssueKeysAndRestrictsExistingFork(t *testing.T) {
+	f := newForkFixture(t, domain.APIKey{})
+	_, secret := f.createFork(t, `{"name":"already issued"}`)
+	if got := f.admin.do(t, "PATCH", "/api/api-keys/parent-key", `{"imagesOnly":true}`); got.Code != http.StatusOK {
+		t.Fatalf("restrict parent: %d", got.Code)
+	}
+	if got := f.call(t, "POST", "/v1/key/forks", parentSecret, `{"name":"new"}`); got.status != http.StatusForbidden {
+		t.Fatalf("fork creation status %d", got.status)
+	}
+	if got := f.respond(t, secret, "gpt-6-luna"); got.status != http.StatusForbidden || errorField(got, "code") != "images_only" {
+		t.Fatalf("existing fork access: %d", got.status)
+	}
+	if len(f.accounts) != 0 {
+		t.Fatal("restricted fork reached the provider")
+	}
+}
+
 func TestKeyForkLifecycleThroughTheKeyAPI(t *testing.T) {
 	f := newForkFixture(t, domain.APIKey{AllowedModels: []string{"gpt-6-sol", "gpt-6-luna"}})
 	id, secret := f.createFork(t, `{"name":"ci","allowedModels":["gpt-6-luna"],"limits":[{"limitType":"total_tokens","limitWindow":"daily","maxValue":1000}]}`)

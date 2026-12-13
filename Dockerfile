@@ -4,9 +4,10 @@ COPY web/ ./web/
 RUN npm --prefix web run install:deps
 RUN npm --prefix web run build
 
-FROM golang:1.26.12-alpine AS build
+FROM golang:1.27.5-alpine AS build
 WORKDIR /src
 COPY go.mod go.sum ./
+COPY sdk/go/go.mod ./sdk/go/
 RUN go mod download
 COPY cmd/ ./cmd/
 COPY internal/ ./internal/

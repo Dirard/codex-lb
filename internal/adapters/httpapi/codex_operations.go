@@ -51,7 +51,7 @@ func (h *CodexOperationsHandler) admitPoolKey(w http.ResponseWriter, r *http.Req
 	if h.pools == nil {
 		return true
 	}
-	key, err := h.store.GetAPIKey(r.Context(), keyID)
+	key, err := application.RequireGeneralKey(h.store.GetAPIKey(r.Context(), keyID))
 	if errors.Is(err, domain.ErrNotFound) {
 		err = invalidKey()
 	}
@@ -246,7 +246,7 @@ func (h *CodexOperationsHandler) transcribeV1(w http.ResponseWriter, r *http.Req
 }
 
 func (h *CodexOperationsHandler) createRealtimeCall(w http.ResponseWriter, r *http.Request) {
-	key, err := authenticateBearerKey(r, h.store)
+	key, err := application.RequireGeneralKey(authenticateBearerKey(r, h.store))
 	if err != nil {
 		writeProxyError(w, err)
 		return
@@ -283,7 +283,7 @@ func (h *CodexOperationsHandler) realtimeLive(w http.ResponseWriter, r *http.Req
 		h.realtimeSession(w, r)
 		return
 	}
-	key, err := authenticateBearerKey(r, h.store)
+	key, err := application.RequireGeneralKey(authenticateBearerKey(r, h.store))
 	if err != nil {
 		writeProxyError(w, err)
 		return
