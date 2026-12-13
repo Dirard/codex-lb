@@ -35,6 +35,25 @@ func (s *failingCapabilityStore) RequireCapability(ctx context.Context, capabili
 	return s.Store.RequireCapability(ctx, capability, keyScope, aliases)
 }
 
+func TestQueuedLargeWebSocketRechecksRequiredRoute(t *testing.T) {
+	p, store, upstream := proxyFixture(t)
+	ctx := t.Context()
+	opts := application.ResponseOptions{Transport: application.CapabilityTransportWebSocket, ThreadID: "queued", KeyID: "key-test", WebSocketMessageBytes: 15 << 20}
+	body := json.RawMessage(`{"model":"gpt-6-sol","input":"test","stream":true}`)
+	_, route, err := p.PrepareCapability(ctx, opts, body)
+	if err != nil || route.RequireSecurityWorkAuthorized {
+		t.Fatalf("initial route: %v", err)
+	}
+	opts.CapabilityRoute = &route
+	if _, err := store.RequireCapability(ctx, domain.TrustedCyberCapability, opts.KeyID, route.Aliases); err != nil {
+		t.Fatal(err)
+	}
+	_, err = p.Respond(ctx, opts, body, func(application.ResponseEvent) error { return nil })
+	if proxyCode(err) != "required_capability_transport_unsupported" || len(upstream.accounts) != 0 {
+		t.Fatalf("stale route allowed dispatch: %v", err)
+	}
+}
+
 func proxyCode(err error) string {
 	var proxy *application.ProxyError
 	if errors.As(err, &proxy) {

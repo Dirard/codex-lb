@@ -2,11 +2,79 @@ package application
 
 import (
 	"bytes"
+	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"strings"
+	"sync"
 
 	"codex-lb/internal/domain"
 )
+
+// Leave 2 MiB for the envelope below the 16 MiB WebSocket frame budget.
+const webSocketHistoryThreshold = 14 << 20
+
+// Bound the process-local index by the continuation store's record limit.
+// Only hashes of already authorized owners are retained, never request bodies.
+type statelessResponses struct {
+	mu    sync.Mutex
+	ids   map[[32]byte]bool
+	order [][32]byte
+	next  int
+}
+
+func statelessID(owner domain.Continuation) [32]byte {
+	raw, _ := json.Marshal([]any{owner.KeyID, owner.AccountID, owner.AccountGeneration, owner.RouteRevision, owner.ResponseID, owner.CreatedAt.UnixMilli()})
+	return sha256.Sum256(raw)
+}
+
+func (s *statelessResponses) contains(owner domain.Continuation) bool {
+	id := statelessID(owner)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.ids[id]
+}
+
+func (s *statelessResponses) remember(owner domain.Continuation, limit int) {
+	id := statelessID(owner)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.ids == nil {
+		s.ids = make(map[[32]byte]bool)
+	}
+	if s.ids[id] {
+		return
+	}
+	if len(s.order) < limit {
+		s.order = append(s.order, id)
+	} else {
+		delete(s.ids, s.order[s.next])
+		s.order[s.next] = id
+		s.next = (s.next + 1) % limit
+	}
+	s.ids[id] = true
+}
+
+// WebSocketUploadHint lets Codex choose HTTP before uploading a large history.
+// The actual request still runs through the normal authorization and routing checks.
+func (p *Proxy) WebSocketUploadHint(ctx context.Context, options ResponseOptions) int {
+	if !options.NativeCodexClient || options.SessionID == "" && options.ThreadID == "" || len(options.CapabilityHeaderValues) != 0 {
+		return 0
+	}
+	settings, err := p.store.LoadSettings(ctx)
+	if err != nil || settings.UpstreamStreamTransport == "websocket" {
+		return 0
+	}
+	aliases := capabilityAliases(CapabilitySignalRequest{
+		SessionID: options.SessionID, ThreadID: options.ThreadID, TurnState: options.TurnState,
+		ParentTaskIDs: options.ParentTaskIDs, WindowIDs: options.WindowIDs,
+	}, nil, nil)
+	required, err := p.store.IsCapabilityRequired(ctx, domain.TrustedCyberCapability, options.KeyID, aliases)
+	if err != nil || required {
+		return 0
+	}
+	return webSocketHistoryThreshold
+}
 
 // NativeCodexClient recognizes transport intent, never authentication or scope.
 func NativeCodexClient(userAgent, originator string) bool {
@@ -27,7 +95,18 @@ func NativeCodexClient(userAgent, originator string) bool {
 // The second result permits only a proven pre-create handshake HTTP fallback.
 func responseTransport(options ResponseOptions, request responseRequest, settings domain.RuntimeSettings, key domain.APIKey, account domain.Account, wire json.RawMessage, hydrated bool) (websocket, allowHTTPFallback bool) {
 	if options.Transport == CapabilityTransportWebSocket {
-		return account.Kind == domain.AccountChatGPT || settings.UpstreamStreamTransport == "websocket", false
+		if account.Kind != domain.AccountChatGPT {
+			return settings.UpstreamStreamTransport == "websocket", false
+		}
+		// Only self-contained generations can move to stateless HTTP.
+		if max(options.WebSocketMessageBytes, len(wire)) > webSocketHistoryThreshold && settings.UpstreamStreamTransport != "websocket" &&
+			(options.CapabilityRoute == nil || !options.CapabilityRoute.RequireSecurityWorkAuthorized) &&
+			(request.Previous == "" || hydrated) && !request.FilePinned {
+			if generate := request.Object["generate"]; generate == nil || string(generate) == "true" {
+				return false, false
+			}
+		}
+		return true, false
 	}
 	switch settings.UpstreamStreamTransport {
 	case "http":
@@ -60,8 +139,7 @@ func responseTransport(options ResponseOptions, request responseRequest, setting
 }
 
 func autoTransportRequiresHTTP(wire json.RawMessage) bool {
-	// Leave the same 2 MiB envelope margin below the 16 MiB WS frame budget.
-	if len(wire) > 14<<20 {
+	if len(wire) > webSocketHistoryThreshold {
 		return true
 	}
 	if !mayContainMarker(wire, imageMarkers) && json.Valid(wire) {

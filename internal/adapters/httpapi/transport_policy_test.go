@@ -115,6 +115,51 @@ func TestResponsesTransportPolicyOnHTTPAndWebSocketIngress(t *testing.T) {
 	}
 }
 
+func TestCodexWebSocketAdvertisesLargeRequestHTTP(t *testing.T) {
+	server, store := wireFixture(t, nil)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	const header = "X-Codex-WebSocket-Max-Message-Bytes"
+	dial := func(headers http.Header, want string) {
+		t.Helper()
+		headers.Set("Authorization", "Bearer synthetic-key")
+		conn, handshake, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(server.URL, "http")+"/backend-api/codex/responses", &websocket.DialOptions{HTTPHeader: headers})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.CloseNow()
+		if got := handshake.Header.Get(header); got != want {
+			t.Fatalf("advertised %q, want %q", got, want)
+		}
+		if want != "" && handshake.Header.Get("X-Codex-Turn-State") != headers.Get("X-Codex-Turn-State") {
+			t.Fatal("HTTP fallback would carry an unbound turn state")
+		}
+	}
+	h := http.Header{"User-Agent": {"codex_cli_rs/0.177.3"}, "Thread-Id": {"large-native"}}
+	dial(h, "14680064")
+	h.Set("X-Codex-Turn-State", "explicit")
+	dial(h, "14680064")
+	h.Del("X-Codex-Turn-State")
+	dial(http.Header{"User-Agent": {"other"}, "Thread-Id": {"large-native"}}, "")
+	h.Set(domain.RequiredCapabilityHeader, domain.TrustedCyberCapability)
+	dial(h, "")
+	h.Del(domain.RequiredCapabilityHeader)
+	if _, err := store.RequireCapability(ctx, domain.TrustedCyberCapability, "wire-key", []domain.CapabilityLineageAlias{{Kind: "thread_header", Value: "large-native"}}); err != nil {
+		t.Fatal(err)
+	}
+	dial(h, "")
+	h.Set("Thread-Id", "ordinary")
+	settings, err := store.LoadSettings(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	settings.UpstreamStreamTransport = "websocket"
+	if err := store.SaveSettings(ctx, settings); err != nil {
+		t.Fatal(err)
+	}
+	dial(h, "")
+}
+
 func TestSubscriptionAutoHandshakeFallbackIsSameOwnerAndBillingSafe(t *testing.T) {
 	for _, test := range []struct {
 		disconnectHandshake           bool

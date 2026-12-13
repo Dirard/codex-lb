@@ -59,6 +59,7 @@ type ResponseOptions struct {
 	WindowIDs              []string
 	CapabilityRoute        *CapabilityRoute
 	LiteState              *ResponsesLiteState
+	WebSocketMessageBytes  int
 	OnDispatch             func()
 	// OnResponseID observes startup before buffering; an empty ID ends the attempt.
 	OnResponseID func(string)
@@ -86,6 +87,7 @@ type Proxy struct {
 	Catalog             ModelCatalogRoutingPolicy
 	Capabilities        *CapabilityRouter
 	compact             *CodexOperations
+	stateless           statelessResponses
 
 	// sessions closes when drain or retirement began: long-lived client
 	// sessions end at their next idle point. Retirement alone keeps admission
@@ -148,6 +150,7 @@ func (p *Proxy) Respond(ctx context.Context, options ResponseOptions, body json.
 			return ResponseResult{}, err
 		}
 		body, route = signal.Payload, prepared
+		options.CapabilityRoute = &route
 	} else {
 		// The ingress may prevalidate a raw WebSocket frame, but an internal caller
 		// cannot use that route to bypass the real-key and transport boundary.
@@ -262,6 +265,10 @@ func (p *Proxy) Respond(ctx context.Context, options ResponseOptions, body json.
 	if err := request.resolveReasoningEffort(account.Kind); err != nil {
 		return ResponseResult{}, err
 	}
+	if options.Transport == CapabilityTransportWebSocket && request.Previous != "" && owner != nil &&
+		!owner.QuotaRefused && p.stateless.contains(*owner) {
+		return ResponseResult{}, &ProxyError{Code: "previous_response_not_found", Status: 409, Message: "Resend the full conversation without previous_response_id"}
+	}
 	request.PreserveReasoning = account.Kind == domain.AccountExternal
 	wire := request.Wire
 	if !request.WireClean {
@@ -288,6 +295,17 @@ func (p *Proxy) Respond(ctx context.Context, options ResponseOptions, body json.
 		id := "req_" + rand.Text()
 		attemptAt := time.Now()
 		useWebSocket, allowHTTPFallback := responseTransport(options, request, settings, key, account, wire, hydrated)
+		// A queued frame may have acquired a WebSocket-only requirement since ingress.
+		bridge := !useWebSocket && options.Transport == CapabilityTransportWebSocket && account.Kind == domain.AccountChatGPT
+		if bridge {
+			required, err := p.store.IsCapabilityRequired(ctx, domain.TrustedCyberCapability, key.ID, route.Aliases)
+			if err != nil {
+				return ResponseResult{}, capabilityUnavailable()
+			}
+			if required {
+				return ResponseResult{}, capabilityTransportUnsupported()
+			}
+		}
 		// Select a supported transport before reserving budget: Codex retries
 		// this service-level WS error over HTTP with its complete context.
 		if options.Transport == CapabilityTransportWebSocket && account.Kind == domain.AccountExternal && !useWebSocket {
@@ -313,7 +331,8 @@ func (p *Proxy) Respond(ctx context.Context, options ResponseOptions, body json.
 		lite := request.ResponsesLite || hydrated && inputUsesResponsesLite(history.Items) || !hydrated && useWebSocket && request.ResponsesLite
 		lite = lite && account.Kind == domain.AccountChatGPT
 		output = newResponseOutput(responsesLiteOutput(options, request.Model, lite, emit), p.OpenResponsePrelude)
-		target := ResponseTarget{Account: account, KeyID: key.ID, UseWebSocket: useWebSocket, AllowHTTPFallback: allowHTTPFallback, RequiredCapability: route.RequireSecurityWorkAuthorized, ResponsesLite: lite}
+		target := ResponseTarget{Account: account, KeyID: key.ID, UseWebSocket: useWebSocket, SSEToWebSocket: bridge,
+			AllowHTTPFallback: allowHTTPFallback, RequiredCapability: route.RequireSecurityWorkAuthorized, ResponsesLite: lite}
 		target.OnInterruptReady = options.OnInterruptReady
 		if !hydrated {
 			target.CompatibilityMetadata = options.CompatibilityMetadata
@@ -490,6 +509,10 @@ func (p *Proxy) Respond(ctx context.Context, options ResponseOptions, body json.
 		if !quota {
 			if finalized.ContinuationErr != nil {
 				return result, finalized.ContinuationErr
+			}
+			if !useWebSocket && account.Kind == domain.AccountChatGPT && plan.Continuation != nil &&
+				max(options.WebSocketMessageBytes, len(wire)) > webSocketHistoryThreshold {
+				p.stateless.remember(*plan.Continuation, p.config.ContinuationBounds.MaxRecords)
 			}
 			return result, finishOutput(output, callErr)
 		}

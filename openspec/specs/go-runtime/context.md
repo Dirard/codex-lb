@@ -611,6 +611,36 @@ enabled, Codex can remove an older recording and submit a smaller request
 before output starts. If only current recordings remain, shorten or split
 them. The proxy never edits the conversation or retries this error itself.
 
+## Large Codex history after reconnecting
+
+A long-running ChatGPT WebSocket can expire while the conversation is still
+active. Codex may then resend its entire history, including media previously
+sent one item at a time. In the observed incident these WebSocket uploads
+repeatedly failed before any response event, while HTTP requests for the same
+conversation succeeded. The upstream rejection size was never reported.
+
+On an ordinary native Codex upgrade with a thread or session identifier,
+`x-codex-websocket-max-message-bytes: 14680064` advertises the existing 14 MiB
+transport threshold. Codex 0.177.3 checks this value before uploading a message.
+It can send the full request directly over HTTP and temporarily continue over
+HTTP. These upgrades use the client thread or session without generating
+another turn alias that could become stale on HTTP fallback. Explicit
+turn-state, session, thread, account and file checks still apply.
+
+Clients may still submit large frames. A full, independent ChatGPT generation
+above the threshold then uses HTTP/SSE upstream while the downstream socket
+continues carrying events. A WebSocket delta referring to a recent large
+stateless response receives `previous_response_not_found` before dispatch so
+the client can send full history. Each worker tracks hashes of those response
+owners up to its continuation record limit. After eviction or restart normal
+continuation checks apply. Cancellation remains available. An interrupt requires
+a live upstream WebSocket.
+
+Small requests, real socket continuations, non-generating prewarms, explicit
+WebSocket mode and operations requiring a WebSocket keep their existing routes.
+The threshold does not reject the request or change the shared memory budget.
+An ambiguous connection failure never triggers a second provider call.
+
 ## WebSocket liveness during long reasoning
 
 Native Codex watches application text frames, not merely protocol ping/pong.
