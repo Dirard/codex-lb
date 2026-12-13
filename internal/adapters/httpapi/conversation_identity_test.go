@@ -107,6 +107,47 @@ func TestLogicalThreadsKeepIndependentOwnersUntilQuotaRefusal(t *testing.T) {
 	}
 }
 
+func TestCodexWebSocketFollowsThreadOwnerAfterHTTPQuotaFailover(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	var calls atomic.Int32
+	server, store := wireFixture(t, func(_ context.Context, target application.ResponseTarget, _ json.RawMessage, emit func(application.ResponseEvent) error) (application.ResponseResult, error) {
+		n := calls.Add(1)
+		want := "wire-account"
+		if n > 2 {
+			want = "alternative"
+		}
+		if target.Account.ID != want || target.UseWebSocket != (n == 1 || n == 4) || target.TurnState != "" {
+			t.Errorf("attempt %d: account=%s websocket=%t turn state present=%t", n, target.Account.ID, target.UseWebSocket, target.TurnState != "")
+		}
+		if n == 2 {
+			return application.ResponseResult{}, &application.ProviderFailure{Code: "usage_limit_reached", Status: 429, QuotaRefused: true, Dispatched: true}
+		}
+		return wireComplete(fmt.Sprintf("thread_%d", n), emit)
+	})
+	const path = "/backend-api/codex/responses"
+	headers := http.Header{"Authorization": {"Bearer synthetic-key"}, "User-Agent": {"codex_cli_rs/0.177.3"}, "Thread-Id": {"switch-owner"}}
+	conn, handshake, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(server.URL, "http")+path, &websocket.DialOptions{HTTPHeader: headers})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.CloseNow()
+	if handshake.Header.Get("X-Codex-WebSocket-Max-Message-Bytes") == "" || handshake.Header.Get("X-Codex-Turn-State") != "" {
+		t.Fatal("expected an upload hint without an explicit turn token")
+	}
+	interruptWrite(t, ctx, conn, `{"type":"response.create","model":"gpt-6-sol","input":"first"}`)
+	interruptExpect(t, ctx, conn, "response.completed")
+	addAffinityAccount(t, store, "alternative")
+	if status, body := liteHTTPPost(t, server.URL+path, `{"model":"gpt-6-sol","input":"full history"}`, headers); status != 200 || !strings.Contains(body, "thread_3") {
+		t.Fatalf("HTTP quota failover: %d %s", status, body)
+	}
+	interruptWrite(t, ctx, conn, `{"type":"response.create","model":"gpt-6-sol","input":"continue"}`)
+	interruptExpect(t, ctx, conn, "response.completed")
+	if calls.Load() != 4 {
+		t.Fatalf("unexpected provider attempts: %d", calls.Load())
+	}
+}
+
 func TestTurnStateRequiresProofAndSynthesizedWebSocketTokenNeverGoesUpstream(t *testing.T) {
 	var calls atomic.Int64
 	targets := make(chan application.ResponseTarget, 8)

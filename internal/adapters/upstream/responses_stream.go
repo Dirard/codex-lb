@@ -5,7 +5,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"regexp"
 	"strings"
+
+	"codex-lb/internal/adapters/wirejson"
 )
 
 func (a *HTTPAdapter) streamResponses(ctx context.Context, target Target, req responsesWireRequest, emit func(Event) error) (Result, error) {
@@ -47,6 +50,15 @@ func (a *HTTPAdapter) streamResponses(ctx context.Context, target Target, req re
 			terminal, _ = rejectedResult(envelope.Status, data, target.Capabilities.Protocol)
 			return responseEventError(data)
 		}
+		if header.Type == "" && target.SSEToWebSocket {
+			// A WebSocket frame carries only the SSE data, not its event line.
+			var object map[string]json.RawMessage
+			if !subscriptionSSEType(eventType) || json.Unmarshal(data, &object) != nil || object == nil {
+				return &Error{Code: ErrorCodeInvalidStream, Message: "invalid subscription SSE event"}
+			}
+			object["type"] = mustJSON(eventType)
+			data = wirejson.EncodeObject(object)
+		}
 		switch eventType {
 		case "response.completed", "response.failed", "response.incomplete":
 			if terminalSeen {
@@ -78,6 +90,17 @@ func (a *HTTPAdapter) streamResponses(ctx context.Context, target Target, req re
 }
 
 var errResponsesTerminalReached = errors.New("responses terminal event reached")
+
+var subscriptionEventName = regexp.MustCompile(`^(response(\.[a-z][a-z0-9_]*)+|codex\.(rate_limits|response\.metadata))$`)
+
+func subscriptionSSEType(name string) bool {
+	// Never synthesize WebSocket control messages or interruption acknowledgements.
+	switch name {
+	case "response.create", "response.cancel", "response.interrupt", "response.interrupt.accepted", "response.interrupt.failed":
+		return false
+	}
+	return len(name) <= 128 && subscriptionEventName.MatchString(name)
+}
 
 func terminalFromResponsesEvent(eventType string, data []byte, allowMissingUsage bool) (Result, error) {
 	var envelope struct {

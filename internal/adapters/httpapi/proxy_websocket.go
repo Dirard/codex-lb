@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -28,18 +29,26 @@ func (p *ProxyHandler) websocket(w http.ResponseWriter, r *http.Request) {
 	if p.pools != nil {
 		setRequestPoolHeaders(w.Header(), p.pools.Status(key), false)
 	}
-	turnState := conversationHeader(r, "X-Codex-Turn-State")
+	options := responseOptions(r, key.ID)
+	turnState := options.TurnState
 	synthesizedTurnState := turnState == ""
-	if turnState == "" {
-		turnState = "turn_" + rand.Text()
-	}
-	w.Header().Set("X-Codex-Turn-State", turnState)
 	select {
 	case p.websockets <- struct{}{}:
 		defer func() { <-p.websockets }()
 	default:
 		writeProxyError(w, &application.ProxyError{Code: "local_capacity_exceeded", Status: 503, Message: "Too many open client WebSockets"})
 		return
+	}
+	hint := p.proxy.WebSocketUploadHint(r.Context(), options)
+	if hint > 0 {
+		w.Header().Set("X-Codex-WebSocket-Max-Message-Bytes", strconv.Itoa(hint))
+	}
+	// A client switching transports uses its thread/session, without a second stale alias.
+	if synthesizedTurnState && hint == 0 {
+		turnState = "turn_" + rand.Text()
+	}
+	if turnState != "" {
+		w.Header().Set("X-Codex-Turn-State", turnState)
 	}
 	connection, err := websocket.Accept(w, r, nil)
 	if err != nil {
@@ -52,6 +61,7 @@ func (p *ProxyHandler) websocket(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	type createFrame struct {
 		body    json.RawMessage
+		size    int
 		route   application.CapabilityRoute
 		release func()
 	}
@@ -160,6 +170,7 @@ func (p *ProxyHandler) websocket(w http.ResponseWriter, r *http.Request) {
 				_ = sendWebSocketError(ctx, connection, &application.ProxyError{Code: "capability_routing_unavailable", Status: 503, Message: "Required capability cannot be selected while ordinary work is pending"})
 				continue
 			}
+			size := len(body)
 			body, err = websocketCreateBody(object, body, signal.Payload)
 			if err != nil {
 				releaseBody()
@@ -167,7 +178,7 @@ func (p *ProxyHandler) websocket(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 			select {
-			case messages <- createFrame{body: body, route: route, release: releaseBody}:
+			case messages <- createFrame{body: body, size: size, route: route, release: releaseBody}:
 			case <-ctx.Done():
 				releaseBody()
 				return
@@ -251,6 +262,7 @@ func (p *ProxyHandler) websocket(w http.ResponseWriter, r *http.Request) {
 			options.SynthesizedTurnState = synthesizedTurnState
 			options.CapabilityRoute = &message.route
 			options.LiteState = &liteState
+			options.WebSocketMessageBytes = message.size
 			options.OnResponseID = func(id string) {
 				activeMu.Lock()
 				activeResponseID = id

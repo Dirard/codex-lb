@@ -29,6 +29,7 @@ type ResponseTarget struct {
 	Account               domain.Account
 	KeyID                 string
 	UseWebSocket          bool
+	SSEToWebSocket        bool
 	AllowHTTPFallback     bool
 	RequiredCapability    bool
 	ResponsesLite         bool

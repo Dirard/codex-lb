@@ -116,6 +116,7 @@ type Target struct {
 	SessionID          string
 	RequiredCapability bool
 	AllowHTTPFallback  bool
+	SSEToWebSocket     bool
 	// OnInterruptReady is set only for the private Codex control protocol.
 	OnInterruptReady func(chan<- string)
 	BaseURL          string

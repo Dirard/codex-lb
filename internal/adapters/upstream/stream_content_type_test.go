@@ -1,10 +1,13 @@
 package upstream
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 )
 
@@ -52,5 +55,62 @@ func TestMissingStreamContentTypeStillRequiresValidProtocol(t *testing.T) {
 				t.Fatalf("invalid stream was accepted: completed=%d err=%v", completedEvents, err)
 			}
 		})
+	}
+}
+
+func TestChatGPTResponsesSSENameSuppliesMissingJSONType(t *testing.T) {
+	const delta = `{"delta":"hi","sequence_number":9007199254740993}`
+	const typed = `{ "type": "response.in_progress", "value": 1.50 }`
+	const end = `{"response":{"id":"r","status":"completed","usage":{"input_tokens":2,"output_tokens":1}}}`
+	stream := "event: response.output_text.delta\ndata: " + delta + "\n\nevent: ignored\ndata: " + typed + "\n\nevent: response.completed\ndata: " + end + "\n\n"
+	for _, bridge := range []bool{true, false} {
+		target := testTarget("https://upstream.invalid", ResponsesCapabilities())
+		target.SSEToWebSocket = bridge
+		adapter := New(&http.Client{Transport: memoryStreamTransport{[]byte(stream)}}, nil)
+		defer adapter.Close()
+		log, emit := collectEvents()
+		result, err := adapter.OpenStream(t.Context(), target, Request{Body: []byte(`{"model":"m","input":"hi","stream":true}`)}, emit)
+		if err != nil || !result.UsageKnown || len(log.events) != 3 || string(log.events[1].Data) != typed {
+			t.Fatalf("bridge=%t: lost events, usage or original typed data: %v", bridge, err)
+		}
+		if !bridge {
+			if string(log.events[0].Data) != delta || string(log.events[2].Data) != end {
+				t.Fatal("ordinary SSE data changed")
+			}
+			continue
+		}
+		for _, event := range log.events {
+			header, err := decodeEventHeader(event.Data)
+			if err != nil || header.Type == "" || header.Type != event.Type {
+				t.Fatalf("missing JSON type for %s: %v", event.Type, err)
+			}
+		}
+		if !bytes.Contains(log.events[0].Data, []byte(`"sequence_number":9007199254740993`)) {
+			t.Fatal("sequence number lost precision")
+		}
+	}
+}
+
+func TestChatGPTResponsesSSEInvalidNameOrObject(t *testing.T) {
+	for _, tc := range []struct{ name, data string }{
+		{"response.created", "null"},
+		{"response.create", "{}"},
+		{"response.interrupt.accepted", "{}"},
+		{"arbitrary_event", "{}"},
+		{"response." + strings.Repeat("x", 128), "{}"},
+		{"response.created\x00", "{}"},
+		{"response.created", "{} {}"},
+	} {
+		target := testTarget("https://upstream.invalid", ResponsesCapabilities())
+		target.SSEToWebSocket = true
+		stream := "event: " + tc.name + "\ndata: " + tc.data + "\n\n"
+		adapter := New(&http.Client{Transport: memoryStreamTransport{[]byte(stream)}}, nil)
+		defer adapter.Close()
+		log, emit := collectEvents()
+		_, err := adapter.OpenStream(t.Context(), target, Request{Body: []byte(`{"model":"m","input":"hi","stream":true}`)}, emit)
+		var failure *Error
+		if !errors.As(err, &failure) || failure.Code != ErrorCodeInvalidStream || len(log.events) != 0 {
+			t.Fatalf("invalid SSE event %q: emitted=%d err=%v", tc.name, len(log.events), err)
+		}
 	}
 }

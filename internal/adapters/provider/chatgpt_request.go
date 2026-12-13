@@ -125,6 +125,9 @@ func (a *Adapter) chatGPTWireBody(target *upstream.Target, body json.RawMessage,
 		}{{"user", text}})
 	}
 	websocket := target.Capabilities.StreamTransport == upstream.TransportWebSocket
+	if target.SSEToWebSocket && string(object["generate"]) == "true" {
+		delete(object, "generate")
+	}
 	lite, err := application.NormalizeCodexResponsesLite(object, websocket, trustedLite)
 	if err != nil {
 		return nil, err

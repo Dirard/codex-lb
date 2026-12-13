@@ -302,7 +302,8 @@ func (a *Adapter) respondChatGPT(
 	}
 	upstreamTarget := upstream.Target{
 		ProviderID: "chatgpt", AccountID: target.Account.ID, AccountGeneration: target.Account.Generation, RouteRevision: target.Account.RouteRevision, KeyID: target.KeyID,
-		SessionID: target.SessionID, RequiredCapability: target.RequiredCapability, AllowHTTPFallback: target.AllowHTTPFallback,
+		SSEToWebSocket: target.SSEToWebSocket,
+		SessionID:      target.SessionID, RequiredCapability: target.RequiredCapability, AllowHTTPFallback: target.AllowHTTPFallback,
 		BaseURL: a.config.ChatGPTBaseURL, Credential: token, Headers: headers, Capabilities: capabilities,
 		OnInterruptReady: target.OnInterruptReady,
 	}
