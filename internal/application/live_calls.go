@@ -5,6 +5,8 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"errors"
+	"math"
+	"strings"
 	"sync"
 	"time"
 
@@ -29,6 +31,300 @@ var liveAttachDelays = []time.Duration{100 * time.Millisecond, 300 * time.Millis
 // the runtime can follow its usage.
 type CodexLiveCallObserver interface {
 	ObserveLiveCall(ctx context.Context, target CodexOperationTarget, callID string, observe func([]byte)) error
+}
+
+func (s *CodexOperations) CreateOpenAILiveSession(ctx context.Context, options CodexOperationOptions, body []byte) (CodexOperationResult, error) {
+	if len(body) == 0 || len(body) > MaxRealtimeCallBytes {
+		return CodexOperationResult{}, &ProxyError{Code: "invalid_request", Status: 400, Message: "Invalid live session request"}
+	}
+	var object struct {
+		Session struct {
+			Model string `json:"model"`
+		} `json:"session"`
+		Transport struct {
+			Type string `json:"type"`
+			SDP  string `json:"sdp"`
+		} `json:"transport"`
+	}
+	if json.Unmarshal(body, &object) != nil || object.Transport.Type != "webrtc" || strings.TrimSpace(object.Transport.SDP) == "" {
+		return CodexOperationResult{}, &ProxyError{Code: "invalid_request", Status: 400, Message: "OpenAI Live requires a WebRTC SDP offer"}
+	}
+	model := strings.TrimSpace(object.Session.Model)
+	if model == "" {
+		model = "gpt-live-1.2"
+	}
+	if model != "gpt-live-1.2" {
+		return CodexOperationResult{}, &ProxyError{Code: "model_not_available", Status: 404, Message: "This OpenAI Live source does not serve the requested model"}
+	}
+	body = ensureOpenAILiveModel(body, model)
+	key, err := s.activeKey(ctx, options.KeyID)
+	if err != nil {
+		return CodexOperationResult{}, err
+	}
+	source, err := s.openAILiveSource(ctx, key, model)
+	if err != nil {
+		return CodexOperationResult{}, err
+	}
+	provider, ok := s.provider.(OpenAILiveProvider)
+	if !ok {
+		return CodexOperationResult{}, &ProxyError{Code: "live_unavailable", Status: 503, Message: "OpenAI Live support is not configured"}
+	}
+	if s.live == nil {
+		return CodexOperationResult{}, &ProxyError{Code: "live_unavailable", Status: 503, Message: "OpenAI Live calls are not available"}
+	}
+	release, err := s.acquire(ctx)
+	if err != nil {
+		return CodexOperationResult{}, err
+	}
+	defer release()
+	observerRelease, err := s.live.acquire()
+	if err != nil {
+		return CodexOperationResult{}, err
+	}
+	observing := false
+	defer func() {
+		if !observing {
+			observerRelease()
+		}
+	}()
+	account, err := s.store.GetAccount(ctx, source.ID)
+	if err != nil || account.Kind != domain.AccountExternal || account.Status != domain.AccountActive {
+		return CodexOperationResult{}, &ProxyError{Code: "live_unavailable", Status: 503, Message: "The OpenAI Live source account is unavailable"}
+	}
+	target := CodexOperationTarget{Account: account, KeyID: key.ID, accountNeutral: true}
+	reservationID := "req_" + rand.Text()
+	attemptAt := s.now()
+	if _, err := s.store.ReserveUsage(ctx, domain.ReservationRequest{
+		ID: reservationID, APIKeyID: key.ID, AccountID: account.ID, AccountGeneration: account.Generation,
+		RouteRevision: account.RouteRevision, Model: model, Budget: domain.LiveCallBudget(), Now: attemptAt,
+	}); err != nil {
+		return CodexOperationResult{}, reservationError(err)
+	}
+	result, sessionID, err := provider.CreateOpenAILiveSession(ctx, target, body)
+	if err != nil || result.Status < 200 || result.Status >= 300 || sessionID == "" {
+		_ = s.settle(ctx, reservationID, domain.UsageSettlement{Status: "failed"})
+		if err == nil {
+			err = &ProxyError{Code: "live_session_invalid_response", Status: 502, Message: "OpenAI Live returned an invalid session"}
+		}
+		return result, err
+	}
+	call := liveCall{options: options, target: target, callID: sessionID, model: model, reservation: reservationID,
+		started: s.now(), attemptAt: attemptAt}
+	if err := s.owners.SaveCodexResourceOwner(ctx, CodexResourceOwner{
+		ResourceType: CodexResourceOpenAILive, ResourceID: sessionID, KeyID: key.ID,
+		AccountID: account.ID, AccountGeneration: account.Generation, RouteRevision: account.RouteRevision,
+		ExpiresAt: s.now().Add(liveCallLifetime + liveCallGrace),
+	}); err != nil {
+		// OpenAI has already created the session. Keep observing it even though
+		// the client receives a binding failure, so an eventual session.closed
+		// event can settle the reservation instead of leaking an active call.
+		observing = s.live.start(observerRelease, func(observeCtx context.Context) {
+			s.observeOpenAILiveCall(observeCtx, provider, call)
+		})
+		if !observing {
+			s.settleOpenAILiveCall(ctx, call, liveObservation{stopped: true})
+		}
+		return CodexOperationResult{}, &ProxyError{Code: "live_session_binding_failed", Status: 503, Message: "OpenAI Live session could not be bound"}
+	}
+	observing = s.live.start(observerRelease, func(observeCtx context.Context) {
+		s.observeOpenAILiveCall(observeCtx, provider, call)
+	})
+	if !observing {
+		s.settleOpenAILiveCall(ctx, call, liveObservation{stopped: true})
+	}
+	return result, nil
+}
+
+func (s *CodexOperations) openAILiveSource(ctx context.Context, key domain.APIKey, model string) (domain.ModelSource, error) {
+	sources, err := s.store.ListModelSources(ctx)
+	if err != nil {
+		return domain.ModelSource{}, err
+	}
+	for _, source := range sources {
+		entry, served := source.Model(model)
+		if !source.Enabled || !(source.SupportsLive || source.ProviderConfig.Live) || source.Kind != domain.ModelSourceOpenAICompatible || !served || !entry.Enabled || source.Validate() != nil {
+			continue
+		}
+		if !s.openAILiveCredentialPresent(ctx, source.ID) {
+			continue
+		}
+		if key.SourceAssignmentScopeEnabled && !contains(key.AssignedSourceIDs, source.ID) {
+			continue
+		}
+		if len(key.AllowedModels) != 0 && !modelAllowed(key.AllowedModels, model) {
+			continue
+		}
+		return source, nil
+	}
+	return domain.ModelSource{}, &ProxyError{Code: "live_unavailable", Status: 503, Message: "No permitted OpenAI Live source is available"}
+}
+
+func (s *CodexOperations) openAILiveCredentialPresent(ctx context.Context, accountID string) (present bool) {
+	defer func() {
+		if recover() != nil {
+			present = false
+		}
+	}()
+	credential, err := s.store.GetAccountCredential(ctx, accountID)
+	if err != nil || len(credential.ExternalKeyEncrypted) == 0 {
+		return false
+	}
+	if s.cipher == nil {
+		return true
+	}
+	plain, err := s.cipher.Decrypt(credential.ExternalKeyEncrypted)
+	return err == nil && len(plain) != 0
+}
+
+// ensureOpenAILiveModel makes the default explicit for OpenAI's session
+// endpoint. The public API permits the model to be omitted, while the
+// upstream session contract expects it inside the session object.
+func ensureOpenAILiveModel(body []byte, model string) []byte {
+	var envelope map[string]json.RawMessage
+	if json.Unmarshal(body, &envelope) != nil || envelope == nil {
+		return body
+	}
+	var session map[string]json.RawMessage
+	if raw := envelope["session"]; len(raw) != 0 && string(raw) != "null" {
+		_ = json.Unmarshal(raw, &session)
+	}
+	if session == nil {
+		session = map[string]json.RawMessage{}
+	}
+	if _, ok := session["model"]; !ok {
+		session["model"], _ = json.Marshal(model)
+		envelope["session"], _ = json.Marshal(session)
+		updated, err := json.Marshal(envelope)
+		if err == nil {
+			return updated
+		}
+	} else {
+		var value string
+		if json.Unmarshal(session["model"], &value) != nil || strings.TrimSpace(value) == "" {
+			session["model"], _ = json.Marshal(model)
+			envelope["session"], _ = json.Marshal(session)
+			updated, err := json.Marshal(envelope)
+			if err == nil {
+				return updated
+			}
+		}
+	}
+	return body
+}
+
+func (s *CodexOperations) observeOpenAILiveCall(ctx context.Context, observer OpenAILiveProvider, call liveCall) {
+	var mu sync.Mutex
+	var seen liveObservation
+	observe := func(data []byte) {
+		var event struct {
+			Type  string          `json:"type"`
+			Usage json.RawMessage `json:"usage"`
+		}
+		if json.Unmarshal(data, &event) != nil {
+			return
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if event.Type == "session.usage.updated" || event.Type == "session.closed" {
+			if audioMS, known := openAILiveUsage(event.Usage); known {
+				seen.audioMS = max(seen.audioMS, audioMS)
+				seen.usageKnown = true
+			}
+			seen.closed = seen.closed || event.Type == "session.closed"
+		}
+	}
+	config := s.live.config
+	deadline := call.started.Add(liveCallLifetime + liveCallGrace)
+	attachUntil := s.now().Add(config.AttachWindow)
+	attempts, backoff := 0, config.RetryMin
+	attached := false
+	for {
+		attemptCtx, cancel := context.WithDeadline(ctx, deadline)
+		err := observer.ObserveOpenAILiveSession(attemptCtx, call.target, call.callID, observe)
+		cancel()
+		mu.Lock()
+		closed := seen.closed
+		mu.Unlock()
+		if closed || ctx.Err() != nil || !s.now().Before(deadline) {
+			break
+		}
+		var failure *ProviderFailure
+		if errors.As(err, &failure) && (failure.Status == 404 || failure.Status == 410) {
+			break
+		}
+		if errors.As(err, &failure) && failure.Code == "live_sideband_incomplete" {
+			attached = true
+		}
+		if !attached && !s.now().Before(attachUntil) {
+			break
+		}
+		var delay time.Duration
+		if attempts < len(liveAttachDelays) {
+			delay = liveAttachDelays[attempts]
+			attempts++
+		} else {
+			delay, backoff = backoff, min(2*backoff, config.RetryMax)
+		}
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+		case <-timer.C:
+		}
+	}
+	mu.Lock()
+	observation := seen
+	mu.Unlock()
+	observation.stopped = ctx.Err() != nil && !observation.closed
+	s.settleOpenAILiveCall(ctx, call, observation)
+}
+
+// settleOpenAILiveCall keeps the reservation held when the OpenAI sideband
+// ended before a terminal session.closed event. A disconnected observer does
+// not prove that the session was free, so reconciliation must decide the
+// actual usage later. A terminal event has enough evidence for the regular
+// Live accounting path and remains account-neutral because the external
+// source has no ChatGPT quota health to update.
+func (s *CodexOperations) settleOpenAILiveCall(ctx context.Context, call liveCall, observation liveObservation) {
+	if !observation.closed || !observation.usageKnown {
+		_ = retainUncertainUsage(ctx, s.store, call.reservation)
+		return
+	}
+	s.settleLiveCall(ctx, call, observation)
+}
+
+func openAILiveUsage(raw json.RawMessage) (int64, bool) {
+	if len(raw) == 0 || string(raw) == "null" {
+		return 0, false
+	}
+	var values map[string]json.RawMessage
+	if json.Unmarshal(raw, &values) != nil || values == nil {
+		return 0, false
+	}
+	var milliseconds float64
+	known := false
+	for _, field := range []struct {
+		name       string
+		multiplier float64
+	}{
+		{"seconds", 1000}, {"active_seconds", 1000}, {"total_seconds", 1000},
+		{"audio_duration_ms", 1}, {"duration_ms", 1},
+	} {
+		value, ok := values[field.name]
+		if !ok || string(value) == "null" {
+			continue
+		}
+		var number float64
+		if json.Unmarshal(value, &number) != nil || math.IsNaN(number) || math.IsInf(number, 0) || number < 0 || number > 9e15 {
+			return 0, false
+		}
+		known = true
+		milliseconds = max(milliseconds, number*field.multiplier)
+	}
+	if !known || milliseconds > 9e18 {
+		return 0, false
+	}
+	return int64(milliseconds), true
 }
 
 // LiveCallConfig bounds GPT-Live observation; zero values take the defaults.
@@ -133,10 +429,11 @@ type liveCall struct {
 
 // liveObservation is what an observer learned about its call.
 type liveObservation struct {
-	audioMS  int64
-	attached bool
-	closed   bool
-	stopped  bool
+	audioMS    int64
+	usageKnown bool
+	attached   bool
+	closed     bool
+	stopped    bool
 }
 
 // CreateAppLiveCall completes an app's GPT-Live session, reserves the call

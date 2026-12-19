@@ -3,6 +3,7 @@ package sqlite
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -86,6 +87,35 @@ func TestModelSourceRepositoryAndOwnerInvalidation(t *testing.T) {
 	}
 	if err := s.SaveModelSource(ctx, source, credential); !errors.Is(err, ErrConflict) {
 		t.Fatalf("stale source save resurrected deletion: %v", err)
+	}
+}
+
+func TestModelSourceLiveCapabilityRoundTripsThroughProviderConfig(t *testing.T) {
+	ctx := context.Background()
+	s, _ := testStore(t)
+	source := domain.ModelSource{
+		ID: "source-live", Name: "OpenAI Live", Kind: domain.ModelSourceOpenAICompatible,
+		BaseURL: "https://api.openai.com/v1", Enabled: true, Health: "unknown", SupportsLive: true,
+		Models: []domain.ModelSourceModel{{Model: "gpt-live-1.2", Enabled: true}},
+	}
+	if err := s.SaveModelSource(ctx, source, &domain.AccountCredential{
+		AccountID: source.ID, ExternalKeyEncrypted: testCiphertext(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.GetModelSource(ctx, source.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !got.SupportsLive || !got.ProviderConfig.Live {
+		t.Fatalf("Live capability did not round-trip: %+v", got)
+	}
+	var config string
+	if err := s.db.QueryRowContext(ctx, `SELECT provider_config_json FROM legacy_model_sources WHERE id=?`, source.ID).Scan(&config); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(config, `"live":true`) {
+		t.Fatalf("provider config did not persist Live: %s", config)
 	}
 }
 

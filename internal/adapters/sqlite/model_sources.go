@@ -13,6 +13,10 @@ import (
 )
 
 func (s *Store) SaveModelSource(ctx context.Context, source domain.ModelSource, credential *domain.AccountCredential) error {
+	// Live is exposed as a first-class source capability while remaining in the
+	// existing provider configuration JSON for storage compatibility.
+	source.SupportsLive = source.SupportsLive || source.ProviderConfig.Live
+	source.ProviderConfig.Live = source.SupportsLive
 	if err := source.Validate(); err != nil {
 		return err
 	}
@@ -195,6 +199,7 @@ func (s *Store) GetModelSource(ctx context.Context, id string) (domain.ModelSour
 	if err := json.Unmarshal([]byte(config), &source.ProviderConfig); err != nil {
 		return source, err
 	}
+	source.SupportsLive = source.ProviderConfig.Live
 	source.CreatedAt, source.UpdatedAt = fromMillis(created), fromMillis(updated)
 	rows, err := s.readDB.QueryContext(ctx, `SELECT id,model,display_name,context_window,max_output_tokens,
  supports_streaming,supports_tools,supports_vision,input_per_1m,cached_input_per_1m,

@@ -25,6 +25,14 @@ type ModelSourceRepository interface {
 	DeleteModelSource(context.Context, string) error
 }
 
+// modelSourceCredentialRepository is implemented by stores that can inspect
+// an existing external key while a source is being edited. Keeping it
+// optional preserves the small model-source repository boundary used by
+// in-memory adapters and tests.
+type modelSourceCredentialRepository interface {
+	GetAccountCredential(context.Context, string) (domain.AccountCredential, error)
+}
+
 type ModelSourceModelInput struct {
 	Model            string   `json:"model"`
 	Aliases          []string `json:"aliases"`
@@ -52,6 +60,7 @@ type ModelSourceCreateRequest struct {
 	Responses      *bool                             `json:"supportsResponses"`
 	Audio          *bool                             `json:"supportsAudioTranscriptions"`
 	Embeddings     *bool                             `json:"supportsEmbeddings"`
+	Live           *bool                             `json:"supportsLive"`
 	Timeout        *int                              `json:"timeoutSeconds"`
 	Concurrency    *int                              `json:"maxConcurrency"`
 	ProviderConfig *domain.ModelSourceProviderConfig `json:"providerConfig"`
@@ -67,6 +76,7 @@ type ModelSourceUpdateRequest struct {
 	Responses      *bool                             `json:"supportsResponses"`
 	Audio          *bool                             `json:"supportsAudioTranscriptions"`
 	Embeddings     *bool                             `json:"supportsEmbeddings"`
+	Live           *bool                             `json:"supportsLive"`
 	Timeout        NullableInt                       `json:"timeoutSeconds"`
 	Concurrency    NullableInt                       `json:"maxConcurrency"`
 	ProviderConfig *domain.ModelSourceProviderConfig `json:"providerConfig"`
@@ -134,13 +144,17 @@ func (s *ModelSourceService) Create(ctx context.Context, request ModelSourceCrea
 		ID: "src_" + rand.Text(), Name: request.Name, Kind: request.Kind, BaseURL: request.BaseURL,
 		Enabled: true, Health: "unknown", Chat: boolOrDefault(request.Chat, true),
 		Responses: boolValue(request.Responses), Audio: boolValue(request.Audio),
-		Embeddings: boolValue(request.Embeddings), TimeoutSeconds: intOrDefault(request.Timeout),
+		Embeddings: boolValue(request.Embeddings), SupportsLive: boolValue(request.Live), TimeoutSeconds: intOrDefault(request.Timeout),
 		MaxConcurrency: intOrDefault(request.Concurrency), Models: modelsFromInputs(request.Models, nil),
 		CreatedAt: now, UpdatedAt: now,
 	}
 	if request.ProviderConfig != nil {
 		source.ProviderConfig = *request.ProviderConfig
+		if request.Live == nil {
+			source.SupportsLive = source.ProviderConfig.Live
+		}
 	}
+	source.ProviderConfig.Live = source.SupportsLive
 	if source.Kind == "" {
 		source.Kind = domain.ModelSourceOpenAICompatible
 	}
@@ -155,6 +169,9 @@ func (s *ModelSourceService) Create(ctx context.Context, request ModelSourceCrea
 	}
 	if credential == nil {
 		credential = &domain.AccountCredential{AccountID: source.ID}
+	}
+	if err := s.validateLiveCredential(ctx, source, request.APIKey, false); err != nil {
+		return domain.ModelSource{}, err
 	}
 	if err := source.Validate(); err != nil {
 		return domain.ModelSource{}, err
@@ -214,6 +231,9 @@ func (s *ModelSourceService) Update(ctx context.Context, id string, request Mode
 	if request.Embeddings != nil {
 		source.Embeddings = *request.Embeddings
 	}
+	if request.Live != nil {
+		source.SupportsLive = *request.Live
+	}
 	if request.Timeout.Set {
 		source.TimeoutSeconds = intOrDefault(request.Timeout.Value)
 	}
@@ -222,7 +242,11 @@ func (s *ModelSourceService) Update(ctx context.Context, id string, request Mode
 	}
 	if request.ProviderConfig != nil {
 		source.ProviderConfig = *request.ProviderConfig
+		if request.Live == nil {
+			source.SupportsLive = source.ProviderConfig.Live
+		}
 	}
+	source.ProviderConfig.Live = source.SupportsLive
 	if request.Models != nil {
 		source.Models = modelsFromInputs(*request.Models, source.Models)
 	}
@@ -239,6 +263,9 @@ func (s *ModelSourceService) Update(ctx context.Context, id string, request Mode
 	source.UpdatedAt = time.Now().UTC()
 	credential, err := s.credential(source.ID, request.APIKey, false)
 	if err != nil {
+		return domain.ModelSource{}, err
+	}
+	if err := s.validateLiveCredential(ctx, source, request.APIKey, true); err != nil {
 		return domain.ModelSource{}, err
 	}
 	if err := source.Validate(); err != nil {
@@ -348,6 +375,48 @@ func grokSourceModels(listed []GrokTextModel, now time.Time) []domain.ModelSourc
 
 func hasAPIKey(value NullableString) bool {
 	return value.Set && value.Value != nil && strings.TrimSpace(*value.Value) != ""
+}
+
+func (s *ModelSourceService) validateLiveCredential(ctx context.Context, source domain.ModelSource, apiKey NullableString, allowStored bool) error {
+	if !source.SupportsLive {
+		return nil
+	}
+	if apiKey.Set {
+		if !hasAPIKey(apiKey) {
+			return fmt.Errorf("%w: Live model sources need an API key", domain.ErrInvalid)
+		}
+		return nil
+	}
+	if !allowStored {
+		return fmt.Errorf("%w: Live model sources need an API key", domain.ErrInvalid)
+	}
+	repository, ok := s.store.(modelSourceCredentialRepository)
+	if !ok {
+		return fmt.Errorf("%w: Live model sources need an API key", domain.ErrInvalid)
+	}
+	credential, err := storedModelSourceCredential(repository, ctx, source.ID)
+	if err != nil {
+		if errors.Is(err, domain.ErrNotFound) {
+			return fmt.Errorf("%w: Live model sources need an API key", domain.ErrInvalid)
+		}
+		return err
+	}
+	if len(credential.ExternalKeyEncrypted) == 0 {
+		return fmt.Errorf("%w: Live model sources need an API key", domain.ErrInvalid)
+	}
+	return nil
+}
+
+// Some lightweight repository wrappers embed a larger account interface for
+// unrelated use cases. Treat an unavailable promoted method as a missing key
+// instead of allowing a nil embedded interface to panic during an admin edit.
+func storedModelSourceCredential(repository modelSourceCredentialRepository, ctx context.Context, id string) (credential domain.AccountCredential, err error) {
+	defer func() {
+		if recover() != nil {
+			err = fmt.Errorf("%w: Live model sources need an API key", domain.ErrInvalid)
+		}
+	}()
+	return repository.GetAccountCredential(ctx, id)
 }
 
 // ErrModelNotServed means the account does not serve the requested model at

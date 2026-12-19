@@ -3,6 +3,7 @@ package application
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -19,13 +20,15 @@ type operationStore struct {
 	UsageLedger
 	AffinityRoutingStore
 
-	accounts map[string]domain.Account
-	keys     map[string]domain.APIKey
-	eligible []domain.Account
-	sources  []domain.ModelSource
-	owner    *domain.Continuation
-	events   []domain.UsageEvent
-	settled  []string
+	accounts    map[string]domain.Account
+	keys        map[string]domain.APIKey
+	eligible    []domain.Account
+	sources     []domain.ModelSource
+	credentials map[string]domain.AccountCredential
+	owner       *domain.Continuation
+	events      []domain.UsageEvent
+	settled     []string
+	uncertain   []string
 }
 
 func (s *operationStore) GetAccount(_ context.Context, id string) (domain.Account, error) {
@@ -41,6 +44,13 @@ func (s *operationStore) GetAPIKey(_ context.Context, id string) (domain.APIKey,
 		return domain.APIKey{}, domain.ErrNotFound
 	}
 	return key, nil
+}
+func (s *operationStore) GetAccountCredential(_ context.Context, id string) (domain.AccountCredential, error) {
+	credential, ok := s.credentials[id]
+	if !ok {
+		return domain.AccountCredential{}, domain.ErrNotFound
+	}
+	return credential, nil
 }
 func (s *operationStore) EligibleAccounts(context.Context, string) ([]domain.Account, error) {
 	return s.eligible, nil
@@ -76,6 +86,10 @@ func (s *operationStore) SettleUsage(_ context.Context, id string, settlement do
 	s.events = append(s.events, settlement.Event)
 	return true, nil
 }
+func (s *operationStore) MarkReservationUncertain(_ context.Context, id string) (bool, error) {
+	s.uncertain = append(s.uncertain, id)
+	return true, nil
+}
 func (s *operationStore) RecordCodexContentFreeUsage(_ context.Context, event domain.UsageEvent) error {
 	s.events = append(s.events, event)
 	return nil
@@ -85,10 +99,14 @@ func (s *operationStore) RecordAccountOutcome(context.Context, string, string, b
 }
 
 type operationOwners struct {
-	items map[string]CodexResourceOwner
+	items   map[string]CodexResourceOwner
+	saveErr error
 }
 
 func (o *operationOwners) SaveCodexResourceOwner(_ context.Context, owner CodexResourceOwner) error {
+	if o.saveErr != nil {
+		return o.saveErr
+	}
 	o.items[owner.ResourceType+"\x00"+owner.KeyID+"\x00"+owner.ResourceID] = owner
 	return nil
 }
@@ -101,9 +119,15 @@ func (o *operationOwners) GetCodexResourceOwner(_ context.Context, resourceType,
 }
 
 type operationProvider struct {
-	targets []CodexOperationTarget
-	bodies  []json.RawMessage
-	results map[string]CodexOperationResult
+	targets             []CodexOperationTarget
+	bodies              []json.RawMessage
+	results             map[string]CodexOperationResult
+	liveSessionID       string
+	liveResult          CodexOperationResult
+	liveEvents          []json.RawMessage
+	liveFirstObserveErr error
+	liveObserveCalls    int
+	liveObserveErr      error
 }
 
 func (p *operationProvider) Compact(_ context.Context, target CodexOperationTarget, body json.RawMessage) (CodexOperationResult, error) {
@@ -133,6 +157,23 @@ func (p *operationProvider) Images(_ context.Context, target CodexOperationTarge
 func (p *operationProvider) Realtime(_ context.Context, target CodexOperationTarget, _ CodexRealtimeRequest, _ CodexRealtimeConnection) error {
 	p.targets = append(p.targets, target)
 	return nil
+}
+
+func (p *operationProvider) CreateOpenAILiveSession(_ context.Context, target CodexOperationTarget, body []byte) (CodexOperationResult, string, error) {
+	p.targets = append(p.targets, target)
+	p.bodies = append(p.bodies, body)
+	return p.liveResult, p.liveSessionID, nil
+}
+
+func (p *operationProvider) ObserveOpenAILiveSession(_ context.Context, _ CodexOperationTarget, _ string, observe func([]byte)) error {
+	p.liveObserveCalls++
+	if p.liveObserveCalls == 1 && p.liveFirstObserveErr != nil {
+		return p.liveFirstObserveErr
+	}
+	for _, event := range p.liveEvents {
+		observe(event)
+	}
+	return p.liveObserveErr
 }
 
 func operationFixture() (*CodexOperations, *operationProvider, *operationOwners, *operationStore) {
@@ -295,6 +336,132 @@ func TestCodexOperationsRejectHeldOwnersFromOldIncarnation(t *testing.T) {
 	}
 	if owner := owners.items["file\x00key\x00file-1"]; owner.AccountGeneration != 1 || store.events[0].AccountGeneration != 1 {
 		t.Fatalf("new account generation was not captured: owner=%+v event=%+v", owner, store.events[0])
+	}
+}
+
+func TestOpenAILiveSessionUsesCurrentExternalAccountAndSettlesSideband(t *testing.T) {
+	service, provider, owners, store := operationFixture()
+	now := time.Now().UTC()
+	account := domain.Account{ID: "src-live", Kind: domain.AccountExternal, Provider: string(domain.ModelSourceOpenAICompatible),
+		Status: domain.AccountActive, Generation: 7, RouteRevision: 11, PlanType: "external", CreatedAt: now}
+	store.accounts[account.ID] = account
+	store.credentials = map[string]domain.AccountCredential{account.ID: {AccountID: account.ID, ExternalKeyEncrypted: []byte("ciphertext")}}
+	store.sources = []domain.ModelSource{{
+		ID: account.ID, Name: "OpenAI Live", Kind: domain.ModelSourceOpenAICompatible,
+		BaseURL: "https://api.openai.com/v1", Enabled: true, SupportsLive: true,
+		Models: []domain.ModelSourceModel{{Model: "gpt-live-1.2", Enabled: true}},
+	}}
+	key := store.keys["key"]
+	key.AllowedModels = []string{"gpt-live-1.2"}
+	store.keys["key"] = key
+	provider.liveResult = CodexOperationResult{Status: 201, Body: []byte(`{"id":"sess_live"}`), ContentType: "application/json"}
+	provider.liveSessionID = "sess_live"
+	provider.liveEvents = []json.RawMessage{[]byte(`{"type":"session.usage.updated","usage":{"audio_duration_ms":1200}}`), []byte(`{"type":"session.closed","usage":{"audio_duration_ms":2400}}`)}
+	service.ConfigureLiveCalls(LiveCallConfig{Observers: 1})
+
+	result, err := service.CreateOpenAILiveSession(context.Background(), CodexOperationOptions{KeyID: "key"}, []byte(`{"session":{"model":"gpt-live-1.2"},"transport":{"type":"webrtc","sdp":"v=offer"}}`))
+	if err != nil || result.Status != 201 {
+		t.Fatalf("OpenAI Live session failed: result=%+v err=%v", result, err)
+	}
+	service.CloseLiveCalls()
+	if len(provider.targets) != 1 || provider.targets[0].Account.Generation != 7 || provider.targets[0].Account.RouteRevision != 11 || !provider.targets[0].accountNeutral {
+		t.Fatalf("Live target lost current account identity: %+v", provider.targets)
+	}
+	if owner := owners.items[CodexResourceOpenAILive+"\x00key\x00sess_live"]; owner.AccountGeneration != 7 || owner.RouteRevision != 11 {
+		t.Fatalf("Live owner did not capture current route identity: %+v", owner)
+	}
+	if len(store.settled) != 1 || len(store.events) != 1 || store.events[0].Usage.CostMicrodollars != 2000 || store.events[0].Status != "success" {
+		t.Fatalf("Live sideband was not settled from final duration: settlements=%v events=%+v", store.settled, store.events)
+	}
+}
+
+func TestOpenAILiveSessionRetainsReservationWithoutTerminalEvent(t *testing.T) {
+	service, provider, _, store := operationFixture()
+	now := time.Now().UTC()
+	account := domain.Account{ID: "src-live", Kind: domain.AccountExternal, Provider: string(domain.ModelSourceOpenAICompatible),
+		Status: domain.AccountActive, Generation: 2, RouteRevision: 3, PlanType: "external", CreatedAt: now}
+	store.accounts[account.ID] = account
+	store.credentials = map[string]domain.AccountCredential{account.ID: {AccountID: account.ID, ExternalKeyEncrypted: []byte("ciphertext")}}
+	store.sources = []domain.ModelSource{{ID: account.ID, Name: "OpenAI Live", Kind: domain.ModelSourceOpenAICompatible,
+		BaseURL: "https://api.openai.com/v1", Enabled: true, SupportsLive: true,
+		Models: []domain.ModelSourceModel{{Model: "gpt-live-1.2", Enabled: true}}}}
+	key := store.keys["key"]
+	key.AllowedModels = []string{"gpt-live-1.2"}
+	store.keys["key"] = key
+	provider.liveResult = CodexOperationResult{Status: 201, Body: []byte(`{"id":"sess_live"}`), ContentType: "application/json"}
+	provider.liveSessionID = "sess_live"
+	provider.liveEvents = []json.RawMessage{[]byte(`{"type":"session.usage.updated","usage":{"seconds":3}}`)}
+	service.ConfigureLiveCalls(LiveCallConfig{Observers: 1})
+	if _, err := service.CreateOpenAILiveSession(context.Background(), CodexOperationOptions{KeyID: "key"}, []byte(`{"session":{"model":null},"transport":{"type":"webrtc","sdp":"v=offer"}}`)); err != nil {
+		t.Fatal(err)
+	}
+	var forwarded struct {
+		Session struct {
+			Model string `json:"model"`
+		} `json:"session"`
+	}
+	if json.Unmarshal(provider.bodies[0], &forwarded) != nil || forwarded.Session.Model != "gpt-live-1.2" {
+		t.Fatalf("default Live model was not made explicit upstream: %s", provider.bodies[0])
+	}
+	service.CloseLiveCalls()
+	if len(store.uncertain) != 1 || len(store.settled) != 0 {
+		t.Fatalf("incomplete sideband did not remain for reconciliation: uncertain=%v settled=%v", store.uncertain, store.settled)
+	}
+}
+
+func TestOpenAILiveSidebandRetriesTransientAttachFailure(t *testing.T) {
+	service, provider, _, _ := operationFixture()
+	provider.liveFirstObserveErr = &ProviderFailure{Code: "live_sideband_incomplete", Status: 502, Dispatched: true}
+	provider.liveEvents = []json.RawMessage{[]byte(`{"type":"session.closed","usage":{"seconds":2}}`)}
+	service.ConfigureLiveCalls(LiveCallConfig{Observers: 1, RetryMin: time.Millisecond, RetryMax: 2 * time.Millisecond})
+	now := time.Now().UTC()
+	service.observeOpenAILiveCall(context.Background(), provider, liveCall{
+		target: CodexOperationTarget{Account: domain.Account{ID: "src-live", Kind: domain.AccountExternal}, accountNeutral: true},
+		callID: "sess_live", model: "gpt-live-1.2", reservation: "reservation", started: now, attemptAt: now,
+	})
+	if provider.liveObserveCalls < 2 {
+		t.Fatalf("OpenAI Live sideband did not retry after a transient failure: %d attempts", provider.liveObserveCalls)
+	}
+}
+
+func TestOpenAILiveClosedWithoutUsageStaysForReconciliation(t *testing.T) {
+	service, provider, _, store := operationFixture()
+	provider.liveEvents = []json.RawMessage{[]byte(`{"type":"session.closed"}`)}
+	service.ConfigureLiveCalls(LiveCallConfig{Observers: 1})
+	now := time.Now().UTC()
+	service.observeOpenAILiveCall(context.Background(), provider, liveCall{
+		target: CodexOperationTarget{Account: domain.Account{ID: "src-live", Kind: domain.AccountExternal}, accountNeutral: true},
+		callID: "sess_live", model: "gpt-live-1.2", reservation: "reservation", started: now, attemptAt: now,
+	})
+	if len(store.uncertain) != 1 || len(store.settled) != 0 {
+		t.Fatalf("closed session without usage was settled as zero: uncertain=%v settled=%v", store.uncertain, store.settled)
+	}
+}
+
+func TestOpenAILiveSessionKeepsObservingWhenOwnerBindingFails(t *testing.T) {
+	service, provider, owners, store := operationFixture()
+	now := time.Now().UTC()
+	account := domain.Account{ID: "src-live", Kind: domain.AccountExternal, Provider: string(domain.ModelSourceOpenAICompatible),
+		Status: domain.AccountActive, Generation: 1, RouteRevision: 2, PlanType: "external", CreatedAt: now}
+	store.accounts[account.ID] = account
+	store.credentials = map[string]domain.AccountCredential{account.ID: {AccountID: account.ID, ExternalKeyEncrypted: []byte("ciphertext")}}
+	store.sources = []domain.ModelSource{{ID: account.ID, Name: "OpenAI Live", Kind: domain.ModelSourceOpenAICompatible,
+		BaseURL: "https://api.openai.com/v1", Enabled: true, SupportsLive: true,
+		Models: []domain.ModelSourceModel{{Model: "gpt-live-1.2", Enabled: true}}}}
+	key := store.keys["key"]
+	key.AllowedModels = []string{"gpt-live-1.2"}
+	store.keys["key"] = key
+	owners.saveErr = errors.New("temporary owner store failure")
+	provider.liveResult = CodexOperationResult{Status: 201, Body: []byte(`{"id":"sess_live"}`), ContentType: "application/json"}
+	provider.liveSessionID = "sess_live"
+	provider.liveEvents = []json.RawMessage{[]byte(`{"type":"session.closed","usage":{"seconds":2}}`)}
+	service.ConfigureLiveCalls(LiveCallConfig{Observers: 1, RetryMin: time.Millisecond, RetryMax: 2 * time.Millisecond})
+	if _, err := service.CreateOpenAILiveSession(context.Background(), CodexOperationOptions{KeyID: "key"}, []byte(`{"session":{"model":"gpt-live-1.2"},"transport":{"type":"webrtc","sdp":"v=offer"}}`)); err == nil {
+		t.Fatal("owner binding failure was hidden")
+	}
+	service.CloseLiveCalls()
+	if len(store.settled) != 1 || len(store.events) != 1 || store.events[0].Status != "success" {
+		t.Fatalf("created session was abandoned after owner binding failure: settlements=%v events=%+v", store.settled, store.events)
 	}
 }
 

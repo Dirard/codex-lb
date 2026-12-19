@@ -1171,6 +1171,14 @@ A refusal is 429 with `Retry-After` in whole seconds until the slot a new reques
 
 Design: [api-key-request-pools](../../../../specs/api-key-request-pools.md).
 
+## OpenAI GPT-Live 1.2
+
+External OpenAI-compatible model sources can opt into the GA Live WebRTC API by enabling the Live capability and mapping `gpt-live-1.2` in the admin. The source keeps its project API key encrypted in the existing credential store and must use an HTTPS base URL. Clients POST their JSON WebRTC offer to `/v1/live/sessions`; codex-lb sends it upstream, returns the SDP answer and attaches a backend sideband at `/v1/live/sessions/{id}/attach` with the same project key. The subscription `/v1/live/calls` quicksilver route remains separate.
+
+Usage is authoritative after `session.closed`, whose `usage.seconds` is converted to the existing Live duration tariff. A sideband disconnect before that event leaves the reservation for reconciliation. The model-source API and dashboard expose `supportsLive` and a shortcut for adding `gpt-live-1.2`. No database migration is needed because the capability is stored in the existing provider configuration JSON.
+
+Design: [openai-live-1-2](../../../../specs/openai-live-1-2.md).
+
 ## API key forks (go-v1.15.0)
 
 The holder of a key can fork it: create child keys for their own services and manage them with the parent key as the bearer, without the dashboard.

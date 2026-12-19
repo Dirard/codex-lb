@@ -22,6 +22,7 @@ function createModelSource(overrides: Partial<ModelSource> = {}): ModelSource {
     supportsResponses: false,
     supportsAudioTranscriptions: false,
     supportsEmbeddings: false,
+    supportsLive: false,
     timeoutSeconds: null,
     maxConcurrency: null,
     stickyOnly: false,
@@ -87,6 +88,22 @@ describe("ModelSourceEditDialog", () => {
       inputPer1M: 0.5, outputPer1M: 1.5, contextWindow: 32768, maxOutputTokens: 4096,
       supportsStreaming: true, supportsTools: true, supportsVision: false,
     });
+  });
+
+  it("enables Live and adds the gpt-live-1.2 model mapping", async () => {
+    const user = userEvent.setup();
+    const onSubmit = vi.fn().mockResolvedValue(undefined);
+    renderWithProviders(
+      <ModelSourceEditDialog open busy={false} source={createModelSource()} onOpenChange={vi.fn()} onSubmit={onSubmit} />,
+    );
+    await user.click(screen.getByRole("checkbox", { name: "Live" }));
+    await user.click(screen.getByRole("button", { name: "Add gpt-live-1.2" }));
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(onSubmit).toHaveBeenCalledTimes(1));
+    expect(onSubmit.mock.calls[0][1]).toMatchObject({ supportsLive: true });
+    expect(onSubmit.mock.calls[0][1].models).toEqual(
+      expect.arrayContaining([expect.objectContaining({ model: "gpt-live-1.2" })]),
+    );
   });
 
   it("prefills existing fields including pricing and models", () => {

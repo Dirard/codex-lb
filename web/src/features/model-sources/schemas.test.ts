@@ -53,6 +53,7 @@ describe("ModelSourceSchema", () => {
     expect(parsed.id).toBe("src_vllm");
     expect(parsed.supportsAudioTranscriptions).toBe(true);
     expect(parsed.supportsEmbeddings).toBe(true);
+    expect(parsed.supportsLive).toBe(false);
     expect(parsed.models[0].model).toBe("local-coder");
   });
 
@@ -63,6 +64,13 @@ describe("ModelSourceSchema", () => {
     const parsed = ModelSourceSchema.parse(withoutEmbeddings);
 
     expect(parsed.supportsEmbeddings).toBe(false);
+  });
+
+  it("defaults Live to disabled for older source responses", () => {
+    const withoutLive: Record<string, unknown> = { ...BASE_SOURCE };
+    delete withoutLive.supportsLive;
+
+    expect(ModelSourceSchema.parse(withoutLive).supportsLive).toBe(false);
   });
 });
 
@@ -84,11 +92,13 @@ describe("ModelSourceCreateRequestSchema", () => {
       supportsResponses: true,
       supportsAudioTranscriptions: true,
       supportsEmbeddings: true,
+      supportsLive: true,
       models: [{ model: "deepseek-v4-flash" }],
     });
 
     expect(parsed.supportsAudioTranscriptions).toBe(true);
     expect(parsed.supportsEmbeddings).toBe(true);
+    expect(parsed.supportsLive).toBe(true);
     expect(parsed.models[0].model).toBe("deepseek-v4-flash");
   });
 });

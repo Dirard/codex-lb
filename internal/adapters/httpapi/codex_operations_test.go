@@ -169,6 +169,9 @@ func TestCodexOperationsRoutesAuthenticateAndDispatch(t *testing.T) {
 	if control.Code != http.StatusOK || len(provider.targets) != 1 || provider.targets[0].Account.ID != "acct" {
 		t.Fatalf("control failed: %d %+v", control.Code, provider.targets)
 	}
+	if preflight := request(http.MethodOptions, "/v1/live/sessions", nil, "", false); preflight.Code != http.StatusNoContent || preflight.Header().Get("Access-Control-Allow-Methods") != "POST" {
+		t.Fatalf("OpenAI Live session preflight is not registered: %d %+v", preflight.Code, preflight.Header())
+	}
 }
 
 type codexTestAdmission struct{}

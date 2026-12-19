@@ -48,6 +48,7 @@ type ModelSource struct {
 	Responses      bool                      `json:"supportsResponses"`
 	Audio          bool                      `json:"supportsAudioTranscriptions"`
 	Embeddings     bool                      `json:"supportsEmbeddings"`
+	SupportsLive   bool                      `json:"supportsLive"`
 	TimeoutSeconds int                       `json:"timeoutSeconds,omitempty"`
 	MaxConcurrency int                       `json:"maxConcurrency,omitempty"`
 	ProviderConfig ModelSourceProviderConfig `json:"providerConfig,omitempty"`
@@ -69,6 +70,9 @@ type ModelSourceProviderConfig struct {
 	// GrokAccountID names the video-pool account a Grok subscription source
 	// borrows its token from; other kinds leave it empty.
 	GrokAccountID string `json:"grokAccountId,omitempty"`
+	// Live persists the external OpenAI Live capability in the existing
+	// provider configuration JSON. It mirrors ModelSource.SupportsLive.
+	Live bool `json:"live,omitempty"`
 }
 
 type ModelSourceModel struct {
@@ -94,12 +98,19 @@ type ModelSourceModel struct {
 }
 
 func (source ModelSource) Validate() error {
+	// Live was added after provider configuration already existed. Accept a
+	// source loaded from that configuration while validating the public
+	// capability field as well.
+	source.SupportsLive = source.SupportsLive || source.ProviderConfig.Live
 	source.Name = strings.TrimSpace(source.Name)
 	if source.ID == "" || source.Name == "" || len(source.Name) > 128 {
 		return fmt.Errorf("%w: model source id and name are required", ErrInvalid)
 	}
 	switch source.Kind {
 	case ModelSourceOpenAICompatible:
+		if source.SupportsLive && strings.TrimSpace(source.BaseURL) == "" {
+			return fmt.Errorf("%w: Live model sources need an HTTPS base URL", ErrInvalid)
+		}
 	case ModelSourceZAI:
 		if source.Audio || source.Embeddings {
 			return fmt.Errorf("%w: Z.AI sources support Chat Completions and Responses only", ErrInvalid)
@@ -117,16 +128,24 @@ func (source ModelSource) Validate() error {
 	default:
 		return fmt.Errorf("%w: unsupported model source kind", ErrInvalid)
 	}
+	if source.SupportsLive {
+		if source.Kind != ModelSourceOpenAICompatible {
+			return fmt.Errorf("%w: only OpenAI-compatible sources support Live", ErrInvalid)
+		}
+	}
 	if source.Kind != ModelSourceGrokSubscription && source.ProviderConfig.GrokAccountID != "" {
 		return fmt.Errorf("%w: only Grok subscription sources name a Grok account", ErrInvalid)
 	}
-	if !source.Chat && !source.Responses && !source.Audio && !source.Embeddings {
+	if !source.Chat && !source.Responses && !source.Audio && !source.Embeddings && !source.SupportsLive {
 		return fmt.Errorf("%w: model source needs at least one protocol", ErrInvalid)
 	}
 	parsed, err := url.Parse(strings.TrimSpace(source.BaseURL))
 	if err != nil || parsed.Scheme != "http" && parsed.Scheme != "https" || parsed.Host == "" ||
 		parsed.RawQuery != "" || parsed.Fragment != "" || parsed.User != nil {
 		return fmt.Errorf("%w: model source base URL must be absolute HTTP(S)", ErrInvalid)
+	}
+	if source.SupportsLive && parsed.Scheme != "https" {
+		return fmt.Errorf("%w: Live model source base URL must use HTTPS", ErrInvalid)
 	}
 	if source.TimeoutSeconds < 0 || source.TimeoutSeconds > 86400 || source.MaxConcurrency < 0 || source.MaxConcurrency > 100000 {
 		return fmt.Errorf("%w: invalid model source timeout or concurrency", ErrInvalid)
@@ -147,6 +166,11 @@ func (source ModelSource) Validate() error {
 				return fmt.Errorf("%w: duplicate or empty model mapping", ErrInvalid)
 			}
 			seen[name] = true
+		}
+	}
+	if source.SupportsLive {
+		if _, ok := source.Model("gpt-live-1.2"); !ok {
+			return fmt.Errorf("%w: Live model source needs an enabled gpt-live-1.2 model", ErrInvalid)
 		}
 	}
 	return validateProviderConfig(source.ProviderConfig)

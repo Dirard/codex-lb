@@ -185,6 +185,39 @@ func TestModelSourceValidationFailures(t *testing.T) {
 	}
 }
 
+func TestModelSourceLiveCapabilityRequiresOpenAIKeyAndModel(t *testing.T) {
+	repository := struct {
+		Repository
+		*modelSourceMemory
+	}{nil, newModelSourceMemory()}
+	server := New(repository, testCipher{}, Config{}, nil)
+	mux := http.NewServeMux()
+	server.registerModelSourceRoutes(mux)
+	call := func(body string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest("POST", "/api/model-sources/", strings.NewReader(body))
+		r.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		mux.ServeHTTP(w, r)
+		return w
+	}
+	withoutKey := call(`{"name":"live","baseUrl":"https://api.openai.com/v1","supportsLive":true,"models":[{"model":"gpt-live-1.2"}]}`)
+	if withoutKey.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("Live source without key accepted: %d %s", withoutKey.Code, withoutKey.Body.String())
+	}
+	withoutModel := call(`{"name":"live","baseUrl":"https://api.openai.com/v1","apiKey":"k","supportsLive":true,"models":[{"model":"gpt-4.1"}]}`)
+	if withoutModel.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("Live source without model accepted: %d %s", withoutModel.Code, withoutModel.Body.String())
+	}
+	created := call(`{"name":"live","baseUrl":"https://api.openai.com/v1","apiKey":"k","supportsLive":true,"models":[{"model":"gpt-live-1.2"}]}`)
+	var source domain.ModelSource
+	if created.Code != http.StatusOK || json.Unmarshal(created.Body.Bytes(), &source) != nil || !source.SupportsLive || !source.ProviderConfig.Live {
+		t.Fatalf("Live source create failed: %d %s", created.Code, created.Body.String())
+	}
+	if bytes.Contains(created.Body.Bytes(), []byte(`"k"`)) {
+		t.Fatal("Live source response disclosed the API key")
+	}
+}
+
 func TestModelSourceRejectsNonPublicDestinationsByDefault(t *testing.T) {
 	repository := struct {
 		Repository

@@ -32,6 +32,8 @@ export type ModelSourceKind = "openai_compatible" | "zai" | "grok_subscription";
 // A Grok subscription source always talks to xAI; the server rejects any other URL.
 export const GROK_TEXT_BASE_URL = "https://api.x.ai/v1";
 
+export const OPENAI_LIVE_MODEL = "gpt-live-1.2";
+
 // A Grok account is named by its label, else its e-mail, else its id.
 export function grokAccountName(account: { label: string; email: string; id: string }): string {
   return account.label || account.email || account.id;
@@ -50,6 +52,7 @@ export type ModelSourceDraft = {
   supportsResponses: boolean;
   supportsAudioTranscriptions: boolean;
   supportsEmbeddings: boolean;
+  supportsLive: boolean;
   supportsStreaming: boolean;
   supportsTools: boolean;
   supportsVision: boolean;
@@ -74,6 +77,7 @@ export const initialModelSourceDraft: ModelSourceDraft = {
   supportsResponses: false,
   supportsAudioTranscriptions: false,
   supportsEmbeddings: false,
+  supportsLive: false,
   supportsStreaming: true,
   supportsTools: false,
   supportsVision: false,
@@ -94,7 +98,13 @@ export function modelSourceDraftReducer(
   patch: Partial<ModelSourceDraft>,
 ): ModelSourceDraft {
   if (patch.kind === "zai") {
-    return { ...state, ...patch, supportsAudioTranscriptions: false, supportsEmbeddings: false };
+    return {
+      ...state,
+      ...patch,
+      supportsAudioTranscriptions: false,
+      supportsEmbeddings: false,
+      supportsLive: false,
+    };
   }
   if (patch.kind === "grok_subscription") {
     return {
@@ -104,6 +114,7 @@ export function modelSourceDraftReducer(
       supportsResponses: true,
       supportsAudioTranscriptions: false,
       supportsEmbeddings: false,
+      supportsLive: false,
     };
   }
   return { ...state, ...patch };
@@ -307,6 +318,7 @@ export function draftFromSource(source: ModelSource): ModelSourceDraft {
     supportsResponses: source.supportsResponses,
     supportsAudioTranscriptions: source.supportsAudioTranscriptions,
     supportsEmbeddings: source.supportsEmbeddings,
+    supportsLive: source.supportsLive || source.providerConfig?.live === true,
     supportsStreaming: firstModel?.supportsStreaming ?? true,
     supportsTools: firstModel?.supportsTools ?? false,
     supportsVision: firstModel?.supportsVision ?? false,

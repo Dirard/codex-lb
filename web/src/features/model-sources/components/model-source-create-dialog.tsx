@@ -65,6 +65,7 @@ export function ModelSourceCreateDialog({
       supportsResponses: draft.supportsResponses,
       supportsAudioTranscriptions: draft.supportsAudioTranscriptions,
       supportsEmbeddings: draft.supportsEmbeddings,
+      supportsLive: draft.supportsLive,
       models: modelInputsFromForm(values, draft),
     };
     await onSubmit(payload);

@@ -14,7 +14,7 @@ const maxCodexResourceOwners = 100_000
 
 func (s *Store) SaveCodexResourceOwner(ctx context.Context, owner application.CodexResourceOwner) error {
 	now := time.Now().UTC()
-	if owner.ResourceType != application.CodexResourceFile && owner.ResourceType != application.CodexResourceRealtime || len(owner.ResourceID) == 0 ||
+	if owner.ResourceType != application.CodexResourceFile && owner.ResourceType != application.CodexResourceRealtime && owner.ResourceType != application.CodexResourceOpenAILive || len(owner.ResourceID) == 0 ||
 		len(owner.ResourceID) > 512 || strings.TrimSpace(owner.ResourceID) == "" ||
 		owner.KeyID == "" || owner.AccountID == "" || !owner.ExpiresAt.After(now) ||
 		owner.ExpiresAt.After(now.Add(30*24*time.Hour)) {
@@ -71,7 +71,7 @@ func (s *Store) SaveCodexResourceOwner(ctx context.Context, owner application.Co
 
 func (s *Store) GetCodexResourceOwner(ctx context.Context, resourceType, resourceID, keyID string, now time.Time) (application.CodexResourceOwner, error) {
 	var owner application.CodexResourceOwner
-	if resourceType != application.CodexResourceFile && resourceType != application.CodexResourceRealtime || resourceID == "" || keyID == "" || now.IsZero() {
+	if resourceType != application.CodexResourceFile && resourceType != application.CodexResourceRealtime && resourceType != application.CodexResourceOpenAILive || resourceID == "" || keyID == "" || now.IsZero() {
 		return owner, ErrNotFound
 	}
 	var expires int64

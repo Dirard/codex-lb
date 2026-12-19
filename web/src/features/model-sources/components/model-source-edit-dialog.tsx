@@ -195,6 +195,7 @@ function ModelSourceEditForm({ source, busy, onSubmit, onClose }: ModelSourceEdi
       supportsResponses: draft.supportsResponses,
       supportsAudioTranscriptions: draft.supportsAudioTranscriptions,
       supportsEmbeddings: draft.supportsEmbeddings,
+      supportsLive: draft.supportsLive,
     };
 
     if (modelIdsChanged || hasAnyModelDraftChange(draftChangeFlags)) {

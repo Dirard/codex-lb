@@ -14,6 +14,7 @@ import (
 const (
 	CodexResourceFile       = "file"
 	CodexResourceRealtime   = "realtime_call"
+	CodexResourceOpenAILive = "openai_live_session"
 	MaxRealtimeMessageBytes = 4 << 20
 	MaxRealtimeCallBytes    = 1 << 20
 	transcriptionModel      = "gpt-4o-transcribe"
@@ -92,6 +93,13 @@ type CodexRealtimeSessionRequest struct {
 // upstream text frame so the session can add up its usage.
 type CodexRealtimeSessionProvider interface {
 	RealtimeSession(context.Context, CodexOperationTarget, CodexRealtimeSessionRequest, CodexRealtimeConnection, func([]byte)) error
+}
+
+// OpenAILiveProvider creates and observes GA OpenAI Live WebRTC sessions.
+// It is separate from the ChatGPT subscription quicksilver provider.
+type OpenAILiveProvider interface {
+	CreateOpenAILiveSession(context.Context, CodexOperationTarget, []byte) (CodexOperationResult, string, error)
+	ObserveOpenAILiveSession(context.Context, CodexOperationTarget, string, func([]byte)) error
 }
 
 type CodexRealtimeRequest struct {

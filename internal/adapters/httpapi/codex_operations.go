@@ -105,8 +105,12 @@ func (h *CodexOperationsHandler) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /v1/realtime/client_secrets/{$}", h.createRealtimeClientSecret)
 	mux.HandleFunc("POST /v1/live/calls", h.createAppLiveCall)
 	mux.HandleFunc("POST /v1/live/calls/{$}", h.createAppLiveCall)
+	mux.HandleFunc("POST /v1/live/sessions", h.createOpenAILiveSession)
+	mux.HandleFunc("POST /v1/live/sessions/{$}", h.createOpenAILiveSession)
 	mux.HandleFunc("OPTIONS /v1/live/calls", h.realtimeCallPreflight)
 	mux.HandleFunc("OPTIONS /v1/live/calls/{$}", h.realtimeCallPreflight)
+	mux.HandleFunc("OPTIONS /v1/live/sessions", h.realtimeCallPreflight)
+	mux.HandleFunc("OPTIONS /v1/live/sessions/{$}", h.realtimeCallPreflight)
 	mux.HandleFunc("POST /v1/live/client_secrets", h.createRealtimeClientSecret)
 	mux.HandleFunc("POST /v1/live/client_secrets/{$}", h.createRealtimeClientSecret)
 }

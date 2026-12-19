@@ -22,6 +22,11 @@ export const ModelSourceModelSchema = z.object({
   updatedAt: z.iso.datetime({ offset: true }),
 });
 
+export const ModelSourceProviderConfigSchema = z.object({
+  grokAccountId: z.string().min(1).optional(),
+  live: z.boolean().optional(),
+});
+
 export const ModelSourceSchema = z.object({
   id: z.string(),
   name: z.string(),
@@ -33,9 +38,10 @@ export const ModelSourceSchema = z.object({
   supportsResponses: z.boolean(),
   supportsAudioTranscriptions: z.boolean().default(false),
   supportsEmbeddings: z.boolean().default(false),
+  supportsLive: z.boolean().default(false),
   timeoutSeconds: z.number().int().positive().nullable().default(null),
   maxConcurrency: z.number().int().positive().nullable().default(null),
-  providerConfig: z.object({ grokAccountId: z.string().optional() }).optional(),
+  providerConfig: ModelSourceProviderConfigSchema.optional(),
   /** Conversations started on the source stay on it when its limit runs out. */
   stickyOnly: z.boolean().default(false),
   createdAt: z.iso.datetime({ offset: true }),
@@ -74,11 +80,12 @@ export const ModelSourceCreateRequestSchema = z.object({
   supportsResponses: z.boolean().optional(),
   supportsAudioTranscriptions: z.boolean().optional(),
   supportsEmbeddings: z.boolean().optional(),
+  supportsLive: z.boolean().optional(),
   timeoutSeconds: z.number().int().positive().nullable().optional(),
   maxConcurrency: z.number().int().positive().nullable().optional(),
   // A Grok subscription source names the signed-in Grok account it borrows
   // its token from; the server then fills its models from xAI.
-  providerConfig: z.object({ grokAccountId: z.string().min(1) }).optional(),
+  providerConfig: ModelSourceProviderConfigSchema.optional(),
   models: z.array(ModelSourceModelInputSchema).default([]),
 });
 
@@ -91,8 +98,10 @@ export const ModelSourceUpdateRequestSchema = z.object({
   supportsResponses: z.boolean().optional(),
   supportsAudioTranscriptions: z.boolean().optional(),
   supportsEmbeddings: z.boolean().optional(),
+  supportsLive: z.boolean().optional(),
   timeoutSeconds: z.number().int().positive().nullable().optional(),
   maxConcurrency: z.number().int().positive().nullable().optional(),
+  providerConfig: ModelSourceProviderConfigSchema.optional(),
   models: z.array(ModelSourceModelInputSchema).optional(),
 });
 

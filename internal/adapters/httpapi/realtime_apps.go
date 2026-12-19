@@ -208,6 +208,27 @@ func (h *CodexOperationsHandler) createAppLiveCall(w http.ResponseWriter, r *htt
 	h.writeResult(w, result, err, false)
 }
 
+func (h *CodexOperationsHandler) createOpenAILiveSession(w http.ResponseWriter, r *http.Request) {
+	allowRealtimeCallOrigin(w)
+	key, err := h.authenticate(r)
+	if err != nil {
+		writeProxyError(w, err)
+		return
+	}
+	if !h.admitPoolKey(w, r, key.ID) {
+		return
+	}
+	lease := h.bodies.lease(key.ID)
+	defer lease.release()
+	body, err := readOperationBody(w, r, lease, application.MaxRealtimeCallBytes)
+	if err != nil {
+		writeProxyError(w, err)
+		return
+	}
+	result, err := h.ops.CreateOpenAILiveSession(r.Context(), h.operationOptions(r, key.ID), body)
+	h.writeResult(w, result, err, false)
+}
+
 // createRealtimeClientSecret issues a client secret to a server that holds a
 // real API key; a client secret cannot mint another.
 func (h *CodexOperationsHandler) createRealtimeClientSecret(w http.ResponseWriter, r *http.Request) {

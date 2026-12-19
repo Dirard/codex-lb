@@ -3,6 +3,7 @@ import type { Control } from "react-hook-form";
 import { useTranslation } from "react-i18next";
 
 import { Checkbox } from "@/components/ui/checkbox";
+import { Button } from "@/components/ui/button";
 import { FormControl, FormField, FormItem, FormLabel, FormMessage } from "@/components/ui/form";
 import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
@@ -12,6 +13,7 @@ import type {
 } from "@/features/model-sources/components/model-source-form";
 import {
   modelSourceKind,
+  OPENAI_LIVE_MODEL,
   parseReasoningEffortsInput,
 } from "@/features/model-sources/components/model-source-form";
 
@@ -29,6 +31,7 @@ const CAPABILITY_TOGGLES = [
   ["supportsResponses", "modelSources.capabilities.responses"] as const,
   ["supportsAudioTranscriptions", "modelSources.capabilities.audioTranscriptions"] as const,
   ["supportsEmbeddings", "modelSources.capabilities.embeddings"] as const,
+  ["supportsLive", "modelSources.capabilities.live"] as const,
   ["supportsStreaming", "modelSources.capabilities.streaming"] as const,
   ["supportsTools", "modelSources.capabilities.tools"] as const,
   ["supportsVision", "modelSources.capabilities.vision"] as const,
@@ -128,9 +131,34 @@ export function ModelSourceFormFields({
         name="models"
         render={({ field }) => (
           <FormItem>
-	            <FormLabel>{t("apiKeys.table.models")}</FormLabel>
+	            <div className="flex items-center justify-between gap-2">
+              <FormLabel>{t("apiKeys.table.models")}</FormLabel>
+              {draft.supportsLive ? (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  className="h-7 text-xs"
+                  onClick={() => {
+                    const models = field.value
+                      .split(/[\n,]/)
+                      .map((model) => model.trim())
+                      .filter(Boolean);
+                    if (!models.includes(OPENAI_LIVE_MODEL)) {
+                      field.onChange([...models, OPENAI_LIVE_MODEL].join(", "));
+                    }
+                  }}
+                >
+                  {t("modelSources.actions.addLiveModel")}
+                </Button>
+              ) : null}
+            </div>
             <FormControl>
-              <Input {...field} placeholder="deepseek-v4-flash, local-coder" autoComplete="off" />
+              <Input
+                {...field}
+                placeholder={draft.supportsLive ? `${OPENAI_LIVE_MODEL}, other-model` : "deepseek-v4-flash, local-coder"}
+                autoComplete="off"
+              />
             </FormControl>
             <FormMessage />
           </FormItem>
@@ -228,7 +256,7 @@ export function ModelSourceFormFields({
           <label key={key} className="flex items-center gap-2 rounded-md border p-2 text-sm">
             <Checkbox
               checked={draft[key]}
-              disabled={draft.kind !== "openai_compatible" && ["supportsAudioTranscriptions", "supportsEmbeddings"].includes(key)}
+              disabled={draft.kind !== "openai_compatible" && ["supportsAudioTranscriptions", "supportsEmbeddings", "supportsLive"].includes(key)}
               onCheckedChange={(checked) =>
                 updateDraft({
                   [key]: checked === true,
