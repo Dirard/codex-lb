@@ -89,8 +89,8 @@ The per-key share SHALL bound the bytes one API key holds; the internal local-pr
   R9:
 The budget counts request-body bytes, not total process memory, and MUST NOT be presented as a hard process-memory limit.
 
-  R15:
-A request body SHALL keep arriving: each read that returns data moves the connection read deadline 10 s ahead, never past 2 minutes from the start of the body (the server ReadTimeout); a stalled upload SHALL end with 408 `request_body_timeout` and release its charge, and the deadline MUST NOT outlive the body into the response.
+  R16:
+An incomplete HTTP body SHALL time out after 10 seconds of inactivity or two minutes without completing a MiB. On routes without an operation-specific body maximum, each MiB received on the wire renews the two-minute window up to 30 minutes from the first read attempt. Limited operations keep their two-minute total. A timeout SHALL release the charge and return 408 `request_body_timeout` before dispatch. The message SHALL distinguish an expired upload window from inactivity. Successful responses SHALL outlive the upload deadline.
 
 Detailed Workflow:
 declared length: request with Content-Length --reject above route maximum or beyond the free budget--> checked length --read through the progress and charging readers--> body
@@ -100,7 +100,7 @@ Implementation Logic:
 1. `BodyBudget` (httpapi) holds `limit`, `keyLimit`, `used`, per-key `keys` map (only when `keyLimit < limit`), and a rejection counter under one mutex; it never blocks.
 2. `bodyLease` belongs to one request and key: `grow(n, all)` grants up to `n` bytes (all-or-nothing when `all`), `refund(n)` returns unused grant, `release()` returns everything and closes the lease; `release` is idempotent so deferred and explicit releases cannot double-free, and a closed lease grants nothing.
 3. `chargedReader` grants up to 64 KiB per read and refunds what the read did not return; when nothing can be granted it probes one byte: end of body admits the body exactly at the limit, any further byte is refused. It returns at most the route maximum; one more byte, read without charge, is 413. Its failure is sticky, so one body counts one refusal. Charged bytes therefore always cover the retained body (a blocked read holds at most its pending grant).
-4. `bodyLease.admit` checks a declared length (413 above the maximum, 503 beyond what the key may still charge) without reserving; `bodyLease.open` wraps `MaxBytesReader(r.Body)` in `progressReader`, which moves the connection read deadline 10 s ahead after every read that returns data (capped at 2 minutes from the start) and maps the deadline to 408 `request_body_timeout`; the deadline is not touched for empty bodies or after the body ends.
+4. `bodyLease.admit` checks the declared length without reserving it. `bodyLease.open` configures `progressReader` with the initial window and a hard stop. Each successful data read advances the idle deadline and counts actual bytes before gzip decoding. At each MiB checkpoint, renew from the current time without accumulating unused time. Set the earlier deadline through the response controller. Leave deadlines alone on EOF and empty bodies.
 5. `readProxyBody` (Responses, Chat, embeddings: identity or gzip, else 415), `readOperationBody` (operations do not decode Content-Encoding) and `parseTranscription` (multipart over the charging reader) all read through `open` and the charging reader; local errors (refusal, too large, timeout) are recognized before generic decode errors, and an invalid transcription field is not drained.
 6. Handlers create the lease after authentication and `defer lease.release()`.
 
@@ -122,7 +122,9 @@ internal/adapters/httpapi/body_budget_test.go
  - description: review finding 1 — four connections from two keys that declare 32 MiB and send nothing hold no budget, and requests from both keys are served
    requirements: R5
  - description: a stalled upload ends with 408 and releases its charge at the idle deadline; a slow but progressing upload is served and its response outlives the deadline (internal route test with a 200 ms idle)
-   requirements: R7, R15
+   requirements: R7, R16
+ - description: a progressing Responses upload crosses the initial window, a trickle times out and compressed bytes count before decoding. Verify a single dispatch on completion and released charges on failure.
+   requirements: R7, R16
  - description: a Responses body above 32 MiB is admitted within budget and refused with 503 on a 32 MiB share. The audio file limit still returns 413 within budget.
    requirements: R5, R6
  - description: unit — exact fit, sticky refusal counted once, the route maximum reports 413 before the budget, a declared length is checked but not reserved
@@ -200,6 +202,8 @@ Tests:
 
 12. [x] Review fixes (OpenSpec change `bound-stalled-request-bodies`): declared lengths checked, not reserved; progress deadline with 408; 413 before 503 past the maximum; overflow-safe key share; requirement rename and 1 GB wording; regression tests; re-measured bursts.
 
+13. [x] Verify and implement renewable deadlines for model uploads, update the runtime contract and operating notes (R16).
+
 Deferred:
 - Realtime live WebSocket messages (4 MiB, relayed one at a time) stay outside the budget until realtime sockets join a shared socket budget (NET-22).
 - WebSocket message buffers may have up to 1.25× their length in capacity; the charge counts length (part of the per-byte multiplier).
@@ -211,6 +215,10 @@ Deferred:
 None blocking.
 
 ## Decision log
+
+- 2026-12-18. Verified with a local TCP client sending 256 KiB every five seconds to the Responses route with a two-minute server ReadTimeout. The baseline returned 408 after 120.01 s with zero upstream calls. The new reader returned 200 after 135.16 s with one call to the stub. Declared, chunked, gzip, idle and trickle tests passed, including targeted race checks. `make check` and 21 binary contract tests passed.
+
+- 2026-12-18. Amend R15 as R16 after repeated 120 s HTTP failures on large Codex histories. The existing budget spec and focused route trace cover this local reader change, so separate reverse documentation, a wider mapping and the large-plan loop are unnecessary. Reuse the admission rules from `proxy-body-admission.md`. A MiB per two minutes permits slow links and keeps a trickle bounded. A 30-minute ceiling also bounds compressed streams that produce no useful data. No changes to running services.
 
 - 2026-12-12. [Model request admission](proxy-body-admission.md) removes the fixed HTTP and WebSocket size limits. R1, R5 and R11 now distinguish the configured minimum share from an operation limit.
 

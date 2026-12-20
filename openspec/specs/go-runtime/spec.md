@@ -1857,7 +1857,7 @@ Every proxy route that reads a request body SHALL charge it to the shared reques
 
 A declared Content-Length that exceeds the free budget or key share SHALL be refused before reading, without reserving any bytes. A gzip body SHALL be charged by decoded bytes. Where an operation has its own size limit (Codex control, file metadata, Realtime or Live session setup and warmup), a declared length above that limit SHALL receive 413 before reading. Reading past such a limit SHALL return 413 even when the last permitted byte fills the budget. The charge SHALL be released exactly once when the request finishes using the body, including on validation or upstream failure, cancellation, disconnect and mid-read rejection.
 
-A request body MUST keep arriving: when no byte arrives for 10 seconds, or the body is still incomplete 2 minutes after reading started (the server ReadTimeout), the request SHALL end with 408 `request_body_timeout` and release its charge. A body that keeps arriving more slowly is not cut short, and the deadline MUST NOT outlive the body into the response.
+An HTTP upload SHALL time out after 10 seconds without body data. An incomplete body SHALL have an initial two-minute window. For model operations without a fixed request size limit, each additional MiB received before decompression SHALL renew that window from the current time, up to 30 minutes from the start of reading. Size-limited operations retain the original two minutes. An expired deadline SHALL release the body's charge and return 408 `request_body_timeout` before dispatch, distinguishing inactivity from an expired upload window. Body deadlines MUST NOT interrupt the response.
 
 The budget SHALL default to one eighth of the sizing memory and never less than 64 MiB (128 MiB at exactly 1 GiB; about 120 MiB on a VPS reporting 960 MiB). One API key SHALL hold at most its share of the budget (50% by default, never less than the smaller of the budget and the 32 MiB share floor); keyless local traffic is one internal principal bounded only by the whole budget. `--body-memory-budget <size>` (at least 32 MiB) and `--body-memory-key-share <percent>` (1–100, where 100 disables the per-key bound) SHALL override the defaults; invalid values MUST fail startup naming the flag.
 
@@ -1893,7 +1893,15 @@ When the budget or the key's share cannot hold a body, the runtime SHALL return 
 #### Scenario: An upload stops arriving
 - **WHEN** a client sends part of a declared body and then nothing for 10 seconds
 - **THEN** the request ends with 408 `request_body_timeout` and its charge is released
-- **AND** a client that keeps sending slowly is served and its streamed response is not cut by the body deadline
+- **AND** a successful upload's streamed response continues beyond the body deadline
+
+#### Scenario: An active HTTP upload crosses two minutes
+- **WHEN** a client sends a large Responses history over three minutes, delivering one MiB every minute without an idle gap, and the request fits the budget
+- **THEN** the complete request is dispatched once, including for chunked and gzip uploads
+
+#### Scenario: A client sends only a trickle
+- **WHEN** a client keeps an incomplete upload active for two minutes with less than one MiB received in the window
+- **THEN** the server returns 408 and releases the charge even if the client advertised a larger body
 
 #### Scenario: Large model requests fit the available memory budget
 - **WHEN** a valid request larger than 32 MiB fits the free budget and key share, with a declared length, chunked transfer or gzip on a route that supports it
@@ -3407,3 +3415,29 @@ The Go runtime SHALL expose OpenAI API GPT-Live 1.2 through an authenticated `PO
 #### Scenario: Subscription Live remains isolated
 - **WHEN** a caller uses the existing ChatGPT subscription Live route
 - **THEN** codex-lb keeps its quicksilver subscription transport and never sends the ChatGPT credential to the OpenAI API source
+
+### Requirement: Audio continuations retain provider-compatible transport
+
+Автоматический выбор транспорта для ChatGPT subscription MUST учитывать
+структурированные аудиоблоки в `input`, включая блоки внутри результатов
+инструментов. При наличии аудиоблока и отсутствии явной настройки
+`upstream_stream_transport=http` прокси MUST использовать upstream WebSocket,
+включая продолжение треда после локального восстановления истории. Явная
+настройка `upstream_stream_transport=http` MUST сохранять HTTP-транспорт.
+
+#### Scenario: Audio continuation keeps WebSocket
+
+- GIVEN модель ChatGPT subscription поддерживает audio и transport policy равна
+  `smart`
+- AND request input содержит `input_audio` внутри tool output
+- AND continuation history была восстановлена локально
+- WHEN proxy выбирает upstream transport
+- THEN upstream transport равен WebSocket
+- AND поле `model` передаётся без подмены
+
+#### Scenario: Explicit HTTP remains authoritative
+
+- GIVEN transport policy явно настроена как `upstream_stream_transport=http`
+- AND request input содержит `input_audio`
+- WHEN proxy выбирает upstream transport
+- THEN upstream transport равен HTTP

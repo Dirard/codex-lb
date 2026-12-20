@@ -114,7 +114,13 @@ func responseTransport(options ResponseOptions, request responseRequest, setting
 	case "websocket":
 		return true, false
 	}
-	if account.Kind != domain.AccountChatGPT || options.NativeCodexClient || !(request.PreferWebsockets || options.NativeTransportHint) {
+	if account.Kind != domain.AccountChatGPT || !(request.PreferWebsockets || options.NativeTransportHint) {
+		return false, false
+	}
+	// Native Codex traffic historically uses HTTP for ordinary requests. Audio
+	// continuations are the exception because the subscription wire accepts
+	// them on the same WebSocket path as the direct client.
+	if options.NativeCodexClient && !request.RequiresAudio {
 		return false, false
 	}
 	policy := settings.HTTPTransportPolicy
@@ -126,6 +132,9 @@ func responseTransport(options ResponseOptions, request responseRequest, setting
 		return false, false
 	case "always_websocket":
 	default: // Validated smart/default policy; derived locality is not a wire signal.
+		if request.RequiresAudio {
+			return true, false
+		}
 		cache, _ := explicitPromptCacheKey(request.Object)
 		sticky := !hydrated && request.Previous != "" || cache != "" || options.SessionID != "" || options.ThreadID != "" || options.TurnState != ""
 		if !sticky {

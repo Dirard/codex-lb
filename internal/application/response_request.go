@@ -39,6 +39,7 @@ type responseRequest struct {
 	MaxOutput         int64
 	Input             []json.RawMessage
 	DeferredInput     bool
+	RequiresAudio     bool
 	FilePinned        bool
 	CompactionTrigger bool
 	// ImageGeneration selects among subscription accounts without model-catalog
@@ -58,6 +59,7 @@ func (request *responseRequest) loadInput() error {
 		return &ProxyError{Code: "invalid_request", Status: 400, Message: "Invalid Responses request"}
 	}
 	request.Input, request.DeferredInput = input, false
+	request.RequiresAudio = containsAudioInput(input)
 	return nil
 }
 
@@ -152,6 +154,7 @@ func parseResponse(body json.RawMessage, key domain.APIKey, settings domain.Runt
 		return request, bad
 	}
 	request.Input = input
+	request.RequiresAudio = containsAudioInput(input)
 	if domain.SupportsPersistentReasoning(request.Model) {
 		if err := request.applyReasoningUpdates(key); err != nil {
 			return request, err
@@ -166,6 +169,46 @@ func parseResponse(body json.RawMessage, key domain.APIKey, settings domain.Runt
 	request.ResponsesLite = inputUsesResponsesLite(input)
 	request.Input, request.DeferredInput = nil, true
 	return request, nil
+}
+
+func containsAudioInput(items []json.RawMessage) bool {
+	for _, item := range items {
+		if jsonContainsType(item, "input_audio") {
+			return true
+		}
+	}
+	return false
+}
+
+func jsonContainsType(raw json.RawMessage, wanted string) bool {
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.UseNumber()
+	var value any
+	if decoder.Decode(&value) != nil {
+		return false
+	}
+	var visit func(any) bool
+	visit = func(value any) bool {
+		switch value := value.(type) {
+		case map[string]any:
+			if kind, ok := value["type"].(string); ok && kind == wanted {
+				return true
+			}
+			for _, child := range value {
+				if visit(child) {
+					return true
+				}
+			}
+		case []any:
+			for _, child := range value {
+				if visit(child) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	return visit(value)
 }
 
 func validateCompactTrigger(input []json.RawMessage) (bool, error) {

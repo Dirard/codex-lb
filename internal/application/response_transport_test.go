@@ -56,6 +56,51 @@ func TestNativeWebSocketKeepsExternalProtocolDefaults(t *testing.T) {
 	}
 }
 
+func TestAudioContinuationPrefersWebSocketAfterHistoryHydration(t *testing.T) {
+	body := json.RawMessage(`{"model":"gpt-6.3-astra","previous_response_id":"resp_previous","input":[{"type":"function_call_output","call_id":"call_audio","output":[{"type":"input_audio","audio_url":"data:audio/wav;base64,AA=="}]}]}`)
+	request, err := parseResponse(body, domain.APIKey{}, domain.RuntimeSettings{}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !request.RequiresAudio {
+		t.Fatal("nested tool audio was not detected")
+	}
+	request.PreferWebsockets = true
+	settings := domain.RuntimeSettings{HTTPTransportPolicy: "smart"}
+	ws, fallback := responseTransport(ResponseOptions{}, request, settings, domain.APIKey{}, domain.Account{Kind: domain.AccountChatGPT}, body, true)
+	if !ws || fallback {
+		t.Fatalf("audio continuation transport ws=%v fallback=%v", ws, fallback)
+	}
+}
+
+func TestExplicitHTTPRemainsAuthoritativeForAudio(t *testing.T) {
+	body := json.RawMessage(`{"model":"gpt-6.3-astra","input":[{"type":"message","content":[{"type":"input_audio","audio_url":"data:audio/wav;base64,AA=="}]}]}`)
+	request, err := parseResponse(body, domain.APIKey{}, domain.RuntimeSettings{}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request.PreferWebsockets = true
+	settings := domain.RuntimeSettings{UpstreamStreamTransport: "http", HTTPTransportPolicy: "smart"}
+	ws, fallback := responseTransport(ResponseOptions{}, request, settings, domain.APIKey{}, domain.Account{Kind: domain.AccountChatGPT}, body, false)
+	if ws || fallback {
+		t.Fatalf("explicit HTTP was overridden ws=%v fallback=%v", ws, fallback)
+	}
+}
+
+func TestNativeAudioContinuationUsesWebSocket(t *testing.T) {
+	body := json.RawMessage(`{"model":"gpt-6.3-astra","previous_response_id":"resp_previous","input":[{"type":"function_call_output","output":[{"type":"input_audio","audio_url":"data:audio/wav;base64,AA=="}]}]}`)
+	request, err := parseResponse(body, domain.APIKey{}, domain.RuntimeSettings{}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request.PreferWebsockets = true
+	options := ResponseOptions{NativeCodexClient: true}
+	ws, fallback := responseTransport(options, request, domain.RuntimeSettings{HTTPTransportPolicy: "smart"}, domain.APIKey{}, domain.Account{Kind: domain.AccountChatGPT}, body, true)
+	if !ws || fallback {
+		t.Fatalf("native audio transport ws=%v fallback=%v", ws, fallback)
+	}
+}
+
 func TestLargeWebSocketKeepsProviderReferences(t *testing.T) {
 	opt := ResponseOptions{Transport: CapabilityTransportWebSocket, WebSocketMessageBytes: (14 << 20) + 1}
 	for _, input := range []string{

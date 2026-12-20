@@ -312,7 +312,8 @@ func TestStalledUploadReleasesItsChargeAtTheIdleDeadline(t *testing.T) {
 	}
 	payload, _ := io.ReadAll(response.Body)
 	response.Body.Close()
-	if response.StatusCode != http.StatusRequestTimeout || !strings.Contains(string(payload), "request_body_timeout") {
+	if response.StatusCode != http.StatusRequestTimeout || !strings.Contains(string(payload), "request_body_timeout") ||
+		!strings.Contains(string(payload), "stopped arriving") {
 		t.Fatalf("stalled upload: %d %s", response.StatusCode, payload)
 	}
 	for deadline := time.Now().Add(time.Second); p.bodies.Usage().UsedBytes != 0; time.Sleep(time.Millisecond) {
@@ -340,6 +341,36 @@ func TestStalledUploadReleasesItsChargeAtTheIdleDeadline(t *testing.T) {
 	}
 	if usage := p.bodies.Usage(); usage.UsedBytes != 0 || usage.Rejected != 0 {
 		t.Fatalf("usage = %+v", usage)
+	}
+}
+
+// Verify the upper bounds independently of how quickly the socket can send.
+func TestUploadDeadlineBounds(t *testing.T) {
+	for _, tt := range []struct {
+		name    string
+		maximum int64
+		bound   time.Duration
+	}{
+		{"model", 0, 30 * time.Minute},
+		{"control", 2 << 20, 2 * time.Minute},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			lease := NewBodyBudget(0, 0).lease("key")
+			defer lease.release()
+			r := httptest.NewRequest(http.MethodPost, "/", strings.NewReader("data"))
+			reader, err := lease.open(httptest.NewRecorder(), r, tt.maximum)
+			if err != nil {
+				t.Fatal(err)
+			}
+			p := reader.(*progressReader)
+			start := p.windowEnd.Add(-RequestBodyTimeout)
+			for elapsed := time.Minute; elapsed < tt.bound; elapsed += time.Minute {
+				p.extend(start.Add(elapsed), 1<<20)
+			}
+			if got := p.windowEnd.Sub(start); got != tt.bound {
+				t.Fatalf("last upload deadline = %v, want %v", got, tt.bound)
+			}
+		})
 	}
 }
 

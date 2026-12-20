@@ -16,12 +16,13 @@ import (
 // actually returns.
 const bodyChargeChunk = 64 << 10
 
-// A request body must keep arriving: a read that makes no progress for
-// bodyIdleTimeout ends the request, and a body is never read for longer than
-// RequestBodyTimeout, which the runtime also uses as its server ReadTimeout.
 const (
-	bodyIdleTimeout    = 10 * time.Second
+	bodyIdleTimeout = 10 * time.Second
+	// RequestBodyTimeout is the server's default and the time allowed
+	// to receive the next MiB of a large model upload.
 	RequestBodyTimeout = 2 * time.Minute
+	bodyProgressBytes  = 1 << 20
+	maxModelUploadTime = 30 * time.Minute
 )
 
 // BodyBudget bounds the request-body bytes that in-flight proxy requests
@@ -189,9 +190,15 @@ func (l *bodyLease) open(w http.ResponseWriter, r *http.Request, maximum int64) 
 		source = http.MaxBytesReader(w, r.Body, maximum)
 	}
 	if r.ContentLength != 0 {
-		end := time.Now().Add(RequestBodyTimeout)
-		progress := &progressReader{source: source, controller: http.NewResponseController(w), idle: l.budget.idleTimeout, end: end}
-		progress.extend()
+		now := time.Now()
+		progress := &progressReader{
+			source: source, controller: http.NewResponseController(w), idle: l.budget.idleTimeout,
+			windowEnd: now.Add(RequestBodyTimeout),
+		}
+		if maximum == 0 {
+			progress.hardStop = now.Add(maxModelUploadTime)
+		}
+		progress.extend(now, 0)
 		source = progress
 	}
 	return source, nil
@@ -267,21 +274,33 @@ func probeEnd(source io.Reader, failure func() error) error {
 	return failure()
 }
 
-// progressReader moves the connection's read deadline to idle after every read
-// that returns data, never past end, so a stalled upload ends the request and
-// releases what it was charged. Once the body has ended the deadline is left
-// alone: the server clears it for its own background read.
+// progressReader tracks bytes from the connection before decompression.
+// Leave the deadline alone at EOF so the server can start its background read.
 type progressReader struct {
-	source     io.Reader
-	controller *http.ResponseController
-	idle       time.Duration
-	end        time.Time
+	source        io.Reader
+	controller    *http.ResponseController
+	idle          time.Duration
+	windowEnd     time.Time
+	hardStop      time.Time // zero for operations with a fixed two-minute window
+	received      int
+	windowLimited bool
 }
 
-func (p *progressReader) extend() {
-	deadline := time.Now().Add(p.idle)
-	if deadline.After(p.end) {
-		deadline = p.end
+// Renew the window only on actual progress. A declared length earns no
+// time, and an early burst cannot bank time for a subsequent trickle.
+func (p *progressReader) extend(now time.Time, n int) {
+	p.received += n
+	if p.received >= bodyProgressBytes && !p.hardStop.IsZero() {
+		p.received %= bodyProgressBytes
+		p.windowEnd = now.Add(RequestBodyTimeout)
+		if p.windowEnd.After(p.hardStop) {
+			p.windowEnd = p.hardStop
+		}
+	}
+	deadline := now.Add(p.idle)
+	p.windowLimited = !deadline.Before(p.windowEnd)
+	if p.windowLimited {
+		deadline = p.windowEnd
 	}
 	// Unsupported writers (tests' recorders) keep the server's ReadTimeout.
 	_ = p.controller.SetReadDeadline(deadline)
@@ -290,10 +309,14 @@ func (p *progressReader) extend() {
 func (p *progressReader) Read(b []byte) (int, error) {
 	n, err := p.source.Read(b)
 	if errors.Is(err, os.ErrDeadlineExceeded) {
-		return n, &application.ProxyError{Code: "request_body_timeout", Status: 408, Message: "Request body stopped arriving"}
+		message := "Request body stopped arriving"
+		if p.windowLimited {
+			message = "Request body upload exceeded the time limit"
+		}
+		return n, &application.ProxyError{Code: "request_body_timeout", Status: 408, Message: message}
 	}
 	if n > 0 && err == nil {
-		p.extend()
+		p.extend(time.Now(), n)
 	}
 	return n, err
 }

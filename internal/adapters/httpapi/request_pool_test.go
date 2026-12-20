@@ -25,6 +25,7 @@ import (
 // controls the pool's clock.
 type poolRoute struct {
 	handler *httpapi.ProxyHandler
+	bodies  *httpapi.BodyBudget
 	store   *sqlite.Store
 	calls   *atomic.Int64
 }
@@ -65,9 +66,10 @@ func newPoolRoute(t *testing.T, pool *domain.RequestPool, fail bool) poolRoute {
 		return wireComplete(fmt.Sprintf("pool_%d", n), emit)
 	})
 	proxy := application.NewProxy(store, provider, vault, application.ProxyConfig{MaxStreams: 4, MaxQueued: 4, QueueTimeout: time.Second})
-	handler := httpapi.NewProxyHandler(store, proxy, nil)
+	bodies := httpapi.NewBodyBudget(0, 0)
+	handler := httpapi.NewProxyHandlerWithLimits(store, proxy, nil, httpapi.ProxyHandlerLimits{Bodies: bodies})
 	handler.ConfigureRequestPools(application.NewRequestPools())
-	return poolRoute{handler: handler, store: store, calls: calls}
+	return poolRoute{handler: handler, bodies: bodies, store: store, calls: calls}
 }
 
 func (p poolRoute) post(ctx context.Context, path string, stream bool) *httptest.ResponseRecorder {

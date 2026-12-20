@@ -912,8 +912,12 @@ Model requests share one budget across HTTP, multipart and Responses WebSocket.
 The former 32 MiB request and message ceiling and the 16 MiB ceiling on
 translation to Chat Completions have been removed. The proxy checks declared
 lengths before reading and charges bytes as they arrive, counting decoded
-gzip data. An HTTP upload that stalls for 10 seconds or exceeds two minutes
-ends with 408 `request_body_timeout`. Control operations, file metadata,
+gzip data. An HTTP upload that stalls for 10 seconds ends with 408
+`request_body_timeout`. Model uploads start with two minutes and get a fresh
+two minutes for every MiB received before decompression, up to 30 minutes
+in total. An incomplete upload that runs out of time returns the same
+408 code with a distinct time-limit message. Operations with their own body
+size limit retain the two-minute total. Control operations, file metadata,
 Realtime session setup, audio files and individual fields retain their own
 limits. Reverse proxies and upstream providers can enforce separate limits.
 
