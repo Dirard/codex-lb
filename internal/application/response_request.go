@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"maps"
 	"slices"
 	"strings"
@@ -14,6 +15,13 @@ import (
 )
 
 const maxReplayBytes = 8 << 20
+
+var (
+	errAccountBound     = errors.New("it refers to files or state of its account")
+	errOpaqueItems      = errors.New("it contains items that cannot be replayed")
+	errIncompleteReplay = errors.New("its complete history is not known")
+)
+
 const defaultOutputTokenEstimate = 2048
 
 type ProxyError struct {
@@ -337,7 +345,7 @@ func accountBoundDecoded(raw json.RawMessage) bool {
 				if key == "file_id" || key == "file_ids" || key == "container_id" || key == "vector_store_id" || key == "vector_store_ids" || key == "call_id" && value["type"] == "input_audio" {
 					return true
 				}
-				if key == "type" && (child == "item_reference" || child == "compaction") {
+				if key == "type" && child == "item_reference" {
 					return true
 				}
 				if visit(child) {
@@ -413,11 +421,11 @@ func replayBody(request responseRequest, history responseContext) (json.RawMessa
 		return nil, err
 	}
 	if providerConversationBound(request.Object["conversation"]) {
-		return nil, errors.New("provider conversation state cannot be replayed")
+		return nil, errAccountBound
 	}
 	items := append(slices.Clone(history.Items), request.Input...)
 	if accountBoundItems(items) {
-		return nil, errors.New("account-bound input cannot be replayed")
+		return nil, errAccountBound
 	}
 	prepared := make([]json.RawMessage, 0, len(items))
 	pending := map[[2]string]bool{}
@@ -431,6 +439,7 @@ func replayBody(request responseRequest, history responseContext) (json.RawMessa
 		_ = json.Unmarshal(object["call_id"], &callID)
 		callKind, isOutput := compactCallKind(kind)
 		pair := [2]string{callKind, callID}
+		encrypted := false
 		switch kind {
 		case "reasoning":
 			// Encrypted reasoning is account-bound. The full messages and completed
@@ -464,10 +473,20 @@ func replayBody(request responseRequest, history responseContext) (json.RawMessa
 				return nil, errors.New("a finished compaction cannot be replayed")
 			}
 		default:
-			return nil, errors.New("unsupported replay item")
+			if !replayCodexItem(kind, object) {
+				return nil, fmt.Errorf("%.40q items cannot be replayed", kind)
+			}
+			encrypted = encryptedContext(kind, item)
+			if encrypted && request.PreserveReasoning {
+				return nil, errors.New("encrypted context of a model source cannot be replayed")
+			}
 		}
-		delete(object, "id")
-		delete(object, "encrypted_content")
+		if kind != "image_generation_call" { // Its ID is required and names an inline result.
+			delete(object, "id")
+		}
+		if !encrypted {
+			delete(object, "encrypted_content")
+		}
 		encoded, err := json.Marshal(object)
 		if err != nil {
 			return nil, err

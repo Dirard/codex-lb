@@ -9,26 +9,39 @@ import (
 // replayLiteBundle admits only self-contained tool declarations. Function JSON
 // schemas are data, not account references; hosted storage/MCP tools stay pinned.
 func replayLiteBundle(object map[string]json.RawMessage) bool {
-	if compactString(object["role"]) != "developer" || !replayFields(object, "type", "role", "tools", "id") {
-		return false
-	}
+	return compactString(object["role"]) == "developer" && replayFields(object, "type", "role", "tools", "id") && replayTools(object["tools"], true)
+}
+
+// replayTools checks a list of tool declarations. Only the outer list may hold
+// namespaces and hosted web search.
+func replayTools(raw json.RawMessage, outer bool) bool {
 	var tools []map[string]json.RawMessage
-	if json.Unmarshal(object["tools"], &tools) != nil || tools == nil {
+	if json.Unmarshal(raw, &tools) != nil || tools == nil {
 		return false
 	}
 	for _, tool := range tools {
 		kind := compactString(tool["type"])
+		if !outer && kind != "function" && kind != "custom" {
+			return false
+		}
 		switch kind {
+		case "namespace":
+			if !replayFields(tool, "type", "name", "description", "tools") || !replayNamedTool(tool) || !replayTools(tool["tools"], false) {
+				return false
+			}
 		case "function":
-			if !replayFields(tool, "type", "name", "description", "parameters", "strict") || !replayNamedTool(tool) {
+			if !replayFields(tool, "type", "name", "description", "parameters", "strict", "defer_loading") || !replayNamedTool(tool) {
 				return false
 			}
 			var schema map[string]json.RawMessage
-			var strict *bool
+			var strict, deferred *bool
 			if raw := tool["parameters"]; len(raw) != 0 && json.Unmarshal(raw, &schema) != nil {
 				return false
 			}
 			if raw := tool["strict"]; len(raw) != 0 && json.Unmarshal(raw, &strict) != nil {
+				return false
+			}
+			if raw := tool["defer_loading"]; len(raw) != 0 && json.Unmarshal(raw, &deferred) != nil {
 				return false
 			}
 		case "custom":
@@ -65,6 +78,39 @@ func replayLiteBundle(object map[string]json.RawMessage) bool {
 		}
 	}
 	return true
+}
+
+// replayCodexItem recognizes the Codex items that carry their whole content and
+// belong to no tool call pair. ChatGPT accounts read each other's compaction
+// items and encrypted agent messages (checked on 2026-12-21). References to
+// files and containers inside them are found by accountBoundItems.
+func replayCodexItem(kind string, item map[string]json.RawMessage) bool {
+	filled := func(name string) bool { return strings.TrimSpace(compactString(item[name])) != "" }
+	switch kind {
+	case "agent_message":
+		var parts []json.RawMessage
+		return filled("author") && filled("recipient") && json.Unmarshal(item["content"], &parts) == nil && len(parts) != 0
+	case "compaction", "compaction_summary", "context_compaction":
+		return filled("encrypted_content")
+	case "configuration_update", "web_search_call", "tool_search_call":
+		return true
+	case "tool_search_output":
+		return replayTools(item["tools"], true)
+	case "image_generation_call":
+		return filled("result") // Without it only the account knows the image.
+	}
+	return false
+}
+
+// encryptedContext reports an item whose meaning is only in its encrypted part.
+func encryptedContext(kind string, raw json.RawMessage) bool {
+	switch kind {
+	case "compaction", "compaction_summary", "context_compaction":
+		return true
+	case "agent_message":
+		return strings.Contains(string(raw), `"encrypted_content"`)
+	}
+	return false
 }
 
 func replayFields(object map[string]json.RawMessage, allowed ...string) bool {
@@ -117,7 +163,7 @@ func replayNamedTool(tool map[string]json.RawMessage) bool {
 }
 
 func replayWebSearch(tool map[string]json.RawMessage, kind string) bool {
-	if !replayFields(tool, "type", "filters", "search_context_size", "user_location") {
+	if !replayFields(tool, "type", "filters", "search_context_size", "user_location", "external_web_access", "indexed_web_access", "search_content_types") {
 		return false
 	}
 	if raw := tool["search_context_size"]; len(raw) != 0 && string(raw) != "null" &&

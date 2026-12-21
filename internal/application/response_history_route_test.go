@@ -21,7 +21,8 @@ func unreadableContext() []byte {
 
 // Stored history is read after dispatch. An unreadable history no longer fails
 // a same-owner turn the provider can serve from its own state; the next
-// continuation is stored without context and cross-account replay stays closed.
+// continuation is stored without context, and a quota refusal asks the client
+// for the whole conversation instead of replaying the tail elsewhere.
 func TestUnreadableStoredHistoryKeepsOwnerTurnAndClosesReplay(t *testing.T) {
 	proxy, store, stub := proxyFixture(t)
 	ctx := context.Background()
@@ -48,7 +49,7 @@ func TestUnreadableStoredHistoryKeepsOwnerTurnAndClosesReplay(t *testing.T) {
 	}
 	_, err = proxy.Respond(ctx, application.ResponseOptions{KeyID: "key-test"}, body, nil)
 	var failure *application.ProxyError
-	if !errors.As(err, &failure) || failure.Code != "quota_failover_requires_context" || len(stub.accounts) != 2 {
+	if !errors.As(err, &failure) || failure.Code != "previous_response_not_found" || len(stub.accounts) != 2 {
 		t.Fatalf("unreadable history was replayed elsewhere: %v attempts=%v", err, stub.accounts)
 	}
 }

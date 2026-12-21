@@ -11,7 +11,8 @@ import (
 )
 
 // compactReplay verifies complete neutral history before clearing the old
-// owner's anchors. It never treats a trimmed delta as a complete conversation.
+// owner's anchors. Without previous_response_id the request is the complete
+// conversation and moves as the owner got it; a trimmed delta never does.
 func (s *CodexOperations) compactReplay(ctx context.Context, prepared, original json.RawMessage, owner *domain.Continuation) (json.RawMessage, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -20,54 +21,54 @@ func (s *CodexOperations) compactReplay(ctx context.Context, prepared, original 
 	_ = json.Unmarshal(prepared, &request.Object)
 	_ = json.Unmarshal(request.Object["input"], &request.Input)
 	if !compactReplayFields(request.Object) || accountBoundItems(request.Input) {
-		return nil, replayUnavailable()
+		return nil, replayUnavailable(errAccountBound)
 	}
 	trigger := len(request.Input) > 0 && compactItemType(request.Input[len(request.Input)-1]) == "compaction_trigger"
 	if trigger {
 		request.Input = request.Input[:len(request.Input)-1]
 	}
 	if !compactNeutralItems(request.Input) {
-		return nil, replayUnavailable()
+		return nil, replayUnavailable(errOpaqueItems)
 	}
 	var history responseContext
-	if owner != nil {
+	if owner != nil && strings.TrimSpace(compactString(request.Object["previous_response_id"])) != "" {
 		var source map[string]json.RawMessage
 		_ = json.Unmarshal(original, &source)
 		input, err := responseInput(source["input"])
 		if err != nil {
-			return nil, replayUnavailable()
+			return nil, replayUnavailable(errIncompleteReplay)
 		}
 		if trigger {
 			input = input[:len(input)-1]
 		}
 		if !compactItemsEqual(input, request.Input) {
-			return nil, replayUnavailable() // Trim/image elision severed full-resend evidence.
+			return nil, replayUnavailable(errIncompleteReplay) // Trim/image elision severed full-resend evidence.
 		}
 		if len(owner.ContextEncrypted) != 0 {
 			if history, err = s.storedContext(owner); err != nil {
-				return nil, replayUnavailable()
+				return nil, replayUnavailable(errIncompleteReplay)
 			}
 			if accountBoundItems(history.Items) || !compactNeutralItems(history.Items) {
-				return nil, replayUnavailable()
+				return nil, replayUnavailable(errOpaqueItems)
 			}
 		}
 		if len(history.Items) > 0 {
 			stored, current := compactComparableItems(history.Items), compactComparableItems(request.Input)
 			if len(stored) == 0 {
-				return nil, replayUnavailable()
+				return nil, replayUnavailable(errIncompleteReplay)
 			}
 			if len(current) >= len(stored) && compactItemsEqual(current[:len(stored)], stored) {
 				history.Items = nil // The client already included the complete retained prefix.
 			} else if !compactInputDelta(request.Input) {
-				return nil, replayUnavailable()
+				return nil, replayUnavailable(errIncompleteReplay)
 			}
 		} else if !compactFullResend(request.Input, trigger) {
-			return nil, replayUnavailable()
+			return nil, replayUnavailable(errIncompleteReplay)
 		}
 	}
 	replay, err := replayBody(request, history)
 	if err != nil {
-		return nil, replayUnavailable()
+		return nil, replayUnavailable(err)
 	}
 	var object map[string]json.RawMessage
 	_ = json.Unmarshal(replay, &object)
@@ -77,7 +78,7 @@ func (s *CodexOperations) compactReplay(ctx context.Context, prepared, original 
 		input = append(input, json.RawMessage(`{"type":"compaction_trigger"}`))
 	}
 	if compactInputSize(input) > compactTokenBudget*4 {
-		return nil, replayUnavailable() // A retry must not silently discard restored history.
+		return nil, replayUnavailable(errIncompleteReplay) // A retry must not silently discard restored history.
 	}
 	object["input"], _ = json.Marshal(input)
 	return json.Marshal(object)

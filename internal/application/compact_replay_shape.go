@@ -23,11 +23,8 @@ func compactNeutralItems(items []json.RawMessage) bool {
 		if status != "" && status != "completed" && status != "failed" {
 			return false
 		}
-		if raw := item["internal_chat_message_metadata_passthrough"]; len(raw) != 0 && string(raw) != "null" {
-			var metadata map[string]string
-			if json.Unmarshal(raw, &metadata) != nil || len(metadata) != 1 || metadata["turn_id"] == "" {
-				return false
-			}
+		if !compactNeutralMetadata(item["metadata"]) || !compactNeutralMetadata(item["internal_chat_message_metadata_passthrough"]) {
+			return false
 		}
 		switch kind {
 		case "additional_tools":
@@ -37,7 +34,7 @@ func compactNeutralItems(items []json.RawMessage) bool {
 		case "", "message":
 			role := compactString(item["role"])
 			phase := compactString(item["phase"])
-			if !replayFields(item, "type", "role", "id", "content", "status", "phase", "internal_chat_message_metadata_passthrough") ||
+			if !replayFields(item, "type", "role", "id", "content", "status", "phase", "metadata", "internal_chat_message_metadata_passthrough") ||
 				!slices.Contains([]string{"user", "assistant", "developer", "system"}, role) ||
 				!slices.Contains([]string{"", "commentary", "final_answer"}, phase) || !compactNeutralContent(item["content"], role == "assistant") {
 				return false
@@ -48,7 +45,7 @@ func compactNeutralItems(items []json.RawMessage) bool {
 				field = "input"
 			}
 			var argument string
-			if !replayFields(item, "type", "id", "name", "call_id", field, "status", "caller", "internal_chat_message_metadata_passthrough") || !replayDirectCaller(item) ||
+			if !replayFields(item, "type", "id", "name", "namespace", "call_id", field, "encrypted_function_args", "status", "caller", "metadata", "internal_chat_message_metadata_passthrough") || !replayDirectCaller(item) ||
 				strings.TrimSpace(compactString(item["name"])) == "" || json.Unmarshal(item[field], &argument) != nil || string(item[field]) == "null" || status == "failed" {
 				return false
 			}
@@ -57,7 +54,7 @@ func compactNeutralItems(items []json.RawMessage) bool {
 				return false
 			}
 		case "function_call_output", "custom_tool_call_output", "apply_patch_call_output":
-			if !replayFields(item, "type", "id", "call_id", "output", "status", "caller", "internal_chat_message_metadata_passthrough") || !replayDirectCaller(item) {
+			if !replayFields(item, "type", "id", "name", "namespace", "call_id", "output", "status", "caller", "metadata", "internal_chat_message_metadata_passthrough") || !replayDirectCaller(item) {
 				return false
 			}
 			if kind == "apply_patch_call_output" && (len(item["output"]) == 0 || string(item["output"]) == "null") && (status == "completed" || status == "failed") {
@@ -68,10 +65,19 @@ func compactNeutralItems(items []json.RawMessage) bool {
 				return false
 			}
 		default:
-			return false
+			if !replayCodexItem(kind, item) {
+				return false
+			}
 		}
 	}
 	return true
+}
+
+// compactNeutralMetadata admits the notes that Codex keeps about an item; every
+// release adds some.
+func compactNeutralMetadata(raw json.RawMessage) bool {
+	var metadata map[string]json.RawMessage
+	return len(raw) == 0 || json.Unmarshal(raw, &metadata) == nil
 }
 
 func compactNeutralContent(raw json.RawMessage, assistant bool) bool {

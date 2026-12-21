@@ -220,7 +220,7 @@ func (s *CodexOperations) moveCompaction(ctx context.Context, key domain.APIKey,
 		return domain.Account{}, nil, responseRequest{}, err
 	}
 	if fileOwner != nil || owner != nil && owner.FilePinned || audioRefused && keepsStickyConversation(owner, account) {
-		return fail(replayUnavailable())
+		return fail(replayUnavailable(errAccountBound))
 	}
 	if owner != nil {
 		if _, err := s.strictOwnerAccount(ctx, key.ID, owner.AccountID, owner.AccountGeneration, owner.RouteRevision); err != nil {
@@ -243,7 +243,7 @@ func (s *CodexOperations) moveCompaction(ctx context.Context, key domain.APIKey,
 		return fail(err)
 	}
 	if request.FilePinned {
-		return fail(replayUnavailable()) // Provider-bound state stays on its account.
+		return fail(replayUnavailable(errAccountBound)) // Provider-bound state stays on its account.
 	}
 	request.CompactionTrigger = true // Compact is subscription-only.
 	request.SkipAudioRefusers = audioRefused
