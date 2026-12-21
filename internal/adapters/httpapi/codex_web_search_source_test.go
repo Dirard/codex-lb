@@ -41,11 +41,14 @@ var zaiStream = strings.Join([]string{
 	`data: {"type":"response.completed","response":{"id":"resp_glm","status":"completed","output":[{"type":"function_call","id":"fc_call_glm","call_id":"call_glm","name":"lookup","namespace":"mcp__demo","arguments":"{\"key\": \"alpha\"}","status":"completed"}],"usage":{"input_tokens":431,"input_tokens_details":{"cached_tokens":0},"output_tokens":15,"output_tokens_details":{"reasoning_tokens":0},"tool_usage":{"web_search":{"num_requests":1}},"total_tokens":446}}}`,
 }, "\n\n") + "\n\n"
 
+const subscriptionPath, sourcePath = "/codex/", "/api/v1/"
+
 type glmFixture struct {
 	server *httptest.Server
 	store  *sqlite.Store
 	mu     sync.Mutex
 	sent   []string
+	refuse string // Path part of the provider that is out of quota.
 }
 
 // newGLMFixture serves the model from one loopback source; the subscription
@@ -72,8 +75,14 @@ func newGLMAndSubscriptionFixture(t *testing.T, change func(*domain.ModelSource)
 		body, _ := io.ReadAll(r.Body)
 		f.mu.Lock()
 		f.sent = append(f.sent, string(body))
-		n := len(f.sent)
+		n, refused := len(f.sent), f.refuse != "" && strings.Contains(r.URL.Path, f.refuse)
 		f.mu.Unlock()
+		if refused {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = io.WriteString(w, `{"error":{"type":"`+map[bool]string{true: "usage_limit_reached", false: "insufficient_quota"}[f.refuse == subscriptionPath]+`","code":"insufficient_quota","message":"limit"}}`)
+			return
+		}
 		w.Header().Set("Content-Type", "text/event-stream")
 		if strings.HasSuffix(r.URL.Path, "/chat/completions") {
 			_, _ = io.WriteString(w, `data: {"id":"chat_glm","choices":[{"index":0,"delta":{"role":"assistant","content":"done"},"finish_reason":"stop"}]}`+"\n\n"+
@@ -269,55 +278,127 @@ func TestReasoningWithoutEffortNeedsNoReasoningModel(t *testing.T) {
 	}
 }
 
-// A chat keeps its provider. A model of another one is refused with that
-// reason, not with a missing price or permission.
-func TestChatNamesItsProviderWhenTheModelBelongsToAnother(t *testing.T) {
-	f := newGLMAndSubscriptionFixture(t, nil)
-	glm := codexGLMRequest(codexGLMTools, "high")
-	gpt := strings.Replace(glm, "glm-5.3", "gpt-6-luna", 1)
-	for _, step := range []struct {
-		name, chat, body string
-		answered         bool
-	}{
-		{"GLM starts a chat", "a", glm, true},
-		{"GPT in the GLM chat", "a", gpt, false},
-		{"GLM goes on", "a", glm, true},
-		{"GPT starts a chat", "b", gpt, true},
-		{"GLM in the GPT chat", "b", glm, false},
-		{"GPT goes on", "b", gpt, true},
-	} {
-		before := len(f.requests())
-		status, answer := f.sendIn(t, step.chat, step.body)
-		sent := len(f.requests()) - before
-		if step.answered && (status != http.StatusOK || sent != 1) {
-			t.Fatalf("%s: %d %s", step.name, status, answer)
-		}
-		if !step.answered && (status != http.StatusBadRequest || sent != 0 || !strings.Contains(answer, `"model_not_available"`) || !strings.Contains(answer, "start a new chat")) {
-			t.Fatalf("%s: %d, %d upstream, %s", step.name, status, sent, answer)
+// turn sends a request in a chat and checks the refusal, if one is expected:
+// final, with the reason in words and without an upstream request.
+func (f *glmFixture) turn(t *testing.T, name, chat, body string, status int, reason ...string) {
+	t.Helper()
+	before := len(f.requests())
+	got, answer := f.sendIn(t, chat, body)
+	sent := len(f.requests()) - before
+	if got != status || (sent != 0) != (status == http.StatusOK || status == http.StatusTooManyRequests) {
+		t.Fatalf("%s: %d, %d upstream: %s", name, got, sent, answer)
+	}
+	for _, text := range reason {
+		if !strings.Contains(answer, text) {
+			t.Fatalf("%s: no %q in %s", name, text, answer)
 		}
 	}
 }
 
+var (
+	glmTurn = codexGLMRequest(codexGLMTools, "high")
+	gptTurn = strings.Replace(glmTurn, "glm-5.3", "gpt-6-luna", 1)
+)
+
+func compactionOf(turn string) string {
+	return strings.Replace(turn, `"text":"look up alpha"}]}`, `"text":"look up alpha"}]},{"type":"compaction_trigger"}`, 1)
+}
+
+// A chat keeps its provider. A model of another one is refused with that
+// reason, not with a missing price or permission.
+func TestChatNamesItsProviderWhenTheModelBelongsToAnother(t *testing.T) {
+	const code, advice = `"model_not_available"`, "start a new chat"
+	t.Run("both directions", func(t *testing.T) {
+		f := newGLMAndSubscriptionFixture(t, nil)
+		f.turn(t, "GLM starts a chat", "a", glmTurn, 200)
+		f.turn(t, "GPT in the GLM chat", "a", gptTurn, 400, code, advice)
+		f.turn(t, "GLM goes on", "a", glmTurn, 200)
+		f.turn(t, "GPT starts a chat", "b", gptTurn, 200)
+		f.turn(t, "GLM in the GPT chat", "b", glmTurn, 400, code, advice)
+		f.turn(t, "compaction for GLM in the GPT chat", "b", compactionOf(glmTurn), 400, code, advice)
+		f.turn(t, "GPT goes on", "b", gptTurn, 200)
+	})
+	for name, tc := range map[string]struct{ path, own, other string }{
+		"GPT out of quota": {subscriptionPath, gptTurn, glmTurn},
+		"GLM out of quota": {sourcePath, glmTurn, gptTurn},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newGLMAndSubscriptionFixture(t, nil)
+			f.turn(t, "first turn", "a", tc.own, 200)
+			f.mu.Lock()
+			f.refuse = tc.path
+			f.mu.Unlock()
+			if status, answer := f.sendIn(t, "a", tc.own); status == http.StatusOK {
+				t.Fatalf("quota refusal: %d %s", status, answer)
+			}
+			f.turn(t, "the other provider's model", "a", tc.other, 400, code, advice)
+			f.turn(t, "the advice", "b", tc.other, 200)
+		})
+	}
+	t.Run("a model that nobody serves", func(t *testing.T) {
+		f := newGLMAndSubscriptionFixture(t, nil)
+		f.turn(t, "GLM starts a chat", "a", glmTurn, 200)
+		ctx := context.Background()
+		source, err := f.store.GetModelSource(ctx, "src_glm")
+		if err != nil {
+			t.Fatal(err)
+		}
+		source.Models[0].Model = "glm-5.4"
+		if err := f.store.SaveModelSource(ctx, source, nil); err != nil {
+			t.Fatal(err)
+		}
+		f.turn(t, "the retired model", "a", glmTurn, 404, code, "No permitted account")
+		f.turn(t, "the new model", "a", strings.Replace(glmTurn, "glm-5.3", "glm-5.4", 1), 200)
+	})
+	t.Run("a refused chat may use another source of its provider", func(t *testing.T) {
+		f := newGLMAndSubscriptionFixture(t, nil)
+		f.turn(t, "GLM starts a chat", "a", glmTurn, 200)
+		f.mu.Lock()
+		f.refuse = sourcePath
+		f.mu.Unlock()
+		_, _ = f.sendIn(t, "a", glmTurn)
+		f.mu.Lock()
+		f.refuse = ""
+		f.mu.Unlock()
+		ctx := context.Background()
+		second, err := f.store.GetModelSource(ctx, "src_glm")
+		if err != nil {
+			t.Fatal(err)
+		}
+		credential, err := f.store.GetAccountCredential(ctx, "src_glm")
+		if err != nil {
+			t.Fatal(err)
+		}
+		second.ID, second.Name, credential.AccountID = "src_glm2", "Z.AI 2", "src_glm2"
+		second.Models = append([]domain.ModelSourceModel(nil), second.Models...)
+		second.Models[0].Model = "glm-5.4"
+		if err := f.store.SaveModelSource(ctx, second, &credential); err != nil {
+			t.Fatal(err)
+		}
+		f.turn(t, "a model of the second source", "a", strings.Replace(glmTurn, "glm-5.3", "glm-5.4", 1), 200)
+	})
+}
+
 // Codex compacts a chat remotely when its provider is named OpenAI. A source
-// cannot do that; the answer says what to change.
+// cannot do that; the answer says what to change, over HTTP and WebSocket.
 func TestCompactionOfASourceChatNamesTheReason(t *testing.T) {
-	trigger := strings.Replace(codexGLMRequest(codexGLMTools+","+cachedWebSearch, "max"), `"text":"look up alpha"}]}`, `"text":"look up alpha"}]},{"type":"compaction_trigger"}`, 1)
-	refused := func(t *testing.T, f *glmFixture, chat string) {
+	const code, setting = `"compaction_unsupported"`, `capabilities = { remote_compaction = `
+	overWebSocket := func(t *testing.T, f *glmFixture) {
 		t.Helper()
-		before := len(f.requests())
-		status, answer := f.sendIn(t, chat, trigger)
-		if status != http.StatusBadRequest || !strings.Contains(answer, `"compaction_unsupported"`) || !strings.Contains(answer, "remote_compaction") {
-			t.Fatalf("%s: %d %s", chat, status, answer)
-		}
-		if sent := len(f.requests()) - before; sent != 0 {
-			t.Fatalf("%s: %d upstream requests", chat, sent)
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		defer cancel()
+		client := interruptConnection(t, ctx, f.server, "/backend-api/codex/responses")
+		interruptWrite(t, ctx, client, strings.Replace(compactionOf(glmTurn), `{"model"`, `{"type":"response.create","model"`, 1))
+		if frame := string(interruptExpect(t, ctx, client, "error")); !strings.Contains(frame, code) || !strings.Contains(frame, setting) || !strings.Contains(frame, `"status":400`) {
+			t.Fatalf("WebSocket: %s", frame)
 		}
 	}
-	f := newGLMAndSubscriptionFixture(t, nil)
-	if status, answer := f.sendIn(t, "known", codexGLMRequest(codexGLMTools, "max")); status != http.StatusOK {
-		t.Fatalf("turn: %d %s", status, answer)
-	}
-	refused(t, f, "known")
-	refused(t, f, "unknown")
-	refused(t, newGLMFixture(t, nil), "source only")
+	both := newGLMAndSubscriptionFixture(t, nil)
+	both.turn(t, "GLM turn", "known", glmTurn, 200)
+	both.turn(t, "known chat", "known", compactionOf(glmTurn), 400, code, setting)
+	both.turn(t, "unknown chat", "unknown", compactionOf(glmTurn), 400, code, setting)
+	overWebSocket(t, both)
+	only := newGLMFixture(t, nil)
+	only.turn(t, "source only", "unknown", compactionOf(glmTurn), 400, code, setting)
+	overWebSocket(t, only)
 }

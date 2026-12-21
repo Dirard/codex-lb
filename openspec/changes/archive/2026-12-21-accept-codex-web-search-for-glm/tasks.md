@@ -7,4 +7,4 @@
 ## 2. Verification
 
 - [x] 2.1 Route tests with the Codex request.
-- [ ] 2.2 Gates, strict OpenSpec validation and release notes.
+- [x] 2.2 Gates, strict OpenSpec validation and release notes.

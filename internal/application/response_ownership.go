@@ -87,7 +87,7 @@ func (p *Proxy) accountCandidates(ctx context.Context, keyID string, request *re
 		if request.CompactionTrigger && scoped.Kind != domain.AccountChatGPT {
 			return nil, compactionUnsupported()
 		}
-		if scoped.Kind == domain.AccountChatGPT && canonicalModel(owner.Model) != canonicalModel(model) && p.onlySourcesServe(ctx, keyID, model) {
+		if scoped.Kind == domain.AccountChatGPT && canonicalModel(owner.Model) != canonicalModel(model) && p.onlyAnotherProviderServes(ctx, keyID, scoped, model) {
 			return nil, chatOfAnotherProvider()
 		}
 		if _, err := FilterCapabilityAccounts(route, []domain.Account{scoped}, owner.AccountID); err != nil {
@@ -99,13 +99,16 @@ func (p *Proxy) accountCandidates(ctx context.Context, keyID string, request *re
 			return nil, err
 		}
 		price, err := p.ResolvePrice(ctx, scoped, model)
-		if errors.Is(err, ErrModelNotServed) {
+		if errors.Is(err, ErrModelNotServed) && p.onlyAnotherProviderServes(ctx, keyID, scoped, model) {
 			return nil, chatOfAnotherProvider()
 		}
 		if err != nil {
 			return nil, err
 		}
 		return []accountCandidate{{account: scoped, price: price}}, nil
+	}
+	if request.CompactionTrigger && owner == nil && previous.ID == "" && p.onlySourcesServe(ctx, keyID, model) {
+		return nil, compactionUnsupported()
 	}
 	accounts, err := p.store.QuotaCandidateAccounts(ctx, keyID)
 	if err != nil {
@@ -240,6 +243,10 @@ func (p *Proxy) accountCandidates(ctx context.Context, keyID string, request *re
 		choices = append(choices, entry)
 	}
 	if len(choices) == 0 {
+		// A quota refusal lets a chat change its account, not its provider.
+		if owner != nil && p.onlyAnotherProviderServes(ctx, keyID, previous, model) {
+			return nil, chatOfAnotherProvider()
+		}
 		if blockedByData {
 			return nil, &ProxyError{Code: "additional_quota_data_unavailable", Status: 429, Message: "No fresh additional quota data available for the requested model"}
 		}
@@ -347,6 +354,22 @@ func (p *Proxy) onlySourcesServe(ctx context.Context, keyID, model string) bool 
 	})
 }
 
+// onlyAnotherProviderServes reports whether the provider of a chat's account
+// lacks the model while a permitted account of another provider serves it.
+func (p *Proxy) onlyAnotherProviderServes(ctx context.Context, keyID string, account domain.Account, model string) bool {
+	if account.Kind == domain.AccountChatGPT {
+		return p.onlySourcesServe(ctx, keyID, model)
+	}
+	if _, err := p.ResolvePrice(ctx, account, model); !errors.Is(err, ErrModelNotServed) {
+		return false
+	}
+	accounts, err := p.store.QuotaCandidateAccounts(ctx, keyID)
+	return err == nil && slices.ContainsFunc(accounts, func(other domain.Account) bool {
+		_, err := p.ResolvePrice(ctx, other, model)
+		return err == nil
+	})
+}
+
 // chatOfAnotherProvider refuses a model that the owner of the chat lacks: a
 // chat never changes its provider, and without this reason the operator looks
 // for a missing price or permission.
@@ -356,7 +379,7 @@ func chatOfAnotherProvider() error {
 
 // compactionUnsupported refuses to compact a chat of a model source.
 func compactionUnsupported() error {
-	return &ProxyError{Code: "compaction_unsupported", Status: 400, Message: "The provider of this model cannot compact the chat; set remote_compaction = \"unsupported\" for this provider in Codex, so that Codex compacts it itself"}
+	return &ProxyError{Code: "compaction_unsupported", Status: 400, Message: "The provider of this model cannot compact the chat; set capabilities = { remote_compaction = \"unsupported\" } for this provider in Codex, so that Codex compacts it itself"}
 }
 
 // modelNotAvailable refuses a model that no permitted account serves.

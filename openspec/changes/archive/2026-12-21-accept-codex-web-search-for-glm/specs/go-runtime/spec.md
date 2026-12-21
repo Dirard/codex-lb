@@ -8,7 +8,7 @@ Codex declares a `web_search` tool with `external_web_access` in every request: 
 
 A `reasoning` object without an effort SHALL NOT require the reasoning capability and SHALL be left out for a model without it.
 
-A chat SHALL stay with its provider. When its owner does not serve the requested model and another permitted provider does, the client SHALL receive 400 `model_not_available` with a message that tells it to start a new chat. A `compaction_trigger` for a model that only a source serves, or in a chat of a source, SHALL be answered with 400 `compaction_unsupported` and a message that names the Codex setting for local compaction.
+A chat SHALL stay with its provider. When its owner does not serve the requested model and another permitted provider does, the client SHALL receive 400 `model_not_available` with a message that tells it to start a new chat, for a turn and for a compaction, and also after a quota refusal when no account of its own provider can take the chat. A model that no permitted account serves keeps its 404. A `compaction_trigger` in a chat of a source, or in a chat without an owner for a model that only a source serves, SHALL be answered with 400 `compaction_unsupported` and a message that names the Codex setting for local compaction.
 
 A Responses request that is rejected before dispatch because its model source lacks a requested capability, protocol or reasoning effort SHALL be answered with status 400 and a message that names the reason, so that a client does not repeat it. It SHALL NOT be charged or held for reconciliation.
 

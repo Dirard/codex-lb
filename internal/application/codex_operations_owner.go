@@ -63,6 +63,9 @@ func (s *CodexOperations) compactAccount(ctx context.Context, options CodexOpera
 		if err != nil {
 			return domain.Account{}, nil, nil, nil, err
 		}
+		if account.Kind == domain.AccountChatGPT && s.accountAdmissionProxy != nil && s.accountAdmissionProxy.onlySourcesServe(ctx, key.ID, request.Model) {
+			return domain.Account{}, nil, nil, nil, chatOfAnotherProvider()
+		}
 		_, _, err = filterCatalogAccounts(s.Catalog, &request, []domain.Account{account}, account.ID, true)
 	} else {
 		if s.selectCompact == nil {
@@ -73,9 +76,6 @@ func (s *CodexOperations) compactAccount(ctx context.Context, options CodexOpera
 			return domain.Account{}, nil, nil, nil, err
 		}
 		account, lease, err = s.selectCompact(ctx, key.ID, &request, settings, domain.Account{}, nil, affinity.preferredAccountID())
-		if err != nil && s.accountAdmissionProxy != nil && s.accountAdmissionProxy.onlySourcesServe(ctx, key.ID, request.Model) {
-			err = compactionUnsupported()
-		}
 	}
 	if err != nil {
 		return domain.Account{}, nil, nil, nil, err
