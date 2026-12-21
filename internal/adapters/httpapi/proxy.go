@@ -291,6 +291,10 @@ func providerFailureMessage(code string) string {
 		return application.ImagesOnlyError().Message
 	case "invalid_api_key":
 		return "Invalid or expired API key"
+	case "unsupported_capability":
+		return "The selected model does not support a tool or feature that this request needs"
+	case "reasoning_effort_unsupported":
+		return "The selected model does not support the requested reasoning effort"
 	case "upstream_timeout":
 		return "The upstream provider did not start answering within the time limit"
 	case "upstream_unavailable":

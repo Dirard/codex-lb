@@ -59,7 +59,10 @@ func sourceCapabilities(source domain.ModelSource, model domain.ModelSourceModel
 		// Grok models always reason; the request adapter fits or removes the
 		// effort, and xAI runs web searches itself.
 		capabilities.Reasoning = true
-		capabilities.AllowedHostedTools = append(capabilities.AllowedHostedTools, "web_search")
+		capabilities.AllowedHostedTools = append(capabilities.AllowedHostedTools, hostedWebSearch)
+	}
+	if source.Kind == domain.ModelSourceZAI && protocol == upstream.ProtocolResponses {
+		capabilities.AllowedHostedTools = append(capabilities.AllowedHostedTools, hostedWebSearch) // Z.AI runs it.
 	}
 	if source.Kind == domain.ModelSourceZAI && protocol == upstream.ProtocolChatCompletions {
 		capabilities.EnableGLMThinking = true
