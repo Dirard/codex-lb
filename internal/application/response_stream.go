@@ -21,6 +21,18 @@ type responseOutput struct {
 	firstTokenMS int64
 }
 
+// ResponseStartupEvent reports an event that precedes model output and may
+// still be followed by a refusal: the response lifecycle and Codex telemetry,
+// which chatgpt.com sends before it refuses a request
+// (specs/audio-capable-routing.md R5).
+func ResponseStartupEvent(kind string) bool {
+	switch kind {
+	case "response.created", "response.in_progress", "codex.rate_limits", "codex.response.metadata":
+		return true
+	}
+	return false
+}
+
 func newResponseOutput(emit func(ResponseEvent) error, openPrelude func() (ResponsePrelude, error)) *responseOutput {
 	return &responseOutput{emit: emit, openPrelude: openPrelude, started: time.Now()}
 }
@@ -42,7 +54,8 @@ func (o *responseOutput) send(event ResponseEvent) error {
 	case "response.completed", "response.failed", "response.incomplete":
 		o.terminal = &event
 		return nil
-	case "response.created", "response.in_progress":
+	}
+	if ResponseStartupEvent(event.Type) {
 		if !o.visible {
 			if o.preludeCount >= MaxResponsePreludeEvents || len(event.Data) > MaxResponsePreludeEventBytes {
 				return &ProxyError{Code: "response_prelude_limit_exceeded", Status: 502, Message: "Upstream response startup exceeds the supported event limit"}

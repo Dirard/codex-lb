@@ -75,7 +75,7 @@ When the turn cannot move, the client SHALL receive status 400, code `invalid_va
 `codex.rate_limits` and `codex.response.metadata` that arrive before any other output SHALL be buffered with the response prelude. They SHALL reach the client in order with the first later event, and SHALL be discarded with an attempt that is sent elsewhere.
 
   R6:
-Compaction SHALL follow R2 to R4 for its own request.
+Compaction SHALL follow R2 to R4 for its own request. A compaction with an owner SHALL be rebuilt under the existing compaction replay rules, which SHALL accept inline `input_audio` (a `data:audio/` URL) and still reject uploaded files.
 
 Files And Functions:
  - planned: internal/application/audio_routing.go - refusal check and memory

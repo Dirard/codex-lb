@@ -28,7 +28,10 @@ func (p *Proxy) resolveOwner(ctx context.Context, options ResponseOptions, reque
 		return resolved, nil, err
 	}
 	owner := resolved.Owner
-	if owner == nil || len(owner.ContextEncrypted) == 0 {
+	// Without previous_response_id the request is the complete conversation,
+	// even when a thread alias names its owner; adding the stored history would
+	// double it (specs/audio-capable-routing.md R8).
+	if request.Previous == "" || owner == nil || len(owner.ContextEncrypted) == 0 {
 		return resolved, nil, nil
 	}
 	encrypted := owner.ContextEncrypted
@@ -244,6 +247,9 @@ func (p *Proxy) accountCandidates(ctx context.Context, keyID string, request *re
 			return nil, modelNotAvailable()
 		}
 		return nil, domain.ErrNoAccounts
+	}
+	if request.RequiresAudio {
+		choices = p.audio.accepting(choices, model, now)
 	}
 	return choices, nil
 }

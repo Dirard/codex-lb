@@ -88,6 +88,9 @@ type ProviderFailure struct {
 	Dispatched              bool
 	WebSocketHTTPFallback   bool
 	RejectedBeforeExecution bool
+	// AudioRefused is only true for the provider's explicit refusal of audio
+	// input by this account.
+	AudioRefused bool
 	// LimitHeaders are upstream reset headers for an image-limit refusal; the
 	// HTTP adapter passes them to the client.
 	LimitHeaders map[string][]string

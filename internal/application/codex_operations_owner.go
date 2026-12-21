@@ -53,6 +53,7 @@ func (s *CodexOperations) compactAccount(ctx context.Context, options CodexOpera
 	_ = json.Unmarshal(request.Object["service_tier"], &request.Tier)
 	_ = json.Unmarshal(request.Object["input"], &request.Input)
 	request.ResponsesLite = inputUsesResponsesLite(request.Input)
+	request.RequiresAudio = containsAudioInput(request.Input)
 	var account domain.Account
 	var lease *accountLease
 	var affinity *requestAffinity

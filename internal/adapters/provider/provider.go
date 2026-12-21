@@ -388,7 +388,7 @@ func (a *Adapter) call(
 			if firstEventMS == 0 && !(target.Capabilities.Protocol == upstream.ProtocolChatCompletions && event.Type == "response.created") {
 				firstEventMS = max(1, time.Since(started).Milliseconds())
 			}
-			if event.Type != "response.created" && event.Type != "response.in_progress" && event.Type != "response.completed" && event.Type != "response.failed" && event.Type != "response.incomplete" && event.Type != "error" {
+			if !application.ResponseStartupEvent(event.Type) && event.Type != "response.completed" && event.Type != "response.failed" && event.Type != "response.incomplete" && event.Type != "error" {
 				observed = true
 			}
 			return emit(application.ResponseEvent{Type: event.Type, Data: event.Data})

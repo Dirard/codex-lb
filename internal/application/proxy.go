@@ -88,6 +88,7 @@ type Proxy struct {
 	Capabilities        *CapabilityRouter
 	compact             *CodexOperations
 	stateless           statelessResponses
+	audio               audioRefusals
 
 	// sessions closes when drain or retirement began: long-lived client
 	// sessions end at their next idle point. Retirement alone keeps admission
@@ -429,7 +430,13 @@ func (p *Proxy) Respond(ctx context.Context, options ResponseOptions, body json.
 		}
 		uncharged := !result.UsageKnown && !result.UsageReported || result.UsageKnown && result.Usage.InputTokens == 0 && result.Usage.OutputTokens == 0
 		quota := quotaFailure(result, callErr)
-		safeZero := !output.visible && !result.OutputObserved && uncharged && (quota || imageLimitRefusal(result, callErr) || missingPreviousResponse(result, callErr))
+		audioRefused := audioInputRefused(callErr)
+		if audioRefused {
+			p.audio.remember(account, request.Model, time.Now())
+		} else if request.RequiresAudio && callErr == nil && !result.Failed {
+			p.audio.forget(account, request.Model)
+		}
+		safeZero := !output.visible && !result.OutputObserved && uncharged && (quota || audioRefused || imageLimitRefusal(result, callErr) || missingPreviousResponse(result, callErr))
 		plan, settleErr := p.settlement(id, options, account, request, price, result, callErr, safeZero, started, attemptAt, queueMS, output.firstEventMS, output.firstTokenMS)
 		settled := !plan.RetainUncertain
 		if settleErr == nil && capabilityErr == nil && (quota || settled && callErr == nil && !result.Failed) {
@@ -513,6 +520,33 @@ func (p *Proxy) Respond(ctx context.Context, options ResponseOptions, body json.
 				return result, err
 			}
 			continue // Same account only; a lost cache is not a quota refusal.
+		}
+		if audioRefused && safeZero {
+			refusal := finishOutput(output, callErr)
+			if fileOwnerID != "" || keepsStickyConversation(owner, account) {
+				return result, refusal
+			}
+			if owner != nil {
+				if history, historyErr = storedHistory.get(); historyErr != nil {
+					return result, refusal
+				}
+				replay, err := audioReplayBody(&request, owner, history)
+				if errors.Is(err, errAudioHistoryMissing) && options.Transport == CapabilityTransportWebSocket {
+					// Codex answers with the complete conversation, which can move.
+					return result, &ProxyError{Code: "previous_response_not_found", Status: 409, Message: "Resend the full conversation without previous_response_id"}
+				}
+				if err != nil {
+					return result, refusal
+				}
+				wire, hydrated = replay, true
+			}
+			excluded[account.ID] = true
+			next, nextPrice, nextLease, err := p.selectAccountAdmitted(ctx, key.ID, &request, settings, route, nil, account, excluded, false, true)
+			if err != nil {
+				return result, refusal // No other permitted account can try it.
+			}
+			account, price, accountLease = next, nextPrice, nextLease
+			continue
 		}
 		if !quota {
 			if finalized.ContinuationErr != nil {

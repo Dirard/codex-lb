@@ -68,6 +68,16 @@ func (s *CodexOperations) CompactWithOptions(ctx context.Context, options CodexO
 	replayed := false
 	var replay json.RawMessage
 	var reservationID string
+	// An audio refusal that cannot move reaches the client as it is, not as a
+	// failed quota replay (specs/audio-capable-routing.md R4, R6).
+	var refusal CodexOperationResult
+	var refusalErr error
+	stay := func(err error) (CodexOperationResult, error) {
+		if refusalErr != nil {
+			return refusal, refusalErr
+		}
+		return CodexOperationResult{}, err
+	}
 	for {
 		if err := ctx.Err(); err != nil {
 			return CodexOperationResult{}, err
@@ -98,13 +108,21 @@ func (s *CodexOperations) CompactWithOptions(ctx context.Context, options CodexO
 				return result, err
 			}, nil, prepared, fileOwner != nil || owner != nil && owner.FilePinned, started)
 			lease = nil // billedAdmitted released this attempt before any replay.
-			if !compactQuotaRefusal(result, callErr) {
+			audioRefused := audioInputRefused(callErr)
+			if !audioRefused && !compactQuotaRefusal(result, callErr) {
 				return result, callErr
+			}
+			refusal, refusalErr = CodexOperationResult{}, nil
+			if audioRefused {
+				refusal, refusalErr = result, callErr
+				if s.accountAdmissionProxy != nil {
+					s.accountAdmissionProxy.audio.remember(account, modelFromCompact(prepared), time.Now())
+				}
 			}
 			if !replayed && keepsStickyConversation(owner, account) {
 				return result, stickyQuotaError(callErr)
 			}
-			if owner != nil && !replayed {
+			if owner != nil && !replayed && !audioRefused {
 				cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 				err := s.store.MarkContinuationQuotaRefused(cleanup, key.ID, owner.ResponseID, owner.AccountID, reservationID)
 				cancel()
@@ -117,17 +135,20 @@ func (s *CodexOperations) CompactWithOptions(ctx context.Context, options CodexO
 			}
 		}
 		if fileOwner != nil || owner != nil && owner.FilePinned {
-			return CodexOperationResult{}, replayUnavailable()
+			return stay(replayUnavailable())
 		}
 		if owner != nil {
 			if _, err := s.strictOwnerAccount(ctx, key.ID, owner.AccountID, owner.AccountGeneration, owner.RouteRevision); err != nil {
 				return CodexOperationResult{}, err
 			}
 		}
+		if replay == nil && refusalErr != nil && owner == nil {
+			replay = prepared // Never bound to the refusing account: resent unchanged.
+		}
 		if replay == nil {
 			replay, err = s.compactReplay(ctx, prepared, body, owner)
 			if err != nil {
-				return CodexOperationResult{}, err
+				return stay(err)
 			}
 		}
 		excluded[account.ID] = true
@@ -141,7 +162,7 @@ func (s *CodexOperations) CompactWithOptions(ctx context.Context, options CodexO
 		}
 		account, lease, err = s.selectCompact(ctx, key.ID, &request, settings, account, excluded)
 		if err != nil {
-			return CodexOperationResult{}, err
+			return stay(err)
 		}
 		prepared, _ = json.Marshal(request.Object)
 		replayed = true

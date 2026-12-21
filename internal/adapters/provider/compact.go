@@ -46,7 +46,7 @@ func (a *Adapter) Compact(ctx context.Context, target application.CodexOperation
 		return result, providerFailure("invalid_upstream_usage", 502, true)
 	}
 	if err != nil || result.Failed {
-		return result, err
+		return result, chatGPTAudioRefusal(err, result.Body)
 	}
 	var item json.RawMessage
 	result.Body, item = application.NormalizeCodexCompactOutput(result.Body)
@@ -107,9 +107,9 @@ func readCompactResponse(response *http.Response, firstEvent func()) (applicatio
 			firstEvent = nil
 		}
 		switch event.Type {
-		case "response.created", "response.in_progress", "response.completed", "response.failed", "response.incomplete", "error":
+		case "response.completed", "response.failed", "response.incomplete", "error":
 		default:
-			result.OutputObserved = true
+			result.OutputObserved = result.OutputObserved || !application.ResponseStartupEvent(event.Type)
 		}
 		if event.Type == "response.output_item.added" || event.Type == "response.output_item.done" {
 			if len(event.Item) == 0 || event.Item[0] != '{' {
