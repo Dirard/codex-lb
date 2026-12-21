@@ -125,18 +125,67 @@ func noOtherAccount(err error) bool {
 
 // hasNewAudio is the step "find the audio the model has not been asked about
 // yet" (R9): audio in the last user message while no model output follows it.
+// Messages that Codex records behind the prompt are not the user's.
 func hasNewAudio(items []json.RawMessage) bool {
 	for _, raw := range slices.Backward(items) {
 		var item struct{ Type, Role string }
 		_ = json.Unmarshal(raw, &item)
 		switch {
 		case item.Role == "user":
-			return jsonContainsType(raw, "input_audio")
-		case item.Role == "assistant", item.Type == "reasoning", strings.HasSuffix(item.Type, "_call"):
+			if jsonContainsType(raw, "input_audio") {
+				return true
+			}
+			if !codexContextMessage(raw) {
+				return false
+			}
+		case item.Role == "assistant", item.Type == "reasoning", strings.HasSuffix(item.Type, "_call"),
+			item.Type == "compaction", item.Type == "compaction_summary", item.Type == "context_compaction":
 			return false
 		}
 	}
 	return false
+}
+
+// codexContextTags open the user-role messages that Codex itself can record
+// between the user's prompt and the model's answer.
+var codexContextTags = []string{"<skill>", "<environment_context>", "<codex_internal_context", "<subagent_notification>", "<background_terminal_notification>", "<workflow_notification>"}
+
+func codexContextMessage(raw json.RawMessage) bool {
+	var message struct {
+		Content []struct{ Type, Text string }
+	}
+	if json.Unmarshal(raw, &message) != nil || len(message.Content) == 0 {
+		return false
+	}
+	for _, part := range message.Content {
+		text := strings.TrimSpace(part.Text)
+		if part.Type != "input_text" || !slices.ContainsFunc(codexContextTags, func(tag string) bool { return strings.HasPrefix(text, tag) }) {
+			return false
+		}
+	}
+	return true
+}
+
+// audioAsNote replaces every input_audio part of a decoded JSON value and
+// reports whether there was one.
+func audioAsNote(value any) (any, bool) {
+	replaced := false
+	switch value := value.(type) {
+	case map[string]any:
+		if value["type"] == "input_audio" {
+			return map[string]any{"type": "input_text", "text": audioOmittedNote}, true
+		}
+		for key, child := range value {
+			child, changed := audioAsNote(child)
+			value[key], replaced = child, replaced || changed
+		}
+	case []any:
+		for i, child := range value {
+			child, changed := audioAsNote(child)
+			value[i], replaced = child, replaced || changed
+		}
+	}
+	return value, replaced
 }
 
 // replaceAudio replaces every input_audio part of a complete request body with
@@ -153,24 +202,6 @@ func replaceAudio(body json.RawMessage) (json.RawMessage, map[string]json.RawMes
 	}
 	items = slices.Clone(items)
 	replaced := false
-	var visit func(any) any
-	visit = func(value any) any {
-		switch value := value.(type) {
-		case map[string]any:
-			if value["type"] == "input_audio" {
-				replaced = true
-				return map[string]any{"type": "input_text", "text": audioOmittedNote}
-			}
-			for key, child := range value {
-				value[key] = visit(child)
-			}
-		case []any:
-			for i, child := range value {
-				value[i] = visit(child)
-			}
-		}
-		return value
-	}
 	for i, raw := range items {
 		if !jsonContainsType(raw, "input_audio") {
 			continue
@@ -181,7 +212,9 @@ func replaceAudio(body json.RawMessage) (json.RawMessage, map[string]json.RawMes
 		if decoder.Decode(&value) != nil {
 			return nil, nil, nil, false
 		}
-		if items[i], err = json.Marshal(visit(value)); err != nil {
+		value, changed := audioAsNote(value)
+		replaced = replaced || changed
+		if items[i], err = json.Marshal(value); err != nil {
 			return nil, nil, nil, false
 		}
 	}

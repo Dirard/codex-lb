@@ -128,13 +128,13 @@ turn with audio and no accepting account --find the audio the model has not been
 Requirements:
 
   R9:
-Audio SHALL count as new only in the last user message, and only while no model output follows it. When the turn cannot move, every other `input_audio` part of the conversation SHALL be replaced by an `input_text` part that says the audio was omitted, and the turn SHALL be sent once to the account that refused it, keeping its owner. Nothing else in the conversation SHALL change.
+Audio SHALL count as new only in the last user message, and only while no model output follows it. A compaction item is model output. Messages that Codex records behind the prompt under the user role (skills, environment updates, notifications) are not user messages. When the turn cannot move, or no other account can answer it after a quota refusal, every other `input_audio` part of the conversation SHALL be replaced by an `input_text` part that says the audio was omitted, and the turn SHALL be sent once to the account that refused the audio first, with that account's own request: its owner, service tier and encrypted state stay. Nothing else in the conversation SHALL change. An account that refused for quota SHALL NOT be asked again.
 
   R10:
 While every permitted account has a current refusal entry, a turn with only old audio SHALL be sent without it at once, without asking the accounts again. A turn with new audio SHALL ask them.
 
   R11:
-The stored conversation SHALL be the one that was sent, so that later turns and replays of the chat carry the note instead of the audio.
+The stored conversation SHALL be the one that was sent, so that later turns and replays of the chat carry the note instead of the audio. A client that still sends its recording SHALL be recognized as the same conversation. A turn bound to a provider-side `conversation` SHALL NOT be stored as a complete conversation, because only the provider holds the earlier turns.
 
 Tests:
 internal/adapters/httpapi/audio_routing_test.go
@@ -144,8 +144,14 @@ internal/adapters/httpapi/audio_routing_test.go
    requirements: R9
  - description: a bound conversation and a sticky-only owner continue on their account without the audio
    requirements: R9
- - description: compaction continues without the audio
+ - description: compaction continues without the audio, also when the audio is only in the stored history, and can still move on a later quota refusal
+   requirements: R9, R10, R11
+ - description: a quota refusal by the only other account returns the turn to the first account with notes; the owner keeps its reasoning and service tier
    requirements: R9
+ - description: a recording followed by a Codex skill message is refused, not replaced
+   requirements: R4, R9
+ - description: a provider-side `conversation` is neither rebuilt from its tail nor moved
+   requirements: R3, R11
 
 ### 4. Keep one copy of a self-contained conversation
 
@@ -163,11 +169,11 @@ internal/adapters/httpapi/audio_routing_test.go
 
 ## Implementation checklist
 
-1. [ ] OpenSpec change `route-audio-to-accepting-accounts` and the AGENTS.md failover invariant.
-2. [ ] Stored history only with `previous_response_id` (R8), with the regression test.
-3. [ ] Classification, prelude and settlement (R1, R2, R5).
-4. [ ] Move, selection and replacement for Responses (R3, R4, R7, R9 to R11).
-5. [ ] Compaction (R6, R9).
+1. [x] OpenSpec change `route-audio-to-accepting-accounts` and the AGENTS.md failover invariant.
+2. [x] Stored history only with `previous_response_id` (R8), with the regression test.
+3. [x] Classification, prelude and settlement (R1, R2, R5).
+4. [x] Move, selection and replacement for Responses (R3, R4, R7, R9 to R11).
+5. [x] Compaction (R6, R9).
 6. [ ] Review, gates, release notes `go-v1.25.0`, archive the OpenSpec change, merge and publish. The owner updates the server.
 
 ## Open questions
@@ -183,4 +189,6 @@ None blocking.
 - 2026-12-21: audio returned by a tool counts as old. Codex itself replaces tool audio with a note for models without audio, and the model can go on with its turn; an error would stop it.
 - 2026-12-21: replacement is the last resort, after every movable account refused, because the model then no longer hears the recording.
 - 2026-12-21 (review): the first implementation missed the encrypted spill buffer, which rejected the new startup events and would have failed every large turn with 503. Buffer and output now share one definition of a startup event.
+- 2026-12-21 (second review): notes go to the account that refused first, not last. Otherwise the chat changed its owner and lost its encrypted reasoning only because every account had refused.
+- 2026-12-21 (second review): the list of Codex messages behind the prompt is explicit. Skipping every text message would turn old audio into new audio and bring the error back.
 - 2026-12-21: `server_is_overloaded` refusals are out of scope. Their failover awaits the owner's decision.

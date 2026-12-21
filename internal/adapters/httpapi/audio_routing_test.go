@@ -36,20 +36,26 @@ type audioFixture struct {
 	mu                sync.Mutex
 	refuse, exhausted map[string]bool
 	message           string
+	textQuota         string
+	proxy             *application.Proxy
+	bodies            []string
+	hold              chan struct{}
+	httpStatus        int
 	accounts, inputs  []string
 	heard             map[string]bool // responses whose conversation has audio
 }
 
 func newAudioFixture(t *testing.T) *audioFixture {
 	t.Helper()
-	f := &audioFixture{refuse: map[string]bool{"wire-account": true}, exhausted: map[string]bool{}, message: audioRefusalText, heard: map[string]bool{}}
+	f := &audioFixture{refuse: map[string]bool{"wire-account": true}, exhausted: map[string]bool{}, message: audioRefusalText, heard: map[string]bool{}, hold: make(chan struct{})}
 	upstream := httptest.NewServer(http.HandlerFunc(f.upstream))
 	t.Cleanup(upstream.Close)
 	var adapter *provider.Adapter
 	var proxy *application.Proxy
-	f.server, f.store, proxy = wireFixtureWithProxy(t, wireProvider(func(ctx context.Context, target application.ResponseTarget, body json.RawMessage, emit func(application.ResponseEvent) error) (application.ResponseResult, error) {
+	f.server, f.store, proxy = wireFixtureWithProxyConfig(t, wireProvider(func(ctx context.Context, target application.ResponseTarget, body json.RawMessage, emit func(application.ResponseEvent) error) (application.ResponseResult, error) {
 		return adapter.Respond(ctx, target, body, emit)
-	}))
+	}), application.ProxyConfig{MaxStreams: 4, MaxQueued: 4, QueueTimeout: 300 * time.Millisecond})
+	f.proxy = proxy
 	adapter = provider.New(f.store, fixedTokenSource{}, nil, provider.Config{HTTPClient: upstream.Client(), ChatGPTBaseURL: upstream.URL})
 	t.Cleanup(func() { adapter.Close() })
 	ctx := context.Background()
@@ -95,6 +101,7 @@ func (f *audioFixture) upstream(w http.ResponseWriter, r *http.Request) {
 		defer f.mu.Unlock()
 		f.accounts = append(f.accounts, account)
 		f.inputs = append(f.inputs, string(request.Input))
+		f.bodies = append(f.bodies, string(body))
 		n := len(f.accounts)
 		telemetry := []string{`{"type":"codex.rate_limits","account":"` + account + `"}`, `{"type":"codex.response.metadata","account":"` + account + `"}`}
 		if f.exhausted[account] {
@@ -104,6 +111,9 @@ func (f *audioFixture) upstream(w http.ResponseWriter, r *http.Request) {
 		if f.refuse[account] && audio {
 			return append(telemetry, fmt.Sprintf(`{"type":"error","status":400,"error":{"type":"invalid_request_error","code":"invalid_value","param":"input","message":%q}}`, f.message))
 		}
+		if f.textQuota == account && !audio {
+			return []string{`{"type":"error","status":429,"error":{"type":"usage_limit_reached","code":"usage_limit_reached","message":"Synthetic quota refusal"}}`}
+		}
 		f.heard[fmt.Sprintf("resp_%d", n)] = audio
 		item := fmt.Sprintf(`{"type":"message","id":"msg_%d","role":"assistant","content":[{"type":"output_text","text":"answer %d"}]}`, n, n)
 		return append(telemetry, fmt.Sprintf(`{"type":"response.created","response":{"id":"resp_%d","status":"in_progress"}}`, n),
@@ -112,6 +122,13 @@ func (f *audioFixture) upstream(w http.ResponseWriter, r *http.Request) {
 	}
 	if r.Header.Get("Upgrade") == "" {
 		body, _ := io.ReadAll(r.Body)
+		if f.httpStatus != 0 && strings.Contains(string(body), "input_audio") {
+			_ = answer(body)
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(f.httpStatus)
+			_, _ = fmt.Fprintf(w, `{"error":{"type":"invalid_request_error","code":"invalid_value","param":"input","message":%q}}`, f.message)
+			return
+		}
 		w.Header().Set("Content-Type", "text/event-stream")
 		for _, event := range answer(body) {
 			_, _ = fmt.Fprintf(w, "data: %s\n\n", event)
@@ -128,7 +145,11 @@ func (f *audioFixture) upstream(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			return
 		}
-		for _, event := range answer(frame) {
+		events := answer(frame)
+		if strings.Contains(string(frame), "HOLD") && account == "backup-account" {
+			<-f.hold
+		}
+		for _, event := range events {
 			if connection.Write(r.Context(), websocket.MessageText, []byte(event)) != nil {
 				return
 			}
@@ -300,6 +321,12 @@ func TestOldAudioIsReplacedWhenNoAccountAcceptsIt(t *testing.T) {
 			t.Fatalf("the tool result changed: %s", input)
 		}
 		f.refusalsRecorded(t, 2)
+	})
+	t.Run("recording before a compaction item", func(t *testing.T) {
+		f := newAudioFixture(t)
+		status, body := f.post(t, "one", audioRequest(heardMessage, `{"type":"compaction","encrypted_content":"opaque"}`))
+		f.wantNote(t, status, body)
+		f.wantCalls(t, "wire-account", "wire-account")
 	})
 	t.Run("provider-bound conversation", func(t *testing.T) {
 		f := newAudioFixture(t)
@@ -584,5 +611,343 @@ func TestCompleteRequestsKeepOneCopyOfTheirHistory(t *testing.T) {
 				t.Fatalf("the moved conversation is not a single copy: %s", moved)
 			}
 		})
+	}
+}
+
+const (
+	heardMessage  = `{"type":"message","role":"user","content":[` + audioPart + `,{"type":"input_text","text":"listen"}]}`
+	plainMessage  = `{"type":"message","role":"user","content":[{"type":"input_text","text":"plain"}]}`
+	goOnMessage   = `{"type":"message","role":"user","content":[{"type":"input_text","text":"go on"}]}`
+	secretThought = `{"type":"reasoning","id":"rs_1","summary":[],"encrypted_content":"secret-reasoning"}`
+)
+
+func answerMessage(n int) string {
+	return fmt.Sprintf(`{"type":"message","role":"assistant","content":[{"type":"output_text","text":"answer %d"}]}`, n)
+}
+
+func audioRequest(items ...string) string {
+	return `{"model":"gpt-6-luna","stream":true,"input":[` + strings.Join(items, ",") + `]}`
+}
+
+func (f *audioFixture) compaction(t *testing.T, thread, extra string, items ...string) (int, string) {
+	t.Helper()
+	headers := http.Header{}
+	if thread != "" {
+		headers = http.Header{"Session_id": {"desktop"}, "Thread-Id": {thread}}
+	}
+	return liteHTTPPost(t, f.compact.URL+"/backend-api/codex/responses/compact", `{"model":"gpt-6-luna",`+extra+`"input":[`+strings.Join(items, ",")+`]}`, headers)
+}
+
+// ownedAudio starts a chat with a recording that wire-account accepts; after
+// that nobody accepts audio.
+func ownedAudio(t *testing.T, items ...string) *audioFixture {
+	t.Helper()
+	f := newAudioFixture(t)
+	f.set(func() { f.refuse = map[string]bool{} })
+	if status, body := f.post(t, "one", audioRequest(append(items, heardMessage)...)); status != 200 {
+		t.Fatalf("first turn: %d %s", status, body)
+	}
+	f.set(func() { f.refuse = map[string]bool{"wire-account": true, "backup-account": true} })
+	return f
+}
+
+// Codex records skill texts and environment updates behind the prompt; the
+// recording in front of them is still the user's current message (R4, R9).
+func TestRecordingBeforeCodexContextIsStillNew(t *testing.T) {
+	f := newAudioFixture(t)
+	f.set(func() { f.refuse["backup-account"] = true })
+	status, body := f.post(t, "one", audioRequest(heardMessage, `{"type":"message","role":"user","content":[{"type":"input_text","text":"<skill>\n<name>review</name>\nBODY\n</skill>"}]}`))
+	if status != 400 || !strings.Contains(body, audioRefusalText) {
+		t.Fatalf("recording with a skill: %d %s", status, body)
+	}
+	f.wantCalls(t, "wire-account", "backup-account")
+}
+
+// The only other account is out of quota: the account that refused just the
+// audio answers the text, and a new recording gets the audio error (R4, R9).
+func TestQuotaRefusalAfterAnAudioRefusal(t *testing.T) {
+	setup := func(t *testing.T) *audioFixture {
+		f := newAudioFixture(t)
+		f.set(func() { f.exhausted["backup-account"] = true })
+		return f
+	}
+	t.Run("old audio", func(t *testing.T) {
+		f := setup(t)
+		status, body := f.post(t, "one", audioThenText)
+		f.wantNote(t, status, body)
+		f.wantCalls(t, "wire-account", "backup-account", "wire-account")
+	})
+	t.Run("new audio", func(t *testing.T) {
+		f := setup(t)
+		if status, body := f.post(t, "one", audioTurn); status != 400 || !strings.Contains(body, audioRefusalText) {
+			t.Fatalf("new audio: %d %s", status, body)
+		}
+		f.wantCalls(t, "wire-account", "backup-account")
+	})
+	t.Run("continuation", func(t *testing.T) {
+		f := setup(t)
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		defer cancel()
+		turn := wsTurn(t, ctx, interruptConnection(t, ctx, f.server, "/backend-api/codex/responses"))
+		turn(`{"type":"response.create","model":"gpt-6-luna","input":[` + plainMessage + `]}`)
+		got := turn(`{"type":"response.create","model":"gpt-6-luna","previous_response_id":"resp_1","input":[` + heardMessage + `,` + goOnMessage + `]}`)
+		if !strings.Contains(got, "resp_4") {
+			t.Fatalf("continuation: %s", got)
+		}
+		f.wantNote(t, 200, got)
+		f.wantCalls(t, "wire-account", "wire-account", "backup-account", "wire-account")
+	})
+	t.Run("compaction", func(t *testing.T) {
+		f := setup(t)
+		status, body := f.compaction(t, "", "", heardMessage)
+		f.wantNote(t, status, body)
+		f.wantCalls(t, "wire-account", "backup-account", "wire-account")
+	})
+}
+
+// With notes the turn returns to the account that refused first, with its own
+// encrypted reasoning; the chat keeps its owner (R9).
+func TestNotesKeepTheOwnerAndItsState(t *testing.T) {
+	t.Run("complete request", func(t *testing.T) {
+		f := ownedAudio(t)
+		status, body := f.post(t, "one", audioRequest(heardMessage, secretThought, answerMessage(1), goOnMessage))
+		f.wantNote(t, status, body)
+		f.wantCalls(t, "wire-account", "wire-account", "backup-account", "wire-account")
+		if !strings.Contains(f.lastInput(), "secret-reasoning") {
+			t.Fatal("the owner lost its reasoning")
+		}
+		if owner, err := f.store.GetContinuation(context.Background(), "wire-key", "resp_4", time.Now()); err != nil || owner.AccountID != "wire-account" {
+			t.Fatalf("owner: %+v %v", owner.AccountID, err)
+		}
+	})
+	for name, item := range map[string]string{
+		"reasoning":  secretThought,
+		"compaction": `{"type":"compaction","encrypted_content":"opaque"}`,
+		"web search": `{"type":"web_search_call","id":"ws_1","status":"completed"}`,
+	} {
+		t.Run("continuation with "+name, func(t *testing.T) {
+			f := ownedAudio(t, item)
+			status, body := f.post(t, "one", `{"model":"gpt-6-luna","stream":true,"previous_response_id":"resp_1","input":[`+goOnMessage+`]}`)
+			f.wantNote(t, status, body)
+			want := map[string]string{"reasoning": "secret-reasoning", "compaction": "opaque", "web search": "web_search_call"}[name]
+			if calls := f.calls(); calls[len(calls)-1] != "wire-account" || strings.Count(f.lastInput(), want) != 1 {
+				t.Fatalf("state changed: %v %s", calls, f.lastInput())
+			}
+		})
+	}
+	t.Run("bound state stays on a later quota refusal", func(t *testing.T) {
+		f := ownedAudio(t, `{"type":"compaction","encrypted_content":"opaque"}`)
+		f.textQuota = "wire-account"
+		status, body := f.post(t, "one", `{"model":"gpt-6-luna","stream":true,"previous_response_id":"resp_1","input":[`+goOnMessage+`]}`)
+		if status == 200 || slices.Contains(f.calls(), "backup-account") {
+			t.Fatalf("bound state crossed accounts: %d %s %v", status, body, f.calls())
+		}
+	})
+}
+
+// Only the provider holds a `conversation`. What is stored here is a tail and
+// must neither replace it nor move to another account (R3, R9).
+func TestProviderConversationIsNotRebuilt(t *testing.T) {
+	setup := func(t *testing.T) (*audioFixture, func(string) string) {
+		f := newAudioFixture(t)
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		t.Cleanup(cancel)
+		turn := wsTurn(t, ctx, interruptConnection(t, ctx, f.server, "/backend-api/codex/responses"))
+		turn(`{"type":"response.create","model":"gpt-6-luna","conversation":"conv_1","input":[` + plainMessage + `]}`)
+		return f, turn
+	}
+	next := `{"type":"response.create","model":"gpt-6-luna","previous_response_id":"resp_1","input":[` + heardMessage + `,` + goOnMessage + `]}`
+	t.Run("refusal", func(t *testing.T) {
+		f, turn := setup(t)
+		if got := turn(next); !strings.Contains(got, "previous_response_not_found") {
+			t.Fatalf("rebuilt from a tail: %s", got)
+		}
+		f.wantCalls(t, "wire-account", "wire-account")
+	})
+	t.Run("known refusal, then quota", func(t *testing.T) {
+		f, turn := setup(t)
+		if status, body := f.post(t, "other", audioTurn); status != 200 {
+			t.Fatalf("teach the refusal: %d %s", status, body)
+		}
+		f.set(func() { f.exhausted["wire-account"] = true })
+		if got := turn(next); !strings.Contains(got, "previous_response_not_found") {
+			t.Fatalf("answer: %s", got)
+		}
+		f.wantCalls(t, "wire-account", "wire-account", "backup-account")
+	})
+}
+
+// Compaction follows the rules of a turn: known refusers are not asked, the
+// stored history is rewritten too, and notes do not block a later quota move.
+func TestCompactionWithNotes(t *testing.T) {
+	previous := `"previous_response_id":"resp_1",`
+	t.Run("known refusers are not asked again", func(t *testing.T) {
+		f := newAudioFixture(t)
+		f.set(func() { f.refuse["backup-account"] = true })
+		for i, want := range []int{3, 4, 5} {
+			status, body := f.compaction(t, "", "", heardMessage)
+			f.wantNote(t, status, body)
+			if got := len(f.calls()); got != want {
+				t.Fatalf("compaction %d: %d calls, want %d", i, got, want)
+			}
+		}
+	})
+	t.Run("known owner, accepting account", func(t *testing.T) {
+		f := newAudioFixture(t)
+		if status, body := f.post(t, "one", audioRequest(plainMessage)); status != 200 {
+			t.Fatalf("%d %s", status, body)
+		}
+		if status, body := f.post(t, "two", audioTurn); status != 200 {
+			t.Fatalf("%d %s", status, body)
+		}
+		if status, body := f.compaction(t, "one", "", plainMessage, answerMessage(1), heardMessage); status != 200 || !strings.Contains(f.lastInput(), "input_audio") {
+			t.Fatalf("%d %s", status, body)
+		}
+		f.wantCalls(t, "wire-account", "wire-account", "backup-account", "backup-account")
+	})
+	t.Run("audio in the stored history", func(t *testing.T) {
+		f := ownedAudio(t)
+		if err := f.store.UpdateAccountStickyOnly(context.Background(), "wire-account", true); err != nil {
+			t.Fatal(err)
+		}
+		status, body := f.compaction(t, "one", previous, goOnMessage)
+		f.wantNote(t, status, body)
+		f.wantCalls(t, "wire-account", "wire-account", "wire-account")
+	})
+	t.Run("bound stored history", func(t *testing.T) {
+		f := ownedAudio(t, `{"type":"compaction","encrypted_content":"opaque"}`)
+		status, body := f.compaction(t, "one", previous, goOnMessage)
+		f.wantNote(t, status, body)
+		if !strings.Contains(f.lastInput(), "opaque") || slices.Contains(f.calls(), "backup-account") {
+			t.Fatalf("bound state: %v %s", f.calls(), f.lastInput())
+		}
+	})
+	t.Run("quota after a turn with notes", func(t *testing.T) {
+		f := newAudioFixture(t)
+		f.set(func() { f.refuse["backup-account"] = true })
+		status, body := f.post(t, "one", audioRequest(heardMessage, goOnMessage))
+		f.wantNote(t, status, body)
+		f.set(func() { f.exhausted["wire-account"] = true })
+		status, body = f.compaction(t, "one", "", heardMessage, goOnMessage, answerMessage(3), goOnMessage)
+		f.wantNote(t, status, body)
+		if calls := f.calls(); calls[len(calls)-1] != "backup-account" {
+			t.Fatalf("calls: %v", calls)
+		}
+	})
+	for name, extra := range map[string]string{"complete": "", "continuation": previous} {
+		t.Run("quota of the text, "+name, func(t *testing.T) {
+			f := ownedAudio(t)
+			f.textQuota = "wire-account"
+			items := []string{goOnMessage}
+			if extra == "" {
+				items = []string{heardMessage, answerMessage(1), goOnMessage}
+			}
+			status, body := f.compaction(t, "one", extra, items...)
+			f.wantNote(t, status, body)
+			if calls := f.calls(); calls[len(calls)-1] != "backup-account" {
+				t.Fatalf("calls: %v", calls)
+			}
+		})
+	}
+}
+
+// A server error is not a refusal, even with the refusal's text (R1).
+func TestCompactionServerErrorDoesNotMove(t *testing.T) {
+	f := newAudioFixture(t)
+	f.httpStatus = 500
+	if status, body := f.compaction(t, "", "", heardMessage); status < 500 {
+		t.Fatalf("%d %s", status, body)
+	}
+	f.wantCalls(t, "wire-account")
+}
+
+// A finished compaction's trigger must not travel inside a moved history.
+func TestFinishedCompactionTriggerIsNotReplayed(t *testing.T) {
+	f := newAudioFixture(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	turn := wsTurn(t, ctx, interruptConnection(t, ctx, f.server, "/backend-api/codex/responses"))
+	turn(`{"type":"response.create","model":"gpt-6-luna","input":[` + plainMessage + `]}`)
+	turn(`{"type":"response.create","model":"gpt-6-luna","previous_response_id":"resp_1","input":[{"type":"compaction_trigger"}]}`)
+	f.set(func() { f.exhausted["wire-account"] = true })
+	if got := turn(`{"type":"response.create","model":"gpt-6-luna","previous_response_id":"resp_2","input":[` + goOnMessage + `]}`); !strings.Contains(got, "quota_failover_requires_context") {
+		t.Fatalf("answer: %s", got)
+	}
+	f.wantCalls(t, "wire-account", "wire-account", "wire-account")
+}
+
+type tierCatalog struct{}
+
+func (tierCatalog) FilterAccounts(s application.ModelCatalogSelection) application.ModelCatalogSelectionResult {
+	result := application.ModelCatalogSelectionResult{EffectiveTier: s.ServiceTier, Candidates: s.Candidates}
+	if len(s.Candidates) == 1 && s.Candidates[0].ID == "backup-account" {
+		result.EffectiveTier = "" // This account does not serve the tier.
+	}
+	return result
+}
+
+// Each account gets the service tier it serves, also when the turn returns.
+func TestMovedAudioTurnUsesTheTierOfItsAccount(t *testing.T) {
+	tier := func(body string) bool { return strings.Contains(body, `"service_tier":"priority"`) }
+	for name, owned := range map[string]bool{"new chat": false, "owned chat": true} {
+		t.Run(name, func(t *testing.T) {
+			f := newAudioFixture(t)
+			f.proxy.Catalog = tierCatalog{}
+			if owned {
+				if status, body := f.post(t, "one", audioRequest(plainMessage)); status != 200 {
+					t.Fatalf("%d %s", status, body)
+				}
+			}
+			if status, body := f.post(t, "one", strings.Replace(audioTurn, `"stream":true`, `"stream":true,"service_tier":"priority"`, 1)); status != 200 {
+				t.Fatalf("%d %s", status, body)
+			}
+			if n := len(f.bodies); !tier(f.bodies[n-2]) || strings.Contains(f.bodies[n-1], "service_tier") {
+				t.Fatalf("tiers: %s\nmoved: %s", f.bodies[n-2], f.bodies[n-1])
+			}
+		})
+	}
+	t.Run("returned", func(t *testing.T) {
+		f := newAudioFixture(t)
+		f.proxy.Catalog = tierCatalog{}
+		f.set(func() { f.exhausted["backup-account"] = true })
+		status, body := f.post(t, "one", strings.Replace(audioThenText, `"stream":true`, `"stream":true,"service_tier":"priority"`, 1))
+		f.wantNote(t, status, body)
+		if !tier(f.bodies[len(f.bodies)-1]) {
+			t.Fatalf("the first account lost its tier: %s", f.bodies[len(f.bodies)-1])
+		}
+	})
+}
+
+// An accepting account that is only busy is worth a retry, not a 400 (R4).
+func TestBusyAcceptingAccountIsNotAnAudioRefusal(t *testing.T) {
+	f := newAudioFixture(t)
+	ctx := context.Background()
+	settings, err := f.store.LoadSettings(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	one := 1
+	settings.ProxyAccountStreamLimitOverride = &one
+	if err := f.store.SaveSettings(ctx, settings); err != nil {
+		t.Fatal(err)
+	}
+	if status, body := f.post(t, "one", audioRequest(plainMessage)); status != 200 {
+		t.Fatalf("%d %s", status, body)
+	}
+	done := make(chan int, 1)
+	go func() {
+		status, _ := f.post(t, "two", strings.Replace(audioTurn, "listen", "HOLD", 1))
+		done <- status
+	}()
+	for deadline := time.Now().Add(5 * time.Second); len(f.calls()) < 3 && time.Now().Before(deadline); {
+		time.Sleep(5 * time.Millisecond)
+	}
+	status, body := f.post(t, "one", audioTurn)
+	close(f.hold)
+	if held := <-done; held != 200 {
+		t.Fatalf("held turn: %d", held)
+	}
+	if status != 429 || !strings.Contains(body, "account_stream_cap") {
+		t.Fatalf("busy account: %d %s", status, body)
 	}
 }

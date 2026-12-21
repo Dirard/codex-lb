@@ -55,6 +55,8 @@ func TestAudioRefusalsAreScopedAndNeverEmptyTheChoice(t *testing.T) {
 func TestNewAudioIsOnlyInTheUnansweredLastUserMessage(t *testing.T) {
 	const audio = `{"type":"input_audio","audio_url":"data:audio/wav;base64,AA=="}`
 	const heard, text = `{"role":"user","content":[` + audio + `]}`, `{"role":"user","content":"text"}`
+	const skill, environment = `{"role":"user","content":[{"type":"input_text","text":"<skill>\nname\n</skill>"}]}`, `{"role":"user","content":[{"type":"input_text","text":"<environment_context>x</environment_context>"}]}`
+	const compacted = `{"type":"compaction","encrypted_content":"x"}`
 	const call, output = `{"type":"function_call","call_id":"c"}`, `{"type":"function_call_output","call_id":"c","output":[` + audio + `]}`
 	for input, want := range map[string]bool{
 		heard:                            true,
@@ -65,6 +67,12 @@ func TestNewAudioIsOnlyInTheUnansweredLastUserMessage(t *testing.T) {
 		output:                           false,
 		heard + `,{"role":"developer","content":"note"}`:   true,
 		heard + `,{"role":"assistant","content":"answer"}`: false,
+		heard + "," + skill:                     true,
+		heard + "," + environment + "," + skill: true,
+		heard + "," + text + "," + skill:        false,
+		heard + `,{"role":"user","content":[]}`: false,
+		heard + "," + compacted:                 false,
+		compacted + "," + heard:                 true,
 	} {
 		var items []json.RawMessage
 		if err := json.Unmarshal([]byte("["+input+"]"), &items); err != nil {
@@ -136,5 +144,21 @@ func TestTelemetryBeyondThePreludeLimitIsDelivered(t *testing.T) {
 	}
 	if err == nil {
 		t.Fatal("the lifecycle limit is gone")
+	}
+}
+
+// The stored turn has a note where the client still sends its recording, but
+// two different recordings stay different.
+func TestStoredNotesMatchTheClientsRecording(t *testing.T) {
+	item := func(audio string) []json.RawMessage {
+		return []json.RawMessage{json.RawMessage(`{"role":"user","content":[` + audio + `,{"type":"input_text","text":"listen"}]}`)}
+	}
+	note, _ := json.Marshal(map[string]string{"type": "input_text", "text": audioOmittedNote})
+	one, two := item(`{"type":"input_audio","audio_url":"data:audio/wav;base64,AA=="}`), item(`{"type":"input_audio","audio_url":"data:audio/wav;base64,BB=="}`)
+	if !compactItemsEqual(one, item(string(note))) || !compactItemsEqual(item(string(note)), two) || !compactItemsEqual(one, one) {
+		t.Fatal("a stored note does not match its recording")
+	}
+	if compactItemsEqual(one, two) || compactItemsEqual(one, item(`{"type":"input_text","text":"other"}`)) {
+		t.Fatal("different items match")
 	}
 }

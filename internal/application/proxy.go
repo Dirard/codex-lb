@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"errors"
+	"maps"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -295,88 +296,109 @@ func (p *Proxy) Respond(ctx context.Context, options ResponseOptions, body json.
 	excluded := map[string]bool{}
 	hydrated := owner != nil && owner.QuotaRefused
 	audioReplaced := false
-	// reroute realizes use cases 1 and 3 of specs/audio-capable-routing.md for
-	// an account that does not accept the request's audio: move the turn to
-	// another permitted account, else send it here with notes instead of old
-	// audio, else return the refusal. nil means: dispatch again.
-	reroute := func(refusal error) error {
-		if err := request.loadInput(); err != nil {
-			return err
-		}
-		replaceable := request.CompactionTrigger || !hasNewAudio(request.Input)
-		continuation := owner != nil && request.Previous != ""
+	// firstRefused is the attempt that first met an audio refusal. Its account
+	// gets the notes with its own body when no account takes the audio (R9).
+	type audioAttempt struct {
+		account  domain.Account
+		price    pricing.Price
+		request  responseRequest
+		wire     json.RawMessage
+		hydrated bool
+		refusal  error
+	}
+	var firstRefused *audioAttempt
+	var audioRefusers []string
+	// stay sends the turn to the first refusing account with notes instead of
+	// old audio, else returns its refusal. nil means: dispatch again.
+	stay := func() error {
+		first := firstRefused
+		account, price, request, wire, hydrated = first.account, first.price, first.request, first.wire, first.hydrated
+		continuation := owner != nil && request.Previous != "" && !hydrated
 		historyMissing := continuation && len(owner.ContextEncrypted) == 0
 		if history, historyErr = storedHistory.get(); historyErr != nil {
 			historyMissing = true
 		}
-		excluded[account.ID] = true
-		if fileOwnerID == "" && !request.FilePinned && !historyMissing && !(continuation && owner.FilePinned) && !keepsStickyConversation(owner, account) {
-			request.SkipAudioRefusers = replaceable
-			next, nextPrice, nextLease, err := p.selectAccountAdmitted(ctx, key.ID, &request, settings, route, nil, account, excluded, false, true)
-			request.SkipAudioRefusers = false
-			if err != nil && !noOtherAccount(err) {
-				return err
-			}
-			if err == nil {
-				// Built after selection, which may change the service tier.
-				moved, movedErr := request.Wire, error(nil)
-				if owner != nil || hydrated {
-					moved, movedErr = replayBody(request, history)
-				} else if !request.WireClean {
-					moved, movedErr = json.Marshal(request.Object)
-				}
-				if movedErr == nil {
-					account, price, accountLease, wire = next, nextPrice, nextLease, moved
-					hydrated = hydrated || owner != nil
-					request.ResponsesLite = request.ResponsesLite || inputUsesResponsesLite(history.Items)
-					return nil
-				}
-				nextLease.release()
-			}
-		}
-		resend := continuation && !hydrated && options.Transport == CapabilityTransportWebSocket
-		if !replaceable {
-			if resend && historyMissing {
+		resend := continuation && options.Transport == CapabilityTransportWebSocket
+		if !request.CompactionTrigger && hasNewAudio(request.Input) {
+			if resend && historyMissing && !owner.FilePinned {
 				return resendConversation() // The complete conversation can move.
 			}
-			return refusal
+			return first.refusal
 		}
 		complete := wire
-		if continuation && !hydrated {
+		if continuation {
 			err := errInvalidStoredContinuation
 			if !historyMissing {
-				complete, err = replayBody(request, history)
+				complete, err = ownBody(request, history)
 			}
 			if err != nil && resend {
 				return resendConversation() // Notes need the complete conversation.
 			}
 			if err != nil {
-				return refusal
+				return first.refusal
 			}
+			request.FilePinned = request.FilePinned || owner.FilePinned // The history came along.
 		}
 		text, ok := request.withoutAudio(complete)
 		if !ok {
-			return refusal
+			return first.refusal
 		}
 		request, wire, audioReplaced = text, text.Wire, true
 		hydrated = hydrated || continuation
 		storedHistory, history, historyErr = nil, responseContext{}, nil
-		clear(excluded) // Every account can answer the text.
+		for _, id := range audioRefusers {
+			delete(excluded, id) // These accounts can answer the text.
+		}
 		_, lease, err := p.admittedAccount(ctx, []accountCandidate{{account: account, price: price}}, settings, key.ID, true, true)
 		accountLease = lease
 		return err
 	}
-	if request.RequiresAudio && p.audio.refused(account, request.Model, time.Now()) {
+	// reroute realizes use cases 1 and 3 of specs/audio-capable-routing.md for
+	// an account that does not accept the request's audio: move the turn to
+	// another permitted account, else stay. nil means: dispatch again.
+	reroute := func(refusal error) error {
 		if err := request.loadInput(); err != nil {
-			return ResponseResult{}, err
+			return err
 		}
-		if request.CompactionTrigger || !hasNewAudio(request.Input) {
-			accountLease.release()
-			accountLease = nil
-			if err := reroute(AudioRefusal()); err != nil {
-				return ResponseResult{}, err
+		continuation := owner != nil && request.Previous != ""
+		historyMissing := continuation && len(owner.ContextEncrypted) == 0
+		if history, historyErr = storedHistory.get(); historyErr != nil {
+			historyMissing = true
+		}
+		if firstRefused == nil {
+			original := request
+			original.Object = maps.Clone(request.Object) // Selection may change the service tier.
+			firstRefused = &audioAttempt{account: account, price: price, request: original, wire: wire, hydrated: hydrated, refusal: refusal}
+		}
+		audioRefusers = append(audioRefusers, account.ID)
+		excluded[account.ID] = true
+		if fileOwnerID != "" || request.FilePinned || historyMissing || continuation && owner.FilePinned || keepsStickyConversation(owner, account) {
+			return stay()
+		}
+		request.SkipAudioRefusers = request.CompactionTrigger || !hasNewAudio(request.Input)
+		next, nextPrice, nextLease, err := p.selectAccountAdmitted(ctx, key.ID, &request, settings, route, nil, account, excluded, false, true)
+		request.SkipAudioRefusers = false
+		if err != nil {
+			if noOtherAccount(err) {
+				return stay()
 			}
+			return err
 		}
+		// Built after selection, which may change the service tier.
+		moved := request.Wire
+		if owner != nil || hydrated {
+			moved, err = replayBody(request, history)
+		} else if !request.WireClean {
+			moved, err = json.Marshal(request.Object)
+		}
+		if err != nil {
+			nextLease.release()
+			return stay()
+		}
+		account, price, accountLease, wire = next, nextPrice, nextLease, moved
+		hydrated = hydrated || owner != nil
+		request.ResponsesLite = request.ResponsesLite || inputUsesResponsesLite(history.Items)
+		return nil
 	}
 	var output *responseOutput
 	defer func() { output.close() }()
@@ -384,6 +406,20 @@ func (p *Proxy) Respond(ctx context.Context, options ResponseOptions, body json.
 		output.close() // A quota replay must discard the rejected owner's prelude.
 		if err := ctx.Err(); err != nil {
 			return ResponseResult{}, err
+		}
+		if request.RequiresAudio && p.audio.refused(account, request.Model, time.Now()) {
+			if err := request.loadInput(); err != nil {
+				return ResponseResult{}, err
+			}
+			if request.CompactionTrigger || !hasNewAudio(request.Input) {
+				// Its answer is known, and old audio needs no answer of its own (R10).
+				accountLease.release()
+				accountLease = nil
+				if err := reroute(AudioRefusal()); err != nil {
+					return ResponseResult{}, err
+				}
+				continue
+			}
 		}
 		id := "req_" + rand.Text()
 		attemptAt := time.Now()
@@ -643,6 +679,12 @@ func (p *Proxy) Respond(ctx context.Context, options ResponseOptions, body json.
 		// Account scope and candidate state are re-read after each explicit quota
 		// refusal. Generic 429/timeouts never enter this branch.
 		account, price, accountLease, err = p.selectAccountAdmitted(ctx, key.ID, &request, settings, route, nil, account, excluded, false, true)
+		if err != nil && firstRefused != nil && !audioReplaced && noOtherAccount(err) {
+			if err := stay(); err != nil {
+				return result, err
+			}
+			continue // The account that refused only the audio can answer the text.
+		}
 		if err != nil {
 			return result, err
 		}

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"maps"
 	"slices"
 	"strings"
 	"time"
@@ -363,6 +364,46 @@ func accountBoundDecoded(raw json.RawMessage) bool {
 	return decoder.Decode(&value) != nil || visit(value)
 }
 
+// ownBody is the complete conversation for the account that already holds it.
+// Unlike replayBody it keeps that account's encrypted and bound items.
+func ownBody(request responseRequest, history responseContext) (json.RawMessage, error) {
+	if err := request.loadInput(); err != nil {
+		return nil, err
+	}
+	if providerConversationBound(request.Object["conversation"]) {
+		return nil, errInvalidStoredContinuation // The provider would add the history once more.
+	}
+	items := append(slices.Clone(history.Items), request.Input...)
+	kept := make([]json.RawMessage, 0, len(items))
+	for index, raw := range items {
+		var item map[string]json.RawMessage
+		if json.Unmarshal(raw, &item) != nil {
+			return nil, errInvalidStoredContinuation
+		}
+		switch kind := compactString(item["type"]); kind {
+		case "reasoning":
+			if len(compactString(item["encrypted_content"])) == 0 {
+				continue // Only the ID of reasoning the provider did not store.
+			}
+		case "compaction_trigger":
+			if index != len(items)-1 {
+				continue // That compaction is finished.
+			}
+		case "", "message", "function_call", "custom_tool_call", "apply_patch_call":
+			if _, found := item["id"]; found {
+				delete(item, "id") // May name reasoning dropped above.
+				raw, _ = json.Marshal(item)
+			}
+		}
+		kept = append(kept, raw)
+	}
+	object := maps.Clone(request.Object)
+	delete(object, "previous_response_id")
+	delete(object, "turn_state")
+	object["input"], _ = json.Marshal(kept)
+	return json.Marshal(object)
+}
+
 // replayBody carries complete, answered tool history, never old provider state.
 // It is only used after explicit quota refusal before any visible output.
 func replayBody(request responseRequest, history responseContext) (json.RawMessage, error) {
@@ -378,7 +419,7 @@ func replayBody(request responseRequest, history responseContext) (json.RawMessa
 	}
 	prepared := make([]json.RawMessage, 0, len(items))
 	pending := map[[2]string]bool{}
-	for _, item := range items {
+	for index, item := range items {
 		var object map[string]json.RawMessage
 		if json.Unmarshal(item, &object) != nil {
 			return nil, errors.New("invalid replay item")
@@ -416,7 +457,10 @@ func replayBody(request responseRequest, history responseContext) (json.RawMessa
 				return nil, errors.New("tool output without retained call")
 			}
 			delete(pending, pair)
-		case "compaction_trigger": // Stateless; parseResponse allows it only at the end.
+		case "compaction_trigger":
+			if index != len(items)-1 {
+				return nil, errors.New("a finished compaction cannot be replayed")
+			}
 		default:
 			return nil, errors.New("unsupported replay item")
 		}

@@ -45,6 +45,9 @@ func (a *Adapter) Compact(ctx context.Context, target application.CodexOperation
 	if err == nil && !result.UsageKnown && result.UsageReported {
 		return result, providerFailure("invalid_upstream_usage", 502, true)
 	}
+	if err == nil && result.Failed && result.Status >= 300 && result.Status != http.StatusBadRequest && result.Status != http.StatusUnprocessableEntity {
+		return result, nil // Not an explicit refusal, whatever its message says.
+	}
 	if err != nil || result.Failed {
 		return result, chatGPTAudioRefusal(err, result.Body)
 	}

@@ -6,7 +6,7 @@ An upstream error with status 400 or 422, or with no status, code `invalid_value
 
 An audio refusal without visible output or reported usage SHALL be settled at once as an uncharged error with code `audio_input_unsupported`, SHALL NOT change account health or quota state and SHALL NOT be held for reconciliation. The turn SHALL then be sent to another account permitted for the key, never to one that already refused it. A request without an owner SHALL be resent unchanged; a request with an owner SHALL be rebuilt under the rules of a quota replay. File-pinned and provider-bound requests and conversations of a sticky-only owner SHALL NOT move. A local capacity or storage error during the search SHALL reach the client as it is. Compaction SHALL follow the same rules.
 
-When the turn cannot move, audio SHALL count as new only in the last user message while no model output follows it; in a compaction no audio is new. Every other `input_audio` part SHALL then be replaced by an `input_text` part saying that the audio was omitted, and the turn SHALL be sent once more to the account that refused it, keeping its owner and the rest of the conversation unchanged. The stored conversation SHALL be the one that was sent. While every permitted account has a current refusal entry, a turn without new audio SHALL be sent that way at once.
+When the turn cannot move, or a quota refusal leaves no other account for it, audio SHALL count as new only in the last user message while no model output follows it; in a compaction no audio is new. A compaction item is model output, and messages that Codex records behind the prompt under the user role are not user messages. Every other `input_audio` part SHALL then be replaced by an `input_text` part saying that the audio was omitted, and the turn SHALL be sent once more to the account that refused the audio first, keeping its owner, service tier, encrypted state and the rest of the conversation unchanged. The stored conversation SHALL be the one that was sent, and a client that still sends the recording SHALL be recognized as the same conversation. A turn bound to a provider-side `conversation` MUST NOT be stored as a complete conversation. While every permitted account has a current refusal entry, a turn without new audio SHALL be sent that way at once.
 
 When the turn has new audio and cannot move, the client SHALL receive status 400 with code `invalid_value`, `param` `input` and the exact message. When only the stored history is missing for a WebSocket request that names `previous_response_id`, the client SHALL receive 409 `previous_response_not_found`.
 
@@ -31,6 +31,15 @@ A refusal SHALL be remembered per account, account generation and model for 1 ho
 #### Scenario: Old audio does not block the chat
 - **WHEN** every permitted account refuses audio and the user sends a text message in a chat that contains an earlier recording
 - **THEN** the turn is answered, the provider receives a note in place of the recording, and the next turn of the chat asks no account about audio
+
+#### Scenario: The only other account is out of quota
+- **WHEN** one account refuses the audio of an earlier message and the other permitted account refuses the turn for quota
+- **THEN** the first account answers the turn with a note in place of the recording
+- **AND** a turn with a new recording gets 400 `invalid_value` with the exact message
+
+#### Scenario: Codex adds a skill to a recording
+- **WHEN** a recording in the current message is followed by a user-role message with a Codex skill, and no permitted account accepts audio
+- **THEN** the client receives the refusal and the recording is not silently replaced
 
 #### Scenario: A sticky-only owner refuses audio
 - **WHEN** the owner of the conversation is sticky-only and refuses a recording in the current message

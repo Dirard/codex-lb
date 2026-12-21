@@ -68,29 +68,55 @@ func (s *CodexOperations) CompactWithOptions(ctx context.Context, options CodexO
 	replayed := false
 	var replay json.RawMessage
 	var reservationID string
-	// An audio refusal that cannot move is compacted here with notes instead
-	// of the audio (specs/audio-capable-routing.md R6, R9). stay reports that
-	// prepared changed that way, or the error for the client.
-	var refusal CodexOperationResult
-	var refusalErr error
-	stay := func(err error) (bool, CodexOperationResult, error) {
-		if refusalErr == nil {
-			return false, CodexOperationResult{}, err
+	// firstRefused is the attempt that first met an audio refusal. Its account
+	// compacts with notes when no account takes the audio
+	// (specs/audio-capable-routing.md R6, R9).
+	type audioAttempt struct {
+		account  domain.Account
+		prepared json.RawMessage
+		replayed bool
+		result   CodexOperationResult
+		refusal  error
+	}
+	var firstRefused *audioAttempt
+	var audioRefusers []string
+	audioReplaced := false // At most once: a second refusal must not loop.
+	// stay returns the first refusing account to its own request, with notes
+	// instead of the audio, and reports whether there was audio to replace.
+	stay := func() bool {
+		account, prepared, replayed, audioReplaced = firstRefused.account, firstRefused.prepared, firstRefused.replayed, true
+		complete := prepared
+		if previous != "" && owner != nil && !replayed {
+			if whole, err := s.ownConversation(prepared, owner); err == nil {
+				complete = whole // The audio may be in the stored history only.
+			}
 		}
-		text, _, _, ok := replaceAudio(prepared)
+		text, _, _, ok := replaceAudio(complete)
 		if !ok {
-			return false, refusal, refusalErr
+			return false
 		}
-		prepared, replay, refusalErr = text, nil, nil
-		clear(excluded) // Every account can answer the text.
-		return true, CodexOperationResult{}, nil
+		prepared = text
+		if noted, _, _, ok := replaceAudio(replay); ok {
+			replay = noted // Proven complete already; a later quota refusal can move it.
+		}
+		for _, id := range audioRefusers {
+			delete(excluded, id) // These accounts can answer the text.
+		}
+		return true
 	}
 	for {
 		if err := ctx.Err(); err != nil {
 			return CodexOperationResult{}, err
 		}
 		alreadyRefused := !replayed && owner != nil && owner.QuotaRefused
-		if !alreadyRefused {
+		audioRefused := false
+		var result CodexOperationResult
+		var callErr error
+		if !alreadyRefused && s.accountAdmissionProxy != nil && s.accountAdmissionProxy.audio.refused(account, modelFromCompact(prepared), time.Now()) &&
+			jsonContainsType(prepared, "input_audio") {
+			lease.release() // Its answer is known (R10).
+			lease, audioRefused, callErr = nil, true, AudioRefusal()
+		} else if !alreadyRefused {
 			target := CodexOperationTarget{Account: account, KeyID: key.ID,
 				admissionLease: lease,
 				ConfirmedOwner: !replayed && (fileOwner != nil || owner != nil && account.ID == owner.AccountID)}
@@ -101,7 +127,7 @@ func (s *CodexOperations) CompactWithOptions(ctx context.Context, options CodexO
 					target.TurnState = resolved.UpstreamTurnState
 				}
 			}
-			result, callErr := s.billedAdmitted(ctx, options, key, account, modelFromCompact(prepared), "compaction", target, func(attemptReservationID string, target CodexOperationTarget) (CodexOperationResult, error) {
+			result, callErr = s.billedAdmitted(ctx, options, key, account, modelFromCompact(prepared), "compaction", target, func(attemptReservationID string, target CodexOperationTarget) (CodexOperationResult, error) {
 				reservationID = attemptReservationID
 				result, err := s.provider.Compact(ctx, target, prepared)
 				if options.CodexResponsesTrigger && err == nil && !result.Failed && result.Status >= 200 && result.Status < 300 {
@@ -115,19 +141,15 @@ func (s *CodexOperations) CompactWithOptions(ctx context.Context, options CodexO
 				return result, err
 			}, nil, prepared, fileOwner != nil || owner != nil && owner.FilePinned, started)
 			lease = nil // billedAdmitted released this attempt before any replay.
-			audioRefused := audioInputRefused(callErr)
-			if !audioRefused && !compactQuotaRefusal(result, callErr) {
+			audioRefused = audioInputRefused(callErr)
+			if audioRefused && audioReplaced || !audioRefused && !compactQuotaRefusal(result, callErr) {
 				if callErr == nil && !result.Failed && s.accountAdmissionProxy != nil && jsonContainsType(prepared, "input_audio") {
 					s.accountAdmissionProxy.audio.forget(account, modelFromCompact(prepared))
 				}
 				return result, callErr
 			}
-			refusal, refusalErr = CodexOperationResult{}, nil
-			if audioRefused {
-				refusal, refusalErr = result, callErr
-				if s.accountAdmissionProxy != nil {
-					s.accountAdmissionProxy.audio.remember(account, modelFromCompact(prepared), time.Now())
-				}
+			if audioRefused && s.accountAdmissionProxy != nil {
+				s.accountAdmissionProxy.audio.remember(account, modelFromCompact(prepared), time.Now())
 			}
 			if !replayed && keepsStickyConversation(owner, account) && !audioRefused {
 				return result, stickyQuotaError(callErr)
@@ -144,16 +166,21 @@ func (s *CodexOperations) CompactWithOptions(ctx context.Context, options CodexO
 				return result, callErr // Quota proof does not authorize a second billed compact.
 			}
 		}
-		next, nextLease, request, err := s.moveCompaction(ctx, key, options, settings, account, owner, fileOwner, prepared, body, &replay, excluded, refusalErr != nil)
+		if audioRefused {
+			if firstRefused == nil {
+				firstRefused = &audioAttempt{account: account, prepared: prepared, replayed: replayed, result: result, refusal: callErr}
+			}
+			audioRefusers = append(audioRefusers, account.ID)
+		}
+		next, nextLease, request, err := s.moveCompaction(ctx, key, options, settings, account, owner, fileOwner, prepared, body, &replay, excluded, audioRefused)
 		if err != nil {
-			if refusalErr != nil && !noOtherAccount(err) {
+			if firstRefused == nil || audioReplaced || !noOtherAccount(err) {
 				return CodexOperationResult{}, err // An accepting account may only be busy.
 			}
-			again, result, err := stay(err)
-			if again {
+			if stay() {
 				continue
 			}
-			return result, err
+			return firstRefused.result, firstRefused.refusal
 		}
 		account, lease = next, nextLease
 		prepared, _ = json.Marshal(request.Object)
