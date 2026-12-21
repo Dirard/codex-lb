@@ -149,9 +149,9 @@ internal/adapters/httpapi/audio_routing_test.go
  - description: a quota refusal by the only other account returns the turn to the first account with notes; the owner keeps its reasoning and service tier
    requirements: R9
  - description: a recording followed by a Codex skill message is refused, not replaced
-   requirements: R4, R9
+   requirements: R9
  - description: a provider-side `conversation` is neither rebuilt from its tail nor moved
-   requirements: R3, R11
+   requirements: R11
 
 ### 4. Keep one copy of a self-contained conversation
 
