@@ -195,6 +195,9 @@ func (p *Proxy) Respond(ctx context.Context, options ResponseOptions, body json.
 	resolved, storedHistory, err := p.resolveOwner(ctx, options, request)
 	if resolved.Former != nil {
 		p.retireRequiredSocket(route, resolved.Former.AccountID, key.ID)
+		if route.RequireSecurityWorkAuthorized {
+			return ResponseResult{}, ownerUnavailable() // Only a quota refusal moves such a conversation.
+		}
 	}
 	if err != nil {
 		return ResponseResult{}, err
@@ -211,9 +214,6 @@ func (p *Proxy) Respond(ctx context.Context, options ResponseOptions, body json.
 	var history responseContext
 	var historyErr error
 	owner, former := resolved.Owner, resolved.Former
-	if owner != nil && request.Previous == "" && switchesQuota(owner.Model, request.Model) {
-		owner, former = nil, owner // The quota of the new model decides anew.
-	}
 	fileOwner, err := p.resolveFileOwner(ctx, key.ID, request.Object["input"])
 	if err != nil {
 		return ResponseResult{}, err
@@ -244,22 +244,24 @@ func (p *Proxy) Respond(ctx context.Context, options ResponseOptions, body json.
 			}
 		}
 	}
+	if former != nil && request.FilePinned && (fileOwnerID == "" || fileOwnerID == former.AccountID) {
+		return ResponseResult{}, ownerUnavailable()
+	}
 	var pinned domain.Account
 	if former != nil {
-		if request.FilePinned {
-			return ResponseResult{}, ownerUnavailable()
-		}
 		if pinned, err = p.store.GetAccount(ctx, former.AccountID); err != nil {
 			return ResponseResult{}, err
 		}
 	}
 	if owner != nil {
 		pinned, err = p.store.GetAccount(ctx, owner.AccountID)
-		if err != nil || pinned.Generation != owner.AccountGeneration || pinned.RouteRevision != owner.RouteRevision {
+		if err != nil || !heldBy(*owner, pinned) {
 			p.retireRequiredSocket(route, owner.AccountID, key.ID)
 			return ResponseResult{}, ownerUnavailable()
 		}
-		owner = currentOwner(owner, pinned)
+		if owner, err = p.currentOwner(ctx, owner, pinned, request.Model); err != nil {
+			return ResponseResult{}, err
+		}
 	}
 	if owner != nil && owner.QuotaRefused && (request.FilePinned || request.Previous != "" && owner.FilePinned) {
 		return ResponseResult{}, replayUnavailable(errAccountBound)
@@ -294,11 +296,24 @@ func (p *Proxy) Respond(ctx context.Context, options ResponseOptions, body json.
 		}
 	} else {
 		account, price, accountLease, err = p.selectAccountAdmitted(ctx, key.ID, &request, settings, route, owner, pinned, nil, owner != nil && !owner.QuotaRefused, true, affinity.preferredAccountID())
+		if owner != nil && ownerCannotServe(err) && !request.FilePinned && !route.RequireSecurityWorkAuthorized {
+			if request.Previous != "" && !owner.FilePinned {
+				return ResponseResult{}, resendConversation()
+			}
+			if request.Previous == "" {
+				// The account lost the model or never had it. The chat goes on elsewhere.
+				owner, former = nil, owner
+				account, price, accountLease, err = p.selectAccountAdmitted(ctx, key.ID, &request, settings, route, nil, pinned, nil, false, true, pinned.ID)
+			}
+		}
 	}
 	if err != nil {
 		return ResponseResult{}, err
 	}
 	defer func() { accountLease.release() }()
+	if former != nil && heldBy(*former, account) {
+		owner, former = former, nil // The new choice fell on the same account.
+	}
 	if request.CompactionTrigger && account.Kind != domain.AccountChatGPT {
 		return ResponseResult{}, compactionUnsupported()
 	}
@@ -326,9 +341,8 @@ func (p *Proxy) Respond(ctx context.Context, options ResponseOptions, body json.
 		}
 	}
 	if former != nil {
-		// The new account gets nothing that belonged to the former one.
-		if wire, err = replayBody(request, responseContext{}); err != nil {
-			return ResponseResult{}, ownerUnavailable()
+		if wire, err = newBody(request); err != nil {
+			return ResponseResult{}, err
 		}
 	}
 	excluded := map[string]bool{}
@@ -631,7 +645,12 @@ func (p *Proxy) Respond(ctx context.Context, options ResponseOptions, body json.
 				if plannedErr = request.loadInput(); plannedErr == nil {
 					replayRequest.Input = request.Input
 					if _, plannedErr = p.catalogAccounts(&replayRequest, []domain.Account{account}, account.ID); plannedErr == nil {
-						if replay, err := replayBody(replayRequest, history); err == nil {
+						// Only a complete history is replayed, with the account's own reasoning.
+						replay, err := replayBody(replayRequest, history)
+						if err == nil && account.Kind == domain.AccountChatGPT {
+							replay, err = ownBody(replayRequest, history)
+						}
+						if err == nil {
 							sameAccountReplay, replayWire = &replayRequest, replay
 						}
 					}
@@ -1049,6 +1068,13 @@ func quotaFailure(result ResponseResult, err error) bool {
 
 func ownerUnavailable() error {
 	return &ProxyError{Code: "previous_response_owner_unavailable", Status: 409, Message: "The previous response owner is no longer allowed for this key"}
+}
+
+// ownerCannotServe recognizes ownerUnavailable: the account is gone, or its plan
+// does not serve the model or tier.
+func ownerCannotServe(err error) bool {
+	var failure *ProxyError
+	return errors.As(err, &failure) && failure.Code == "previous_response_owner_unavailable"
 }
 
 // replayUnavailable names what keeps the conversation on its account.

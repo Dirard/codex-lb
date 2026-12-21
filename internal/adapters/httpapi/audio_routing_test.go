@@ -38,6 +38,8 @@ type audioFixture struct {
 	message           string
 	textQuota         string
 	proxy             *application.Proxy
+	operations        *application.CodexOperations
+	forgets           bool // named responses are unknown upstream
 	bodies            []string
 	hold              chan struct{}
 	httpStatus        int
@@ -84,6 +86,7 @@ func newAudioFixture(t *testing.T) *audioFixture {
 	operations := application.NewCodexOperations(f.store, f.store, adapter, time.Hour)
 	operations.ConfigureAdmission(proxy)
 	operations.ConfigureAccountSelection(proxy)
+	f.operations = operations
 	mux := http.NewServeMux()
 	httpapi.RegisterCodexOperationRoutes(mux, f.store, operations, nil)
 	f.compact = httptest.NewServer(mux)
@@ -109,6 +112,9 @@ func (f *audioFixture) upstream(w http.ResponseWriter, r *http.Request) {
 		telemetry := []string{`{"type":"codex.rate_limits","account":"` + account + `"}`, `{"type":"codex.response.metadata","account":"` + account + `"}`}
 		if f.exhausted[account] {
 			return []string{`{"type":"error","status":429,"error":{"type":"usage_limit_reached","code":"usage_limit_reached","message":"Synthetic quota refusal"}}`}
+		}
+		if f.forgets && request.Previous != "" {
+			return []string{`{"type":"error","status":400,"error":{"type":"invalid_request_error","code":"previous_response_not_found","param":"previous_response_id","message":"Previous response not found."}}`}
 		}
 		audio := strings.Contains(string(request.Input), "input_audio") || f.heard[request.Previous]
 		if f.refuse[account] && audio {

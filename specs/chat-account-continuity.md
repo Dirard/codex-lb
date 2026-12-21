@@ -58,12 +58,13 @@ Requirements:
 A conversation SHALL be portable between ChatGPT accounts when it contains only messages, answered tool calls, self-contained tool bundles and the Codex items listed here.
 - `agent_message` with text and encrypted parts.
 - `compaction`, `compaction_summary` and `context_compaction` with their encrypted content.
-- `configuration_update`, `web_search_call`, `tool_search_call`, `tool_search_output` and `image_generation_call` with an inline result.
+- `configuration_update`, `web_search_call`, `tool_search_call`, `tool_search_output` and `image_generation_call`.
+- `function_call_output` with a name and without a call, which Codex uses for untrusted context.
 
-The encrypted parts of these items SHALL be kept. Encrypted reasoning SHALL be dropped as before. Conversations of a model source SHALL NOT move with encrypted items, because the check covered only ChatGPT accounts.
+The encrypted parts of agent messages and compaction items SHALL be kept. Encrypted reasoning SHALL be dropped as before. Conversations of a model source SHALL NOT move with encrypted items, because the check covered only ChatGPT accounts.
 
   R2:
-A tool bundle MAY contain `namespace` tools whose tools are self-contained functions and custom tools, and functions MAY declare `defer_loading`. A bundle with a file store, a container, an MCP server or an unknown tool SHALL stay on its account.
+A tool declaration SHALL be treated as data, whatever its type and settings, in a tool bundle and in a tool search result. Only a declaration that names a file store, a container, a file or an MCP connector SHALL bind the conversation to its account. A text, a name or a path that begins like a file ID SHALL NOT bind it.
 
   R3:
 A complete request SHALL be judged by its own content. An earlier response that was bound to its account SHALL bind only a request that names it in `previous_response_id`.
@@ -72,11 +73,14 @@ A complete request SHALL be judged by its own content. An earlier response that 
 When the owner refuses quota for a request that names `previous_response_id`, and the conversation cannot be rebuilt from the stored history, the client SHALL receive 409 `previous_response_not_found`, unless the request or that response is bound to the account.
 
   R5:
-A compaction request without `previous_response_id` SHALL be treated as the complete conversation. After a quota refusal it SHALL move with the same prepared input that the first account received.
+A compaction request without `previous_response_id` SHALL be treated as the complete conversation and judged like a turn. After a quota refusal it SHALL move with the same prepared input that the first account received, including its tools and other request settings. R3 and R4 apply to compaction as well.
+
+  R12:
+When the account lost only its session, the turn SHALL be rebuilt for the same account with its own encrypted reasoning.
 
 Files And Functions:
  - existing: internal/application/response_lite_replay.go#replayLiteBundle - namespaces
- - planned: internal/application/response_lite_replay.go#replayCodexItem - the shared list of portable items
+ - existing: internal/application/response_lite_replay.go#{boundTools,replayCodexItem} - bound tools and portable items
  - existing: internal/application/response_request.go#{replayBody,accountBoundDecoded} - keep portable items
  - existing: internal/application/compact_replay_shape.go#compactNeutralItems - the same list, current fields
  - existing: internal/application/compact_replay.go#CodexOperations.compactReplay - complete requests
@@ -88,9 +92,13 @@ internal/adapters/httpapi/codex_chat_move_test.go
  - description: a chat with a namespace bundle, an agent message, a compaction item and a configuration update moves after a quota refusal; the second account gets all of them without the reasoning, and the next turn stays there
    requirements: R1, R2
  - description: a WebSocket turn with `previous_response_id` and no stored history gets `previous_response_not_found`, and the full resend is answered by the second account
-   requirements: R3, R4
- - description: a mid-turn compaction of such a chat moves after a quota refusal
+   requirements: R4
+ - description: a mid-turn compaction of such a chat moves after a quota refusal, also with tools and request settings
    requirements: R5
+ - description: an answer that was bound to its account binds neither a later complete turn nor a complete compaction
+   requirements: R3
+ - description: a lost upstream session is replayed on the same account with its reasoning
+   requirements: R12
 internal/application/response_policy_test.go
  - description: each portable item is kept, and unknown items, empty compaction items, foreign bundles and encrypted items of a model source are refused
    requirements: R1, R2
@@ -105,10 +113,10 @@ Requirements:
 When the stored histories exceed 128 MiB, only the oldest records that hold a history SHALL be removed. Records without a history, which bind a thread or a turn state to its account, SHALL stay for 24 hours after the last turn.
 
   R7:
-The table SHALL hold at most 32768 records; beyond that the oldest SHALL be removed. Finding the oldest record with a history SHALL NOT scan the records without one.
+The table SHALL hold at most 32768 records; beyond that the oldest SHALL be removed. Finding the oldest record with a history, and finding the reservations that records still name, SHALL NOT scan all records.
 
 Tables:
- - existing: continuations - new partial index `idx_continuations_context` on `(created_at, response_id, key_id)` where `context_encrypted` is not null; migration 58, additive
+ - existing: continuations - new partial index `idx_continuations_context` on `(created_at, response_id, key_id)` where `context_encrypted` is not null, and `idx_continuations_reservation` on `reservation_rowid`; migration 58, additive
 
 Files And Functions:
  - existing: internal/adapters/sqlite/continuation.go#saveContinuationTx - eviction
@@ -119,7 +127,7 @@ Tests:
 internal/adapters/sqlite/continuation_alias_test.go
  - description: large histories evict only histories; the alias of the first chat still names its account; the record limit still holds
    requirements: R6, R7
- - description: the eviction query uses the partial index
+ - description: the eviction queries and the retention of reservations use their indexes
    requirements: R7
 internal/adapters/httpapi/chat_account_test.go
  - description: a chat returns to its account after other chats filled the history limit
@@ -127,44 +135,56 @@ internal/adapters/httpapi/chat_account_test.go
 
 ### 3. Never trap a chat on its account
 
-next request of a chat --look up its owner--> owner record [the key may use the account --send the turn there--> answered turn, the account is gone for this key --forget the binding--> new choice within the same provider, the account refused quota and recovered --use it again--> answered turn]
+next request of a chat --look up its owner--> owner record [the account can serve the request --send the turn there--> answered turn, the account cannot serve it --forget the binding--> new choice within the same provider, the account refused quota and recovered --use it again--> answered turn]
 
 Requirements:
 
   R8:
 When the key can no longer use the owner's account, or the account was replaced, a request without `previous_response_id` SHALL be treated as a request without an owner.
-- It SHALL be sent to an account of the same provider, rebuilt like a quota replay.
-- The turn state of the former account SHALL NOT be sent.
+- It SHALL be sent to an account of the same provider, without the encrypted reasoning and the turn state of the former account. Everything else SHALL stay as the client sent it, because there is no way back to the former account.
 - The next record SHALL bind the chat to the new account.
+- When only another provider serves the requested model, the client SHALL receive 400 `model_not_available` as for a live owner.
 
-This applies to turns, compaction and the other Codex operations. A storage error, a busy account or an exhausted quota SHALL NOT count as gone. A request bound to the account SHALL get 409 `previous_response_owner_unavailable` as before.
+This applies to turns, compaction and the other Codex operations. A storage error, a busy account or an exhausted quota SHALL NOT count as gone. A request that refers to files or other state of the former account SHALL get 409 `previous_response_owner_unavailable` as before; a file of another usable account SHALL decide the account. A conversation that requires a capability SHALL stay with its owner.
 
   R9:
 A request that names `previous_response_id` of such an owner SHALL get 409 `previous_response_not_found`, so that the client resends the conversation, unless that response is bound to the account.
 
   R10:
-A chat that switches to a separately metered model SHALL be treated like R8 instead of being refused.
+R8 and R9 SHALL also apply when the owner's plan does not serve the requested model or tier, and when a chat switches to a separately metered model. In the second case the former account SHALL be preferred while its quota for that model allows, and a sticky-only account SHALL keep the chat.
 
   R11:
-A quota mark SHALL hold only while the account is blocked. Once the account is active again, the chat SHALL return to it.
+A quota mark SHALL hold only while the account is blocked for the requested model, judged by the evidence that selection uses, credits and separate quotas included. After that the chat SHALL return to its account.
+
+  R13:
+Records of accounts that are gone SHALL be ignored before owners are compared. When a turn state made by the proxy and the record of the thread name different accounts, the record of the thread SHALL win.
 
 Files And Functions:
- - existing: internal/application/conversation_identity.go#resolveConversation - R8, R9
- - existing: internal/application/sticky_accounts.go#stickyOwner - R11
+ - existing: internal/application/conversation_identity.go#resolveConversation - R8, R9, R13
+ - existing: internal/application/sticky_accounts.go#Proxy.currentOwner - R11
+ - existing: internal/application/response_request.go#newBody - R8
  - existing: internal/application/proxy.go#Proxy.Respond, codex_compact.go#CodexOperations.CompactWithOptions - selection and rebuild
 
 Tests:
 internal/adapters/httpapi/chat_account_test.go
- - description: after the account leaves the group, is deactivated or is replaced, the next turn is answered by another account and the one after stays there; a request with an uploaded file gets 409
+ - description: after the account leaves the key or is paused, the next turn and compaction are answered by another account, also with unknown items; the chat stays there; a file of the former account gets 409, a file of the new one is served
    requirements: R8
  - description: over WebSocket the turn that names `previous_response_id` gets `previous_response_not_found`
    requirements: R9
- - description: a compaction moves in the same way
-   requirements: R8
- - description: a chat switches to the separately metered model
-   requirements: R10
- - description: the only account refuses quota and recovers; the chat goes on there
+ - description: a downgraded plan, another model and a tier that only the second account serves move turns and compactions
+   requirements: R9, R10
+ - description: the only account refuses quota and recovers, or gets credits; the chat goes on there
    requirements: R11
+ - description: a second socket of the same chat follows it to the new account
+   requirements: R13
+internal/application/chat_account_test.go
+ - description: no turn state and no reasoning travel along, a failed check releases nothing, the provider stays the same
+   requirements: R8
+ - description: a switch to the metered model follows its quota, except on a sticky-only account; the mark of the metered model ends with its quota
+   requirements: R10, R11
+internal/adapters/httpapi/capability_proxy_test.go
+ - description: a conversation that requires a capability stays with its gone owner
+   requirements: R8
 
 ## Implementation checklist
 
@@ -183,6 +203,8 @@ None.
 ## Decision log
 
 - 2026-12-21: Response records keep their old eviction, as a whole. Keeping them without a history would add an attempt that is bound to fail on a closed upstream session, and an error row in the request log, where the client today is asked for the whole conversation at once.
-- 2026-12-21: The binding is dropped at resolution, not after a failed selection, so that turns, compaction, voice and control operations follow one rule.
+- 2026-12-21: A gone owner is dropped at resolution, so that turns, compaction, voice and control operations follow one rule. An owner whose plan lacks the model is dropped after its selection failed, because only the catalog knows that.
 - 2026-12-21: A sticky-only account also releases its chats when it is gone. The option forbids a move at the end of a quota; a removed account cannot serve the chat at all.
-- 2026-12-21: Unknown item types still stop a move. A silent loss of context is worse than an explicit refusal, and the refusal now names the item.
+- 2026-12-21: Unknown item types still stop a move after a quota refusal. A silent loss of context is worse than an explicit refusal, the refusal now names the item, and the chat returns to its account when the quota does. A chat of a gone account has no such way back, so its items go along unchanged.
+- 2026-12-21: Unknown tools do not stop a move. The former allow list was outdated by a new Codex version without anyone noticing, and a provider refuses a tool that it does not know before anything runs.
+- 2026-12-21: The first review (4 reviewers, 4 skeptics) confirmed 30 findings, several of them twice. The fixes replaced single exceptions with R8 to R10 as they stand. Refuted or left as they are: a running turn whose account was deleted still fails once, one session ID for unrelated conversations keeps one account, and transcription in a chat of a model source is unchanged.

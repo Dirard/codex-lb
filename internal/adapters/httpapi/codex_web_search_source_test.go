@@ -335,6 +335,25 @@ func TestChatNamesItsProviderWhenTheModelBelongsToAnother(t *testing.T) {
 			f.turn(t, "the advice", "b", tc.other, 200)
 		})
 	}
+	for name, tc := range map[string]struct{ account, own, other string }{
+		"GPT account gone": {"wire-account", gptTurn, glmTurn},
+		"GLM source gone":  {"src_glm", glmTurn, gptTurn},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newGLMAndSubscriptionFixture(t, nil)
+			f.turn(t, "first turn", "a", tc.own, 200)
+			account, err := f.store.GetAccount(t.Context(), tc.account)
+			if err != nil {
+				t.Fatal(err)
+			}
+			account.Status = domain.AccountPaused
+			if err := f.store.SaveAccount(t.Context(), account); err != nil {
+				t.Fatal(err)
+			}
+			f.turn(t, "the other provider's model", "a", tc.other, 400, code, advice)
+			f.turn(t, "the advice", "b", tc.other, 200)
+		})
+	}
 	t.Run("a model that nobody serves", func(t *testing.T) {
 		f := newGLMAndSubscriptionFixture(t, nil)
 		f.turn(t, "GLM starts a chat", "a", glmTurn, 200)

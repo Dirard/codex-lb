@@ -42,7 +42,7 @@ func (s *CodexOperations) CompactWithOptions(ctx context.Context, options CodexO
 	if err != nil {
 		return CodexOperationResult{}, err
 	}
-	owner := resolved.Owner
+	owner, former := resolved.Owner, resolved.Former
 	fileOwner, _, err := s.singleFileOwner(ctx, key.ID, owner, prepared)
 	if err != nil {
 		return CodexOperationResult{}, err
@@ -66,25 +66,43 @@ func (s *CodexOperations) CompactWithOptions(ctx context.Context, options CodexO
 		prepared = s.accountAdmissionProxy.omitted.applyCompaction(recordings, prepared, time.Now())
 	}
 	modelEnforced := key.EnforcedModel != nil && (!options.CodexResponsesTrigger || key.ApplyToCodexModel)
-	var former domain.Account
-	if resolved.Former != nil {
-		// The new account gets nothing that belonged to the former one.
-		if prepared, err = s.compactReplay(ctx, prepared, body, nil); err != nil {
-			return CodexOperationResult{}, ownerUnavailable()
+	bound := fileOwner != nil || boundCompaction(prepared)
+	if former != nil && bound && (fileOwner == nil || fileOwner.AccountID == former.AccountID) {
+		return CodexOperationResult{}, ownerUnavailable()
+	}
+	account, selected, lease, affinity, err := s.compactAccount(ctx, options, key, owner, fileOwner, former, prepared, modelEnforced, settings)
+	if owner != nil && ownerCannotServe(err) && !bound {
+		if previous != "" && !owner.FilePinned {
+			return CodexOperationResult{}, resendConversation()
 		}
-		if former, err = s.store.GetAccount(ctx, resolved.Former.AccountID); err != nil {
-			return CodexOperationResult{}, err
+		if previous == "" {
+			owner, former = nil, owner // The account lost the model or never had it.
+			account, selected, lease, affinity, err = s.compactAccount(ctx, options, key, nil, nil, former, prepared, modelEnforced, settings)
 		}
 	}
-	account, prepared, lease, affinity, err := s.compactAccount(ctx, options, key, owner, fileOwner, former, prepared, modelEnforced, settings)
 	if err != nil {
 		return CodexOperationResult{}, err
 	}
+	prepared = selected
 	defer func() { lease.release() }()
 	if account.Kind != domain.AccountChatGPT {
 		return CodexOperationResult{}, compactionUnsupported()
 	}
-	owner = currentOwner(owner, account)
+	if former != nil && heldBy(*former, account) {
+		owner, former = former, nil // The new choice fell on the same account.
+	}
+	if former != nil {
+		request := responseRequest{DeferredInput: true}
+		_ = json.Unmarshal(prepared, &request.Object)
+		if prepared, err = newBody(request); err != nil {
+			return CodexOperationResult{}, err
+		}
+	}
+	if s.accountAdmissionProxy != nil {
+		if owner, err = s.accountAdmissionProxy.currentOwner(ctx, owner, account, modelFromCompact(prepared)); err != nil {
+			return CodexOperationResult{}, err
+		}
+	}
 	excluded := map[string]bool{}
 	replayed := false
 	var replay json.RawMessage
@@ -170,7 +188,7 @@ func (s *CodexOperations) CompactWithOptions(ctx context.Context, options CodexO
 					result.Body = compactResponseID(result.Body)
 				}
 				return result, err
-			}, nil, prepared, fileOwner != nil || owner != nil && owner.FilePinned, started)
+			}, nil, prepared, fileOwner != nil || previous != "" && owner != nil && owner.FilePinned, started)
 			lease = nil // billedAdmitted released this attempt before any replay.
 			audioRefused = audioInputRefused(callErr)
 			if audioRefused && audioReplaced || !audioRefused && !compactQuotaRefusal(result, callErr) {
@@ -206,7 +224,7 @@ func (s *CodexOperations) CompactWithOptions(ctx context.Context, options CodexO
 			}
 			audioRefusers = append(audioRefusers, account.ID)
 		}
-		next, nextLease, request, err := s.moveCompaction(ctx, key, options, settings, account, owner, fileOwner, prepared, body, &replay, excluded, audioRefused)
+		next, nextLease, request, err := s.moveCompaction(ctx, key, options, settings, account, previous, owner, fileOwner, prepared, body, &replay, excluded, audioRefused)
 		if err != nil {
 			if firstRefused == nil || audioReplaced || !noOtherAccount(err) {
 				return CodexOperationResult{}, err // An accepting account may only be busy.
@@ -222,14 +240,25 @@ func (s *CodexOperations) CompactWithOptions(ctx context.Context, options CodexO
 	}
 }
 
+// boundCompaction reports a prepared compaction that works with state of an
+// account.
+func boundCompaction(prepared json.RawMessage) bool {
+	var request struct {
+		Conversation json.RawMessage
+		Input        []json.RawMessage
+	}
+	_ = json.Unmarshal(prepared, &request)
+	return providerConversationBound(request.Conversation) || accountBoundItems(request.Input)
+}
+
 // moveCompaction selects another account for a refused compaction and the
 // request it receives; replay keeps the rebuilt body between attempts.
 func (s *CodexOperations) moveCompaction(ctx context.Context, key domain.APIKey, options CodexOperationOptions, settings domain.RuntimeSettings, account domain.Account,
-	owner *domain.Continuation, fileOwner *CodexResourceOwner, prepared, body json.RawMessage, replay *json.RawMessage, excluded map[string]bool, audioRefused bool) (domain.Account, *accountLease, responseRequest, error) {
+	previous string, owner *domain.Continuation, fileOwner *CodexResourceOwner, prepared, body json.RawMessage, replay *json.RawMessage, excluded map[string]bool, audioRefused bool) (domain.Account, *accountLease, responseRequest, error) {
 	fail := func(err error) (domain.Account, *accountLease, responseRequest, error) {
 		return domain.Account{}, nil, responseRequest{}, err
 	}
-	if fileOwner != nil || owner != nil && owner.FilePinned || audioRefused && keepsStickyConversation(owner, account) {
+	if fileOwner != nil || previous != "" && owner != nil && owner.FilePinned || audioRefused && keepsStickyConversation(owner, account) {
 		return fail(replayUnavailable(errAccountBound))
 	}
 	if owner != nil {
@@ -242,8 +271,11 @@ func (s *CodexOperations) moveCompaction(ctx context.Context, key domain.APIKey,
 	}
 	if *replay == nil {
 		rebuilt, err := s.compactReplay(ctx, prepared, body, owner)
+		if err != nil && previous != "" && !errors.Is(err, errAccountBound) {
+			return fail(resendConversation()) // The complete conversation can move.
+		}
 		if err != nil {
-			return fail(err)
+			return fail(replayUnavailable(err))
 		}
 		*replay = rebuilt
 	}

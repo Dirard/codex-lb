@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"codex-lb/internal/application"
 	"codex-lb/internal/domain"
 )
 
@@ -183,4 +184,178 @@ func TestChatReturnsAfterItsAccountRecovers(t *testing.T) {
 		}
 	}
 	f.wantCalls(t, "wire-account", "wire-account", "wire-account", "wire-account")
+}
+
+// Nothing in the chat belongs to the gone account, so nothing may hold it
+// there, also not an item that this version does not know (R8).
+func TestChatOfAGoneAccountMovesWithUnknownItems(t *testing.T) {
+	const settings = `"tools":[],"parallel_tool_calls":true,"text":{"verbosity":"low"},`
+	chat := append([]string{`{"type":"future_item","payload":"kept"}`, `{"type":"local_shell_call","call_id":"s1","status":"completed","action":{"type":"exec","command":["ls"]}}`}, codexChat...)
+	for name, send := range map[string]func(*audioFixture) (int, string){
+		"turn":       func(f *audioFixture) (int, string) { return f.post(t, "one", audioRequest(chat...)) },
+		"compaction": func(f *audioFixture) (int, string) { return f.compaction(t, "one", settings, chat...) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newAudioFixture(t)
+			if status, body := f.post(t, "one", codexChatTurn(0)); status != 200 {
+				t.Fatalf("first turn: %d %s", status, body)
+			}
+			f.change(t, "wire-account", func(account *domain.Account) { account.Status = domain.AccountPaused })
+			status, body := send(f)
+			f.wantPortable(t, status, body)
+			if input := f.lastInput(); !strings.Contains(input, "future_item") || !strings.Contains(input, "local_shell_call") {
+				t.Fatalf("items were lost: %s", input)
+			}
+			f.wantCalls(t, "wire-account", "backup-account")
+		})
+	}
+}
+
+// A file that the user adds after the move belongs to the new account.
+func TestChatOfAGoneAccountTakesNewFiles(t *testing.T) {
+	file := `{"type":"message","role":"user","content":[{"type":"input_file","file_id":"file-%s"}]}`
+	for name, send := range map[string]func(*audioFixture, string) (int, string){
+		"turn": func(f *audioFixture, id string) (int, string) {
+			return f.post(t, "one", audioRequest(plainMessage, fmt.Sprintf(file, id)))
+		},
+		"compaction": func(f *audioFixture, id string) (int, string) {
+			return f.compaction(t, "one", "", plainMessage, fmt.Sprintf(file, id))
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newAudioFixture(t)
+			if status, body := f.post(t, "one", audioRequest(plainMessage)); status != 200 {
+				t.Fatalf("first turn: %d %s", status, body)
+			}
+			for id, account := range map[string]string{"old": "wire-account", "new": "backup-account"} {
+				if err := f.store.SaveCodexResourceOwner(t.Context(), application.CodexResourceOwner{ResourceType: application.CodexResourceFile, ResourceID: "file-" + id,
+					KeyID: "wire-key", AccountID: account, ExpiresAt: time.Now().Add(time.Hour)}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			f.change(t, "wire-account", func(account *domain.Account) { account.Status = domain.AccountPaused })
+			if status, body := send(f, "old"); status != 409 || !strings.Contains(body, "previous_response_owner_unavailable") {
+				t.Fatalf("file of the gone account: %d %s", status, body)
+			}
+			if status, body := send(f, "new"); status != 200 {
+				t.Fatalf("file of the new account: %d %s", status, body)
+			}
+			f.wantCalls(t, "wire-account", "backup-account")
+		})
+	}
+}
+
+// planCatalog serves a model and a tier only on some accounts.
+type planCatalog struct{ model, tier, account string }
+
+func (c planCatalog) FilterAccounts(s application.ModelCatalogSelection) application.ModelCatalogSelectionResult {
+	result := application.ModelCatalogSelectionResult{EffectiveTier: s.ServiceTier}
+	for _, candidate := range s.Candidates {
+		if candidate.ID == c.account || s.Model != c.model && (c.tier == "" || s.ServiceTier != c.tier) {
+			result.Candidates = append(result.Candidates, candidate)
+		}
+	}
+	return result
+}
+
+// The plan of the account ends, or the user picks what it does not include:
+// the chat goes on where the model is served (R10).
+func TestChatMovesToAnAccountThatServesItsModel(t *testing.T) {
+	const model = "gpt-6-luna"
+	for name, test := range map[string]struct {
+		catalog planCatalog
+		change  func(string) string
+	}{
+		"downgraded plan": {planCatalog{model: model, account: "backup-account"}, func(body string) string { return body }},
+		"another model": {planCatalog{model: "gpt-6-sol", account: "backup-account"}, func(body string) string {
+			return strings.Replace(body, model, "gpt-6-sol", 1)
+		}},
+		"fast tier": {planCatalog{tier: "priority", account: "backup-account"}, func(body string) string {
+			return strings.Replace(body, `"model"`, `"service_tier":"priority","model"`, 1)
+		}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			start := func() *audioFixture {
+				f := newAudioFixture(t)
+				if status, body := f.post(t, "one", codexChatTurn(0)); status != 200 {
+					t.Fatalf("first turn: %d %s", status, body)
+				}
+				f.proxy.Catalog, f.operations.Catalog = test.catalog, test.catalog
+				return f
+			}
+			f := start()
+			if status, body := f.post(t, "one", test.change(`{"model":"gpt-6-luna","stream":true,"previous_response_id":"resp_1","input":[`+goOnMessage+`]}`)); status != 409 || !strings.Contains(body, "previous_response_not_found") {
+				t.Fatalf("named response: %d %s", status, body)
+			}
+			status, body := f.post(t, "one", test.change(codexChatTurn(1)))
+			f.wantPortable(t, status, body)
+			if status, body := f.post(t, "one", test.change(codexChatTurn(2))); status != 200 {
+				t.Fatalf("next turn: %d %s", status, body)
+			}
+			f.wantCalls(t, "wire-account", "backup-account", "backup-account")
+			f = start()
+			status, body = liteHTTPPost(t, f.compact.URL+"/backend-api/codex/responses/compact", strings.Replace(test.change(codexChatTurn(1)), `"stream":true,`, "", 1), map[string][]string{"Session_id": {"one"}, "Thread-Id": {"one"}})
+			f.wantPortable(t, status, body)
+			f.wantCalls(t, "wire-account", "backup-account")
+		})
+	}
+}
+
+// Credits end the block before the window does (R11).
+func TestQuotaMarkEndsWithPurchasedCredits(t *testing.T) {
+	f := newAudioFixture(t)
+	f.change(t, "backup-account", func(account *domain.Account) { account.Status = domain.AccountPaused })
+	if status, body := f.post(t, "one", codexChatTurn(0)); status != 200 {
+		t.Fatalf("first turn: %d %s", status, body)
+	}
+	f.exhaust("wire-account")
+	if status, body := f.post(t, "one", codexChatTurn(1)); status == 200 {
+		t.Fatalf("exhausted account: %d %s", status, body)
+	}
+	f.set(func() { delete(f.exhausted, "wire-account") })
+	has, balance, now := true, 50.0, time.Now().Add(time.Second)
+	reset := now.Add(time.Hour)
+	if err := f.store.SaveAccountUsageSnapshot(t.Context(), domain.AccountUsageSnapshot{AccountID: "wire-account", ObservedAt: now,
+		Quotas:  []domain.AccountQuota{{AccountID: "wire-account", Window: "primary", UsedPercent: 100, ResetAt: &reset, ObservedAt: now}},
+		Credits: &domain.AccountCreditStatus{AccountID: "wire-account", Has: &has, Balance: &balance, ObservedAt: now}}); err != nil {
+		t.Fatal(err)
+	}
+	if status, body := f.post(t, "one", codexChatTurn(1)); status != 200 {
+		t.Fatalf("account with credits: %d %s", status, body)
+	}
+	f.wantCalls(t, "wire-account", "wire-account", "wire-account")
+}
+
+// Two sockets of one chat get different turn states from the proxy. A move on
+// one of them must not refuse the other (R8, R9).
+func TestSecondSocketFollowsAMovedChat(t *testing.T) {
+	for name, lose := range map[string]func(*audioFixture){
+		"gone account": func(f *audioFixture) {
+			f.change(t, "wire-account", func(account *domain.Account) { account.Status = domain.AccountPaused })
+		},
+		"exhausted account": func(f *audioFixture) { f.exhaust("wire-account") },
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newAudioFixture(t)
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			headers := map[string][]string{"Authorization": {"Bearer synthetic-key"}, "Session_id": {"one"}, "Thread-Id": {"one"}, "User-Agent": {"another-client"}}
+			first := wsTurn(t, ctx, capabilitySocket(t, f.server.URL, headers))
+			second := wsTurn(t, ctx, capabilitySocket(t, f.server.URL, headers))
+			create := func(turns int) string {
+				return strings.Replace(codexChatTurn(turns), `{"model"`, `{"type":"response.create","model"`, 1)
+			}
+			first(create(0))
+			second(create(1))
+			lose(f)
+			for turns, turn := range []func(string) string{second, first} {
+				if got := turn(create(turns + 2)); !strings.Contains(got, "response.completed") {
+					t.Fatalf("turn after the move: %s", got)
+				}
+			}
+			if calls := f.calls(); calls[len(calls)-1] != "backup-account" || calls[len(calls)-2] != "backup-account" {
+				t.Fatalf("calls: %v", calls)
+			}
+		})
+	}
 }

@@ -166,7 +166,9 @@ func TestHistoriesDoNotEvictTheRecordsOfAccounts(t *testing.T) {
 // Every settled turn may evict, so the search must not read all records.
 func TestContinuationEvictionUsesItsIndexes(t *testing.T) {
 	store, _ := testStore(t)
-	for index, query := range map[string]string{"idx_continuations_context": evictOldestContextSQL, "idx_continuations_oldest": evictOldestRecordSQL} {
+	for index, query := range map[string]string{"idx_continuations_context": evictOldestContextSQL, "idx_continuations_oldest": evictOldestRecordSQL,
+		// Retention asks this for every settled reservation that it removes.
+		"idx_continuations_reservation": "DELETE FROM usage_reservations AS r WHERE r.id=? AND " + deletableReservationSQL} {
 		rows, err := store.db.Query("EXPLAIN QUERY PLAN "+query, "resp", "key")
 		if err != nil {
 			t.Fatal(err)
@@ -184,7 +186,7 @@ func TestContinuationEvictionUsesItsIndexes(t *testing.T) {
 			t.Fatal(err)
 		}
 		rows.Close()
-		if !strings.Contains(plan, "INDEX "+index) || strings.Contains(plan, "TEMP B-TREE FOR ORDER") {
+		if !strings.Contains(plan, "INDEX "+index) || strings.Contains(plan+"\n", "SCAN continuations\n") || strings.Contains(plan, "TEMP B-TREE FOR ORDER") {
 			t.Fatalf("eviction plan:\n%s", plan)
 		}
 	}

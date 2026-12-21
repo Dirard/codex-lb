@@ -400,7 +400,8 @@ account or a lost upstream session. A record of a thread, session or turn state
 only names the account. Histories share 128 MiB, which busy installations fill
 within minutes, so histories make room only for histories: the small records
 bind chats to their accounts for the full 24 hours. Schema 58 adds a partial
-index that finds the oldest history without reading the small records.
+index that finds the oldest history without reading the small records, and an
+index that tells retention which reservations the records still name.
 
 ## Migration and cutover
 

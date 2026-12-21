@@ -20,55 +20,63 @@ func (s *CodexOperations) compactReplay(ctx context.Context, prepared, original 
 	var request responseRequest
 	_ = json.Unmarshal(prepared, &request.Object)
 	_ = json.Unmarshal(request.Object["input"], &request.Input)
-	if !compactReplayFields(request.Object) || accountBoundItems(request.Input) {
-		return nil, replayUnavailable(errAccountBound)
+	var tools any
+	_ = json.Unmarshal(request.Object["tools"], &tools)
+	if accountBoundItems(request.Input) || boundTools(tools) {
+		return nil, errAccountBound
+	}
+	if !compactReplayFields(request.Object) {
+		return nil, errOpaqueRequest
 	}
 	trigger := len(request.Input) > 0 && compactItemType(request.Input[len(request.Input)-1]) == "compaction_trigger"
 	if trigger {
 		request.Input = request.Input[:len(request.Input)-1]
 	}
-	if !compactNeutralItems(request.Input) {
-		return nil, replayUnavailable(errOpaqueItems)
-	}
 	var history responseContext
 	if owner != nil && strings.TrimSpace(compactString(request.Object["previous_response_id"])) != "" {
+		if !compactNeutralItems(request.Input) {
+			return nil, errOpaqueRequest
+		}
 		var source map[string]json.RawMessage
 		_ = json.Unmarshal(original, &source)
 		input, err := responseInput(source["input"])
 		if err != nil {
-			return nil, replayUnavailable(errIncompleteReplay)
+			return nil, errIncompleteReplay
 		}
 		if trigger {
 			input = input[:len(input)-1]
 		}
 		if !compactItemsEqual(input, request.Input) {
-			return nil, replayUnavailable(errIncompleteReplay) // Trim/image elision severed full-resend evidence.
+			return nil, errIncompleteReplay // Trim/image elision severed full-resend evidence.
 		}
 		if len(owner.ContextEncrypted) != 0 {
 			if history, err = s.storedContext(owner); err != nil {
-				return nil, replayUnavailable(errIncompleteReplay)
+				return nil, errIncompleteReplay
 			}
-			if accountBoundItems(history.Items) || !compactNeutralItems(history.Items) {
-				return nil, replayUnavailable(errOpaqueItems)
+			if accountBoundItems(history.Items) {
+				return nil, errAccountBound
+			}
+			if !compactNeutralItems(history.Items) {
+				return nil, errOpaqueRequest
 			}
 		}
 		if len(history.Items) > 0 {
 			stored, current := compactComparableItems(history.Items), compactComparableItems(request.Input)
 			if len(stored) == 0 {
-				return nil, replayUnavailable(errIncompleteReplay)
+				return nil, errIncompleteReplay
 			}
 			if len(current) >= len(stored) && compactItemsEqual(current[:len(stored)], stored) {
 				history.Items = nil // The client already included the complete retained prefix.
 			} else if !compactInputDelta(request.Input) {
-				return nil, replayUnavailable(errIncompleteReplay)
+				return nil, errIncompleteReplay
 			}
 		} else if !compactFullResend(request.Input, trigger) {
-			return nil, replayUnavailable(errIncompleteReplay)
+			return nil, errIncompleteReplay
 		}
 	}
 	replay, err := replayBody(request, history)
 	if err != nil {
-		return nil, replayUnavailable(err)
+		return nil, err
 	}
 	var object map[string]json.RawMessage
 	_ = json.Unmarshal(replay, &object)
@@ -78,7 +86,7 @@ func (s *CodexOperations) compactReplay(ctx context.Context, prepared, original 
 		input = append(input, json.RawMessage(`{"type":"compaction_trigger"}`))
 	}
 	if compactInputSize(input) > compactTokenBudget*4 {
-		return nil, replayUnavailable(errIncompleteReplay) // A retry must not silently discard restored history.
+		return nil, errIncompleteReplay // A retry must not silently discard restored history.
 	}
 	object["input"], _ = json.Marshal(input)
 	return json.Marshal(object)
@@ -110,7 +118,7 @@ func (s *CodexOperations) ownConversation(prepared json.RawMessage, owner *domai
 }
 
 func compactReplayFields(object map[string]json.RawMessage) bool {
-	if !replayFields(object, "model", "instructions", "input", "reasoning", "store", "stream", "service_tier", "previous_response_id", "turn_state", "prompt_cache_key", "client_metadata", "conversation") {
+	if !replayFields(object, "model", "instructions", "input", "reasoning", "store", "stream", "service_tier", "previous_response_id", "turn_state", "prompt_cache_key", "client_metadata", "conversation", "tools", "tool_choice", "parallel_tool_calls", "text", "include") {
 		return false
 	}
 	if raw := object["conversation"]; len(raw) != 0 && string(raw) != "null" {

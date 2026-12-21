@@ -7,9 +7,10 @@ The short life of the records also hid two traps. A chat whose account was pause
 ## What Changes
 
 - Only records that hold a history make room for histories. Records without one stay for their 24 hours, up to 32768 records.
-- A chat whose account the key can no longer use continues on another account of the same provider. This is a third reason to leave the owner, next to a quota refusal and an audio refusal.
-- A quota mark counts only while the account is blocked.
+- A chat whose account the key can no longer use, or whose plan does not serve the requested model or tier, continues on another account of the same provider. This is a third reason to leave the owner, next to a quota refusal and an audio refusal.
+- A quota mark counts only while the account is blocked for the requested model.
 - A chat that switches to a separately metered model is routed by the quota of that model.
+- Records of gone accounts, and turn states that the proxy made itself, no longer cause a conflict of owners.
 
 ## Capabilities
 
@@ -19,5 +20,5 @@ The short life of the records also hid two traps. A chat whose account was pause
 
 ## Impact
 
-- SQLite schema 58 adds one partial index. The migration is additive; the minimum reader schema stays 57.
+- SQLite schema 58 adds two indexes. The migration is additive; the minimum reader schema stays 57.
 - Chats stay on their account longer, so fewer of them are spread anew after a pause.

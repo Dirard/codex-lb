@@ -2,7 +2,7 @@
 
 ### Requirement: The record of a chat's account outlives its history
 
-The records that bind a thread, a session or a turn state to an account SHALL be kept for 24 hours after the last accounted turn. When stored histories exceed 128 MiB, only the oldest records that hold a history SHALL be removed. The runtime SHALL keep at most 32768 records and remove the oldest beyond that. A record MUST NOT be removed by the request that saves it, and the search for the oldest history MUST NOT read the records without one.
+The records that bind a thread, a session or a turn state to an account SHALL be kept for 24 hours after the last accounted turn. When stored histories exceed 128 MiB, only the oldest records that hold a history SHALL be removed. The runtime SHALL keep at most 32768 records and remove the oldest beyond that. A record MUST NOT be removed by the request that saves it, and neither the search for the oldest history nor the retention of reservations may read all records.
 
 #### Scenario: Other chats fill the space of histories
 - **WHEN** a chat pauses while other chats store more than 128 MiB of histories
@@ -11,7 +11,7 @@ The records that bind a thread, a session or a turn state to an account SHALL be
 
 #### Scenario: Upgrade from schema 57
 - **WHEN** a runtime with schema 58 opens a database of schema 57
-- **THEN** it adds the index for stored histories while the previous version may still serve, and keeps every record
+- **THEN** it adds two indexes while the previous version may still serve, and keeps every record
 
 ## MODIFIED Requirements
 
@@ -19,9 +19,13 @@ The records that bind a thread, a session or a turn state to an account SHALL be
 
 A permitted established Codex continuation SHALL remain on its owner when quota telemetry reports zero remaining but upstream has not rejected it for quota. This exception MUST NOT make new sessions eligible or bypass authorization, revocation or account policy. Active cross-account continuation SHALL occur only after a classified upstream quota failure or a classified upstream refusal of audio input, or when the key can no longer use the owner's account, and only with safe reconstructible context inside the allowed key/group/model scope. Local capacity errors, transport timeouts and arbitrary HTTP 429 responses MUST NOT be treated as quota proof. Account-scoped files, turn state and previous-response IDs MUST NOT be reused under a different owner.
 
-The key can no longer use an account that is outside the key's current scope, paused, deactivated, without credentials or replaced by another incarnation or route. A conversation of such an owner SHALL be treated as one without an owner in every Codex operation, except that a Responses turn or a compaction SHALL select only accounts of the same provider and SHALL be rebuilt like a quota replay. The former account's turn state MUST NOT be sent to another account. A request that names `previous_response_id` of such an owner SHALL receive 409 `previous_response_not_found`; a request or a named response that is bound to the account SHALL receive 409 `previous_response_owner_unavailable`. A storage error during this check SHALL reach the client as it is.
+The key can no longer use an account that is outside the key's current scope, paused, deactivated, without credentials or replaced by another incarnation or route. A conversation of such an owner SHALL be treated as one without an owner in every Codex operation, except that a Responses turn or a compaction SHALL select only accounts of the same provider. The new account SHALL receive the complete request without the former account's turn state and encrypted reasoning, and otherwise as the client sent it. Records of such accounts SHALL be ignored before owners are compared. A request that names `previous_response_id` of such an owner SHALL receive 409 `previous_response_not_found`. A request that refers to files or other state of the former account, or that names a response bound to it, SHALL receive 409 `previous_response_owner_unavailable`; a file of another usable account SHALL decide the account. A storage error during this check SHALL reach the client as it is. A conversation that requires a capability SHALL stay with its owner.
 
-A quota mark of a conversation SHALL count only while its account is blocked. A complete request that switches the conversation to a separately metered model SHALL be routed by the quota of that model within the same provider.
+The same SHALL apply to a request for a model or service tier that the owner's plan does not serve, and to a complete request that switches the conversation to a separately metered model. In the second case the former account SHALL be preferred while its quota for that model allows, and a sticky-only account SHALL keep the conversation.
+
+A quota mark of a conversation SHALL count only while its account is blocked for the requested model, judged like the selection of new requests, purchased credits and separate quotas included.
+
+A turn state that the proxy made for a connection SHALL NOT conflict with the record of the thread, session or named response; that record SHALL win.
 
 #### Scenario: Shared process identity is not shared logical-thread ownership
 - **WHEN** separate logical Thread-Id values share a process Session_id
@@ -75,8 +79,13 @@ A quota mark of a conversation SHALL count only while its account is blocked. A 
 - **WHEN** a turn names a response whose account the key can no longer use
 - **THEN** the client receives `previous_response_not_found` before any dispatch and its complete conversation is answered by another account
 
+#### Scenario: The plan of the account does not include the model
+- **GIVEN** the plan of the account that owns a chat was downgraded, or the user picks a model or tier that it does not include
+- **WHEN** another permitted account of the same provider serves the request
+- **THEN** that account answers the next complete turn or compaction of the chat
+
 #### Scenario: The only account recovers from a quota refusal
 - **GIVEN** the only permitted account refused a chat for quota
-- **WHEN** the account becomes active again
+- **WHEN** the account becomes active again or gets usable credits
 - **THEN** the next turn of the chat is sent to it
 

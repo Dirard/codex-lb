@@ -83,11 +83,11 @@ func switchesQuota(from, to string) bool {
 func (p *Proxy) accountCandidates(ctx context.Context, keyID string, request *responseRequest, settings domain.RuntimeSettings, route CapabilityRoute, owner *domain.Continuation, previous domain.Account, excluded map[string]bool) ([]accountCandidate, error) {
 	model := request.Model
 	if owner != nil && !owner.QuotaRefused {
-		if switchesQuota(owner.Model, model) {
-			return nil, ownerUnavailable()
-		}
 		scoped, err := p.store.ScopedAccountForOwner(ctx, keyID, owner.AccountID, time.Now())
-		if err != nil || scoped.Provider != owner.ProviderID || scoped.Generation != owner.AccountGeneration || scoped.RouteRevision != owner.RouteRevision {
+		if err != nil && !errors.Is(err, domain.ErrNoAccounts) {
+			return nil, err
+		}
+		if err != nil || scoped.Provider != owner.ProviderID || !heldBy(*owner, scoped) || switchesQuota(owner.Model, model) && !scoped.StickyOnly {
 			p.retireRequiredSocket(route, owner.AccountID, keyID)
 			return nil, ownerUnavailable()
 		}
@@ -250,8 +250,8 @@ func (p *Proxy) accountCandidates(ctx context.Context, keyID string, request *re
 		choices = append(choices, entry)
 	}
 	if len(choices) == 0 {
-		// A quota refusal lets a chat change its account, not its provider.
-		if owner != nil && p.onlyAnotherProviderServes(ctx, keyID, previous, model) {
+		// A chat may change its account, not its provider.
+		if previous.ID != "" && p.onlyAnotherProviderServes(ctx, keyID, previous, model) {
 			return nil, chatOfAnotherProvider()
 		}
 		if blockedByData {

@@ -332,6 +332,50 @@ func TestCapabilityWebSocketGrantRevocationFailsBeforeReuse(t *testing.T) {
 	}
 }
 
+// A conversation that requires a capability moves only after a quota refusal,
+// also when its account leaves the key and another authorized one is there.
+func TestCapabilityConversationStaysWhenItsAccountIsGone(t *testing.T) {
+	var calls atomic.Int64
+	server, store := wireFixture(t, wireProvider(func(_ context.Context, _ application.ResponseTarget, _ json.RawMessage, emit func(application.ResponseEvent) error) (application.ResponseResult, error) {
+		return wireComplete(fmt.Sprintf("resp_scope_%d", calls.Add(1)), emit)
+	}))
+	addAffinityAccount(t, store, "wire-account-b")
+	for _, id := range []string{"wire-account", "wire-account-b"} {
+		account, err := store.GetAccount(t.Context(), id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		account.SecurityWorkAuthorized = true
+		if err := store.SaveAccount(t.Context(), account); err != nil {
+			t.Fatal(err)
+		}
+	}
+	connection := capabilitySocket(t, server.URL, http.Header{"Authorization": {"Bearer synthetic-key"}, "Session_id": {"scope-session"}, domain.RequiredCapabilityHeader: {domain.TrustedCyberCapability}})
+	if got := capabilityFrame(t, connection, `{"type":"response.create","model":"gpt-6-sol","input":"hello"}`); !strings.Contains(got, "response.completed") {
+		t.Fatalf("first required turn = %s", got)
+	}
+	owner, err := store.GetContinuation(t.Context(), "wire-key", "resp_scope_1", time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	account, err := store.GetAccount(t.Context(), owner.AccountID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	account.Status = domain.AccountPaused
+	if err := store.SaveAccount(t.Context(), account); err != nil {
+		t.Fatal(err)
+	}
+	for _, body := range []string{`{"type":"response.create","model":"gpt-6-sol","input":"again"}`, `{"type":"response.create","model":"gpt-6-sol","previous_response_id":"resp_scope_1","input":"again"}`} {
+		if got := capabilityFrame(t, connection, body); !strings.Contains(got, "previous_response_owner_unavailable") {
+			t.Fatalf("required conversation = %s", got)
+		}
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("required conversation moved: %d calls", calls.Load())
+	}
+}
+
 func TestCapabilityWebSocketRejectedFramesNeverReachUpstream(t *testing.T) {
 	var calls atomic.Int64
 	server, _ := wireFixture(t, wireProvider(func(_ context.Context, _ application.ResponseTarget, _ json.RawMessage, emit func(application.ResponseEvent) error) (application.ResponseResult, error) {

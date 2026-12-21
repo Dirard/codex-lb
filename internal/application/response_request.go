@@ -18,7 +18,7 @@ const maxReplayBytes = 8 << 20
 
 var (
 	errAccountBound     = errors.New("it refers to files or state of its account")
-	errOpaqueItems      = errors.New("it contains items that cannot be replayed")
+	errOpaqueRequest    = errors.New("it contains items or settings that cannot be replayed")
 	errIncompleteReplay = errors.New("its complete history is not known")
 )
 
@@ -159,7 +159,7 @@ func parseResponse(body json.RawMessage, key domain.APIKey, settings domain.Runt
 			return request, bad
 		}
 		// Scalar text is a user message, never a structured compact/Lite item.
-		request.FilePinned = conversationBound || strings.HasPrefix(text, "file-") || strings.HasPrefix(text, "file_")
+		request.FilePinned = conversationBound || fileHandle(text)
 		request.DeferredInput = true
 		return request, nil
 	}
@@ -331,52 +331,64 @@ func accountBoundItem(raw json.RawMessage) bool {
 
 // accountBoundDecoded is the exact walk the prefilter must agree with.
 func accountBoundDecoded(raw json.RawMessage) bool {
-	var visit func(any) bool
-	visit = func(value any) bool {
-		switch value := value.(type) {
-		case map[string]any:
-			if value["type"] == "additional_tools" {
-				encoded, _ := json.Marshal(value)
-				var bundle map[string]json.RawMessage
-				_ = json.Unmarshal(encoded, &bundle)
-				return !replayLiteBundle(bundle)
-			}
-			for key, child := range value {
-				if key == "file_id" || key == "file_ids" || key == "container_id" || key == "vector_store_id" || key == "vector_store_ids" || key == "call_id" && value["type"] == "input_audio" {
-					return true
-				}
-				if key == "type" && child == "item_reference" {
-					return true
-				}
-				if visit(child) {
-					return true
-				}
-			}
-		case []any:
-			for _, child := range value {
-				if visit(child) {
-					return true
-				}
-			}
-		case string:
-			return strings.HasPrefix(value, "file-") || strings.HasPrefix(value, "file_")
-		}
-		return false
-	}
-	// Numbers never bind an item; decoding them as json.Number keeps an
-	// out-of-range literal from looking like unreadable input.
-	if !json.Valid(raw) {
-		return true
-	}
 	decoder := json.NewDecoder(bytes.NewReader(raw))
 	decoder.UseNumber()
 	var value any
-	return decoder.Decode(&value) != nil || visit(value)
+	return decoder.Decode(&value) != nil || accountBoundValue(value)
+}
+
+func accountBoundValue(value any) bool {
+	switch value := value.(type) {
+	case map[string]any:
+		if value["type"] == "additional_tools" || value["type"] == "tool_search_output" {
+			if boundTools(value["tools"]) {
+				return true
+			}
+			value = maps.Clone(value)
+			delete(value, "tools")
+		}
+		for key, child := range value {
+			if key == "file_id" || key == "file_ids" || key == "container_id" || key == "vector_store_id" || key == "vector_store_ids" || key == "call_id" && value["type"] == "input_audio" {
+				return true
+			}
+			if key == "type" && child == "item_reference" || accountBoundValue(child) {
+				return true
+			}
+		}
+	case []any:
+		return slices.ContainsFunc(value, accountBoundValue)
+	case string:
+		return fileHandle(value)
+	}
+	return false
+}
+
+// fileHandle recognizes the ID of an uploaded file. Texts, tools and paths may
+// start with the same words.
+func fileHandle(value string) bool {
+	tail, found := strings.CutPrefix(value, "file-")
+	if !found {
+		tail, found = strings.CutPrefix(value, "file_")
+	}
+	return found && len(tail) >= 16 && !strings.ContainsFunc(tail, func(r rune) bool {
+		return (r < '0' || r > '9') && (r < 'a' || r > 'z') && (r < 'A' || r > 'Z')
+	})
 }
 
 // ownBody is the complete conversation for the account that already holds it.
 // Unlike replayBody it keeps that account's encrypted and bound items.
 func ownBody(request responseRequest, history responseContext) (json.RawMessage, error) {
+	return wholeBody(request, history, true)
+}
+
+// newBody is a complete request for an account that takes over a conversation
+// whose owner cannot serve it. There is no way back to that owner, so unlike
+// replayBody it leaves items that this version does not know to the provider.
+func newBody(request responseRequest) (json.RawMessage, error) {
+	return wholeBody(request, responseContext{}, false)
+}
+
+func wholeBody(request responseRequest, history responseContext, own bool) (json.RawMessage, error) {
 	if err := request.loadInput(); err != nil {
 		return nil, err
 	}
@@ -392,8 +404,8 @@ func ownBody(request responseRequest, history responseContext) (json.RawMessage,
 		}
 		switch kind := compactString(item["type"]); kind {
 		case "reasoning":
-			if len(compactString(item["encrypted_content"])) == 0 {
-				continue // Only the ID of reasoning the provider did not store.
+			if encrypted := compactString(item["encrypted_content"]) != ""; encrypted && !own || !encrypted && !request.PreserveReasoning {
+				continue // Of another account, or only the ID of what the provider did not store.
 			}
 		case "compaction_trigger":
 			if index != len(items)-1 {
@@ -464,6 +476,9 @@ func replayBody(request responseRequest, history responseContext) (json.RawMessa
 			}
 			pending[pair] = true
 		case "function_call_output", "custom_tool_call_output", "apply_patch_call_output":
+			if replayCodexItem(kind, object) {
+				break
+			}
 			if !isOutput || !pending[pair] {
 				return nil, errors.New("tool output without retained call")
 			}
@@ -481,7 +496,7 @@ func replayBody(request responseRequest, history responseContext) (json.RawMessa
 				return nil, errors.New("encrypted context of a model source cannot be replayed")
 			}
 		}
-		if kind != "image_generation_call" { // Its ID is required and names an inline result.
+		if kind != "image_generation_call" { // Its ID is required and names no stored item.
 			delete(object, "id")
 		}
 		if !encrypted {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -109,38 +110,101 @@ func TestChatOfAGoneAccountKeepsItsProvider(t *testing.T) {
 
 // Codex-Spark has a quota of its own, which decides where the chat goes on (R10).
 func TestChatSwitchesToASeparatelyMeteredModel(t *testing.T) {
-	proxy, store, stub := proxyFixture(t)
-	proxy.ResolvePrice = func(context.Context, domain.Account, string) (pricing.Price, error) {
-		return pricing.Price{Standard: pricing.Rates{Input: 1_000_000, Output: 1_000_000}}, nil
-	}
+	proxy, store, stub := sparkFixture(t)
 	ctx := context.Background()
 	chat := application.ResponseOptions{KeyID: "key-test", SessionID: "session", ThreadID: "thread"}
 	if _, err := proxy.Respond(ctx, chat, json.RawMessage(chatTurn), nil); err != nil || stub.accounts[0] != "account-a" {
 		t.Fatalf("first turn: %v %v", err, stub.accounts)
 	}
-	now := time.Now().UTC()
-	reset := now.Add(time.Hour)
-	for id, used := range map[string]float64{"account-a": 100, "account-b": 0} {
-		account, err := store.GetAccount(ctx, id)
-		if err != nil {
-			t.Fatal(err)
-		}
-		account.PlanType = "pro"
-		if err := store.SaveAccount(ctx, account); err != nil {
-			t.Fatal(err)
-		}
-		if err := store.SaveAccountUsageSnapshot(ctx, domain.AccountUsageSnapshot{AccountID: id, ObservedAt: now, AdditionalReported: true,
-			AdditionalQuotas: []domain.AccountAdditionalQuota{{AccountID: id, QuotaKey: "codex_spark", Window: "primary", UsedPercent: used, ResetAt: &reset, ObservedAt: now}}}); err != nil {
-			t.Fatal(err)
-		}
-	}
-	spark := json.RawMessage(strings.Replace(chatTurn, "gpt-6-sol", "gpt-5.3-codex-spark", 1))
+	sparkQuota(t, store, map[string]float64{"account-a": 100, "account-b": 0}, time.Now().UTC())
 	for range 2 {
-		if _, err := proxy.Respond(ctx, chat, spark, nil); err != nil {
+		if _, err := proxy.Respond(ctx, chat, sparkTurn, nil); err != nil {
 			t.Fatalf("switch to the metered model: %v %v", err, stub.accounts)
 		}
 	}
 	if stub.accounts[1] != "account-b" || stub.accounts[2] != "account-b" {
 		t.Fatalf("accounts: %v", stub.accounts)
+	}
+}
+
+// sparkQuota reports the separate quota of both accounts, which are on a plan
+// that has one.
+func sparkQuota(t *testing.T, store *sqlite.Store, used map[string]float64, at time.Time) {
+	t.Helper()
+	ctx, reset := context.Background(), at.Add(time.Hour)
+	for id, percent := range used {
+		account, err := store.GetAccount(ctx, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		account.PlanType, account.Status = "pro", domain.AccountActive
+		if err := store.SaveAccount(ctx, account); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.SaveAccountUsageSnapshot(ctx, domain.AccountUsageSnapshot{AccountID: id, ObservedAt: at, AdditionalReported: true,
+			AdditionalQuotas: []domain.AccountAdditionalQuota{{AccountID: id, QuotaKey: "codex_spark", Window: "primary", UsedPercent: percent, ResetAt: &reset, ObservedAt: at}}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func sparkFixture(t *testing.T) (*application.Proxy, *sqlite.Store, *responseStub) {
+	proxy, store, stub := proxyFixture(t)
+	proxy.ResolvePrice = func(context.Context, domain.Account, string) (pricing.Price, error) {
+		return pricing.Price{Standard: pricing.Rates{Input: 1_000_000, Output: 1_000_000}}, nil
+	}
+	answers := 0
+	stub.respond = func(_ context.Context, _ application.ResponseTarget, _ json.RawMessage, emit func(application.ResponseEvent) error) (application.ResponseResult, error) {
+		answers++
+		return complete(fmt.Sprintf("resp_%d", answers), emit)
+	}
+	return proxy, store, stub
+}
+
+var sparkTurn = json.RawMessage(strings.Replace(chatTurn, "gpt-6-sol", "gpt-5.3-codex-spark", 1))
+
+// The refusal was about the separate quota. A usage poll that finds the
+// standard quota in order does not end it, else every retry would block the
+// whole account again (R11).
+func TestQuotaMarkOfAMeteredModelFollowsItsQuota(t *testing.T) {
+	proxy, store, stub := sparkFixture(t)
+	ctx, now := context.Background(), time.Now().UTC()
+	chat := application.ResponseOptions{KeyID: "key-test", SessionID: "session", ThreadID: "thread"}
+	sparkQuota(t, store, map[string]float64{"account-a": 0, "account-b": 100}, now)
+	if _, err := proxy.Respond(ctx, chat, sparkTurn, nil); err != nil || stub.accounts[0] != "account-a" {
+		t.Fatalf("first turn: %v %v", err, stub.accounts)
+	}
+	answer := stub.respond
+	stub.respond = func(context.Context, application.ResponseTarget, json.RawMessage, func(application.ResponseEvent) error) (application.ResponseResult, error) {
+		return application.ResponseResult{}, &application.ProviderFailure{Code: "usage_limit_reached", Status: 429, QuotaRefused: true, Dispatched: true}
+	}
+	_, _ = proxy.Respond(ctx, chat, sparkTurn, nil)
+	for range 2 {
+		sparkQuota(t, store, map[string]float64{"account-a": 100, "account-b": 100}, now.Add(time.Second))
+		var refusal *application.ProxyError
+		if _, err := proxy.Respond(ctx, chat, sparkTurn, nil); !errors.As(err, &refusal) || refusal.Code != "quota_exhausted" || len(stub.accounts) != 2 {
+			t.Fatalf("exhausted model: %v %v", err, stub.accounts)
+		}
+	}
+	stub.respond = answer
+	if _, err := proxy.Respond(ctx, chat, json.RawMessage(chatTurn), nil); err != nil || stub.accounts[2] != "account-a" {
+		t.Fatalf("back to the standard model: %v %v", err, stub.accounts)
+	}
+}
+
+// A sticky-only account keeps its chats, whatever the model.
+func TestStickyAccountKeepsAChatThatSwitchesItsModel(t *testing.T) {
+	proxy, store, stub := sparkFixture(t)
+	ctx := context.Background()
+	chat := application.ResponseOptions{KeyID: "key-test", SessionID: "session", ThreadID: "thread"}
+	if _, err := proxy.Respond(ctx, chat, json.RawMessage(chatTurn), nil); err != nil {
+		t.Fatal(err)
+	}
+	sparkQuota(t, store, map[string]float64{"account-a": 90, "account-b": 0}, time.Now().UTC())
+	if err := store.UpdateAccountStickyOnly(ctx, "account-a", true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := proxy.Respond(ctx, chat, sparkTurn, nil); err != nil || stub.accounts[1] != "account-a" {
+		t.Fatalf("sticky-only account: %v %v", err, stub.accounts)
 	}
 }

@@ -44,14 +44,14 @@ func TestCompactReplayRequiresCompleteNeutralUntrimmedHistory(t *testing.T) {
 		{"complete request with another prefix", `[{"role":"user","content":"original, edited"}]`, complete, owner, true},
 		{"unanswered call of a complete request", `[{"type":"function_call","call_id":"c","name":"read","arguments":"{}"}]`, complete, owner, false},
 		{"file handle", `[{"role":"user","content":[{"type":"input_file","file_id":"file-a"}]}]`, "", nil, false},
-		{"opaque message", `[{"role":"user","content":"new","owner_state":"opaque"}]`, "", nil, false},
+		{"opaque message", `[{"role":"user","content":"new","owner_state":"opaque"},{"role":"assistant","content":"answer"},{"role":"user","content":"next"}]`, "", &domain.Continuation{}, false},
 		{"container", `[{"role":"user","content":"new","container_id":"cntr"}]`, "", nil, false},
 		{"conversation", `[{"role":"user","content":"new"}]`, `,"conversation":"owner-conversation"`, nil, false},
 		{"prompt handle", `[{"role":"user","content":"new"}]`, `,"prompt":{"id":"owner-prompt"}`, nil, false},
 		{"empty assistant not proof", `[{"role":"user","content":"old"},{"role":"assistant","content":[]},{"role":"user","content":"new"}]`, "", &domain.Continuation{}, false},
 		{"metadata owner state", `[{"role":"user","content":"new"}]`, `,"client_metadata":{"opaque_owner_state":"value"}`, nil, false},
 		{"direct patch completed without output", `[{"type":"apply_patch_call","call_id":"patch","caller":{"type":"direct"},"operation":{"type":"delete_file","path":"file.txt"}},{"type":"apply_patch_call_output","call_id":"patch","caller":{"type":"direct"},"output":null,"status":"completed"}]`, "", nil, true},
-		{"nonlocal caller", `[{"type":"custom_tool_call","call_id":"call","name":"read","input":"x","caller":{"type":"programmatic","tool_id":"owner-tool"}},{"type":"custom_tool_call_output","call_id":"call","output":"ok"}]`, "", nil, false},
+		{"nonlocal caller", `[{"role":"user","content":"start"},{"type":"custom_tool_call","call_id":"call","name":"read","input":"x","caller":{"type":"programmatic","tool_id":"owner-tool"}},{"type":"custom_tool_call_output","call_id":"call","output":"ok"},{"role":"assistant","content":"answer"},{"role":"user","content":"next"}]`, "", &domain.Continuation{}, false},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			if test.owner != nil && test.fields == "" {
