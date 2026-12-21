@@ -292,6 +292,10 @@ type responseContext struct {
 	Items []json.RawMessage `json:"items"`
 }
 
+func (request *responseRequest) includeHistoryAudio(history responseContext) {
+	request.RequiresAudio = request.RequiresAudio || containsAudioInput(history.Items)
+}
+
 // accountBoundItems reports whether any item references account-owned state
 // or is not valid JSON.
 func accountBoundItems(items []json.RawMessage) bool {

@@ -101,6 +101,24 @@ func TestNativeAudioContinuationUsesWebSocket(t *testing.T) {
 	}
 }
 
+func TestAudioInStoredContinuationHistoryPrefersWebSocket(t *testing.T) {
+	request, err := parseResponse(json.RawMessage(`{"model":"gpt-6.3-astra","previous_response_id":"resp_previous","input":"continue"}`), domain.APIKey{}, domain.RuntimeSettings{}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request.PreferWebsockets = true
+	request.includeHistoryAudio(responseContext{Items: []json.RawMessage{
+		json.RawMessage(`{"type":"function_call_output","output":[{"type":"input_audio","audio_url":"data:audio/wav;base64,AA=="}]}`),
+	}})
+	if !request.RequiresAudio {
+		t.Fatal("stored history audio was not detected")
+	}
+	ws, fallback := responseTransport(ResponseOptions{NativeCodexClient: true}, request, domain.RuntimeSettings{HTTPTransportPolicy: "smart"}, domain.APIKey{}, domain.Account{Kind: domain.AccountChatGPT}, request.Wire, true)
+	if !ws || fallback {
+		t.Fatalf("stored audio continuation transport ws=%v fallback=%v", ws, fallback)
+	}
+}
+
 func TestLargeWebSocketKeepsProviderReferences(t *testing.T) {
 	opt := ResponseOptions{Transport: CapabilityTransportWebSocket, WebSocketMessageBytes: (14 << 20) + 1}
 	for _, input := range []string{

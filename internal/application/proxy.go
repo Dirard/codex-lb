@@ -194,6 +194,14 @@ func (p *Proxy) Respond(ctx context.Context, options ResponseOptions, body json.
 		return ResponseResult{}, err
 	}
 	defer storedHistory.join()
+	// A continuation may submit only its new text while the audio lives in the
+	// encrypted history of the previous response. Transport selection must see
+	// that media before the upstream request is dispatched.
+	if resolved.Owner != nil {
+		if stored, loadErr := storedHistory.get(); loadErr == nil {
+			request.includeHistoryAudio(stored)
+		}
+	}
 	var history responseContext
 	var historyErr error
 	owner := resolved.Owner
