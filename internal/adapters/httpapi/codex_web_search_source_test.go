@@ -3,6 +3,7 @@ package httpapi_test
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -10,12 +11,14 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"codex-lb/internal/adapters/credentials"
 	"codex-lb/internal/adapters/provider"
 	"codex-lb/internal/adapters/sqlite"
 	"codex-lb/internal/application"
 	"codex-lb/internal/domain"
+	"codex-lb/internal/domain/pricing"
 )
 
 const (
@@ -49,11 +52,27 @@ type glmFixture struct {
 // account is paused, so nothing else can answer.
 func newGLMFixture(t *testing.T, change func(*domain.ModelSource)) *glmFixture {
 	t.Helper()
+	f := newGLMAndSubscriptionFixture(t, change)
+	ctx := context.Background()
+	account, err := f.store.GetAccount(ctx, "wire-account")
+	if err != nil {
+		t.Fatal(err)
+	}
+	account.Status = domain.AccountPaused
+	if err := f.store.SaveAccount(ctx, account); err != nil {
+		t.Fatal(err)
+	}
+	return f
+}
+
+func newGLMAndSubscriptionFixture(t *testing.T, change func(*domain.ModelSource)) *glmFixture {
+	t.Helper()
 	f := &glmFixture{}
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
 		f.mu.Lock()
 		f.sent = append(f.sent, string(body))
+		n := len(f.sent)
 		f.mu.Unlock()
 		w.Header().Set("Content-Type", "text/event-stream")
 		if strings.HasSuffix(r.URL.Path, "/chat/completions") {
@@ -61,7 +80,7 @@ func newGLMFixture(t *testing.T, change func(*domain.ModelSource)) *glmFixture {
 				`data: {"id":"chat_glm","choices":[],"usage":{"prompt_tokens":10,"completion_tokens":2,"total_tokens":12}}`+"\n\ndata: [DONE]\n\n")
 			return
 		}
-		_, _ = io.WriteString(w, zaiStream)
+		_, _ = io.WriteString(w, strings.ReplaceAll(zaiStream, "resp_glm", fmt.Sprintf("resp_%d", n)))
 	}))
 	t.Cleanup(upstream.Close)
 	var adapter *provider.Adapter
@@ -73,9 +92,20 @@ func newGLMFixture(t *testing.T, change func(*domain.ModelSource)) *glmFixture {
 	if err != nil {
 		t.Fatal(err)
 	}
-	adapter = provider.New(store, fixedTokenSource{}, vault, provider.Config{HTTPClient: upstream.Client()})
+	adapter = provider.New(store, fixedTokenSource{}, vault, provider.Config{HTTPClient: upstream.Client(), ChatGPTBaseURL: upstream.URL + "/codex"})
 	t.Cleanup(func() { _ = adapter.Close() })
-	proxy.ResolvePrice = application.NewModelSourceService(store, vault).Price
+	sources, prices := application.NewModelSourceService(store, vault), application.NewModelPricingService(store, nil)
+	proxy.ResolvePrice = func(ctx context.Context, account domain.Account, model string) (pricing.Price, error) {
+		if account.Kind == domain.AccountExternal {
+			return sources.Price(ctx, account, model)
+		}
+		return prices.ResolveCodex(ctx, model)
+	}
+	compaction := application.NewCodexOperations(store, store, adapter, time.Hour)
+	compaction.ConfigureAdmission(proxy)
+	compaction.ConfigureAccountSelection(proxy)
+	compaction.ConfigurePrice(proxy.ResolvePrice)
+	proxy.ConfigureCompaction(compaction)
 	secret, err := vault.Encrypt([]byte("synthetic-source-key"))
 	if err != nil {
 		t.Fatal(err)
@@ -87,16 +117,7 @@ func newGLMFixture(t *testing.T, change func(*domain.ModelSource)) *glmFixture {
 	if change != nil {
 		change(&source)
 	}
-	ctx := context.Background()
-	if err := store.SaveModelSource(ctx, source, &domain.AccountCredential{AccountID: source.ID, ExternalKeyEncrypted: secret}); err != nil {
-		t.Fatal(err)
-	}
-	account, err := store.GetAccount(ctx, "wire-account")
-	if err != nil {
-		t.Fatal(err)
-	}
-	account.Status = domain.AccountPaused
-	if err := store.SaveAccount(ctx, account); err != nil {
+	if err := store.SaveModelSource(context.Background(), source, &domain.AccountCredential{AccountID: source.ID, ExternalKeyEncrypted: secret}); err != nil {
 		t.Fatal(err)
 	}
 	return f
@@ -105,6 +126,12 @@ func newGLMFixture(t *testing.T, change func(*domain.ModelSource)) *glmFixture {
 func (f *glmFixture) send(t *testing.T, body string) (int, string) {
 	t.Helper()
 	return liteHTTPPost(t, f.server.URL+"/backend-api/codex/responses", body, http.Header{})
+}
+
+// sendIn sends one turn of a Codex chat.
+func (f *glmFixture) sendIn(t *testing.T, chat, body string) (int, string) {
+	t.Helper()
+	return liteHTTPPost(t, f.server.URL+"/backend-api/codex/responses", body, http.Header{"Session-Id": {"session-" + chat}, "Thread-Id": {chat}})
 }
 
 func (f *glmFixture) requests() []string {
@@ -160,10 +187,14 @@ func TestRequestASourceCannotServeIsAnsweredWithTheReason(t *testing.T) {
 		change     func(*domain.ModelSource)
 		body, code string
 	}{
-		"effort":                      {nil, codexGLMRequest(codexGLMTools, "xhigh"), "reasoning_effort_unsupported"},
-		"another hosted tool":         {nil, codexGLMRequest(`{"type":"code_interpreter"}`, "max"), "unsupported_capability"},
-		"required cached search":      {nil, forced, "unsupported_capability"},
-		"live search, not configured": {compatible, codexGLMRequest(liveWebSearch, "max"), "unsupported_capability"},
+		"effort":                   {nil, codexGLMRequest(codexGLMTools, "xhigh"), "reasoning_effort_unsupported"},
+		"another hosted tool":      {nil, codexGLMRequest(`{"type":"code_interpreter"}`, "max"), "unsupported_capability"},
+		"required cached search":   {nil, forced, "unsupported_capability"},
+		"required live search":     {compatible, strings.Replace(forced, cachedWebSearch, liveWebSearch, 1), "unsupported_capability"},
+		"search, not configured":   {compatible, codexGLMRequest(`{"type":"web_search"}`, "max"), "unsupported_capability"},
+		"effort without reasoning": {func(s *domain.ModelSource) { s.Models[0].RawMetadataJSON = "" }, codexGLMRequest(codexGLMTools, "high"), "unsupported_capability"},
+		"streaming":                {func(s *domain.ModelSource) { s.Models[0].Streaming = false }, codexGLMRequest(codexGLMTools, "max"), "streaming_unsupported"},
+		"Responses":                {func(s *domain.ModelSource) { compatible(s); s.Responses, s.Embeddings = false, true }, codexGLMRequest(codexGLMTools, "max"), "responses_protocol_unsupported"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			f := newGLMFixture(t, tc.change)
@@ -182,30 +213,111 @@ func TestRequestASourceCannotServeIsAnsweredWithTheReason(t *testing.T) {
 	}
 }
 
-// Other sources keep their own configuration.
-func TestCachedWebSearchFollowsTheSourceConfiguration(t *testing.T) {
+// Codex declares its search in every request: cached by default, live with
+// full access. A source gets it only when it can run it as declared.
+func TestDeclaredWebSearchFollowsTheSource(t *testing.T) {
+	const indexed = `{"type":"web_search","external_web_access":true,"indexed_web_access":true}`
+	compatible := func(s *domain.ModelSource) { s.Kind = domain.ModelSourceOpenAICompatible }
+	configured := func(s *domain.ModelSource) { s.ProviderConfig.AllowedHostedTools = []string{"web_search"} }
+	chat := func(s *domain.ModelSource) { s.Chat, s.Responses = true, false }
 	for name, tc := range map[string]struct {
-		change func(*domain.ModelSource)
-		search bool
+		change       []func(*domain.ModelSource)
+		cached, live bool
 	}{
-		"not configured": {func(s *domain.ModelSource) { s.Kind = domain.ModelSourceOpenAICompatible }, false},
-		"configured": {func(s *domain.ModelSource) {
-			s.Kind = domain.ModelSourceOpenAICompatible
-			s.ProviderConfig.AllowedHostedTools = []string{"web_search"}
-		}, true},
-		"Z.AI ignores the restriction": {func(s *domain.ModelSource) { s.ProviderConfig.AllowedHostedTools = []string{"web_search"} }, false},
-		"Chat Completions":             {func(s *domain.ModelSource) { s.Chat, s.Responses = true, false }, false},
+		"Z.AI":                   {nil, false, true},
+		"Z.AI, configured":       {[]func(*domain.ModelSource){configured}, false, true},
+		"Z.AI Chat":              {[]func(*domain.ModelSource){chat}, false, false},
+		"compatible":             {[]func(*domain.ModelSource){compatible}, false, false},
+		"compatible Chat":        {[]func(*domain.ModelSource){compatible, chat}, false, false},
+		"compatible, configured": {[]func(*domain.ModelSource){compatible, configured}, true, true},
 	} {
-		t.Run(name, func(t *testing.T) {
-			f := newGLMFixture(t, tc.change)
-			status, answer := f.send(t, codexGLMRequest(codexGLMTools+","+cachedWebSearch, "max"))
-			sent := f.requests()
-			if status != http.StatusOK || len(sent) != 1 {
-				t.Fatalf("answer: %d %s, upstream %v", status, answer, sent)
-			}
-			if strings.Contains(sent[0], cachedWebSearch) != tc.search || strings.Contains(sent[0], "web_search") != tc.search || !strings.Contains(sent[0], "lookup") {
-				t.Fatalf("upstream request: %s", sent[0])
-			}
-		})
+		for tool, kept := range map[string]bool{cachedWebSearch: tc.cached, liveWebSearch: tc.live, indexed: tc.live} {
+			t.Run(name+"/"+tool, func(t *testing.T) {
+				f := newGLMFixture(t, func(s *domain.ModelSource) {
+					for _, change := range tc.change {
+						change(s)
+					}
+				})
+				status, answer := f.send(t, codexGLMRequest(codexGLMTools+","+tool, "max"))
+				sent := f.requests()
+				if status != http.StatusOK || len(sent) != 1 {
+					t.Fatalf("answer: %d %s, upstream %v", status, answer, sent)
+				}
+				if strings.Contains(sent[0], tool) != kept || strings.Contains(sent[0], "web_search") != kept || !strings.Contains(sent[0], "lookup") {
+					t.Fatalf("upstream request: %s", sent[0])
+				}
+			})
+		}
 	}
+}
+
+// Codex sends a reasoning object in every request, also without an effort.
+func TestReasoningWithoutEffortNeedsNoReasoningModel(t *testing.T) {
+	for name, chat := range map[string]bool{"Responses": false, "Chat Completions": true} {
+		for _, reasoning := range []string{`{"summary":"auto"}`, `{}`} {
+			t.Run(name+"/"+reasoning, func(t *testing.T) {
+				f := newGLMFixture(t, func(s *domain.ModelSource) {
+					s.Models[0].RawMetadataJSON, s.Chat, s.Responses = "", chat, !chat
+				})
+				status, answer := f.send(t, strings.Replace(codexGLMRequest(codexGLMTools, "max"), `{"effort":"max","summary":"auto"}`, reasoning, 1))
+				sent := f.requests()
+				if status != http.StatusOK || len(sent) != 1 || strings.Contains(sent[0], `"reasoning":`) || !strings.Contains(sent[0], "lookup") {
+					t.Fatalf("answer: %d %s, upstream %v", status, answer, sent)
+				}
+			})
+		}
+	}
+}
+
+// A chat keeps its provider. A model of another one is refused with that
+// reason, not with a missing price or permission.
+func TestChatNamesItsProviderWhenTheModelBelongsToAnother(t *testing.T) {
+	f := newGLMAndSubscriptionFixture(t, nil)
+	glm := codexGLMRequest(codexGLMTools, "high")
+	gpt := strings.Replace(glm, "glm-5.3", "gpt-6-luna", 1)
+	for _, step := range []struct {
+		name, chat, body string
+		answered         bool
+	}{
+		{"GLM starts a chat", "a", glm, true},
+		{"GPT in the GLM chat", "a", gpt, false},
+		{"GLM goes on", "a", glm, true},
+		{"GPT starts a chat", "b", gpt, true},
+		{"GLM in the GPT chat", "b", glm, false},
+		{"GPT goes on", "b", gpt, true},
+	} {
+		before := len(f.requests())
+		status, answer := f.sendIn(t, step.chat, step.body)
+		sent := len(f.requests()) - before
+		if step.answered && (status != http.StatusOK || sent != 1) {
+			t.Fatalf("%s: %d %s", step.name, status, answer)
+		}
+		if !step.answered && (status != http.StatusBadRequest || sent != 0 || !strings.Contains(answer, `"model_not_available"`) || !strings.Contains(answer, "start a new chat")) {
+			t.Fatalf("%s: %d, %d upstream, %s", step.name, status, sent, answer)
+		}
+	}
+}
+
+// Codex compacts a chat remotely when its provider is named OpenAI. A source
+// cannot do that; the answer says what to change.
+func TestCompactionOfASourceChatNamesTheReason(t *testing.T) {
+	trigger := strings.Replace(codexGLMRequest(codexGLMTools+","+cachedWebSearch, "max"), `"text":"look up alpha"}]}`, `"text":"look up alpha"}]},{"type":"compaction_trigger"}`, 1)
+	refused := func(t *testing.T, f *glmFixture, chat string) {
+		t.Helper()
+		before := len(f.requests())
+		status, answer := f.sendIn(t, chat, trigger)
+		if status != http.StatusBadRequest || !strings.Contains(answer, `"compaction_unsupported"`) || !strings.Contains(answer, "remote_compaction") {
+			t.Fatalf("%s: %d %s", chat, status, answer)
+		}
+		if sent := len(f.requests()) - before; sent != 0 {
+			t.Fatalf("%s: %d upstream requests", chat, sent)
+		}
+	}
+	f := newGLMAndSubscriptionFixture(t, nil)
+	if status, answer := f.sendIn(t, "known", codexGLMRequest(codexGLMTools, "max")); status != http.StatusOK {
+		t.Fatalf("turn: %d %s", status, answer)
+	}
+	refused(t, f, "known")
+	refused(t, f, "unknown")
+	refused(t, newGLMFixture(t, nil), "source only")
 }

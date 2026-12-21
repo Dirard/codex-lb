@@ -6,9 +6,10 @@ Four short requests to Z.AI, approved by the owner on 2026-12-21, showed that `h
 
 ## What Changes
 
-- A cached-only `web_search` tool is left out of requests to Z.AI and to sources without hosted web search, instead of failing the request.
-- Live web search is forwarded to Z.AI when Codex allows it.
+- The `web_search` tool that Codex declares is left out for sources without hosted web search, instead of failing the request. Z.AI gets it only when it permits live access.
+- Reasoning settings without an effort no longer fail a model without reasoning.
 - A request that a source cannot serve is answered with 400 and a reason, not 502.
+- Two refusals that GLM users will meet name their real reason: a model of another provider within one chat, and remote compaction of a source's chat. Routing does not change.
 
 ## Capabilities
 

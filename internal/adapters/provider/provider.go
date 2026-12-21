@@ -148,7 +148,7 @@ func (a *Adapter) respondExternal(
 		return application.ResponseResult{}, providerFailure("model_source_model_unavailable", 0, false)
 	}
 	if stream && !model.Streaming {
-		return application.ResponseResult{}, providerFailure("streaming_unsupported", 0, false)
+		return application.ResponseResult{}, providerFailure("streaming_unsupported", http.StatusBadRequest, false)
 	}
 	grok := source.Kind == domain.ModelSourceGrokSubscription
 	// A Grok Responses request is reshaped to what xAI accepts, which
@@ -182,7 +182,7 @@ func (a *Adapter) respondExternal(
 	if source.Responses {
 		protocol = upstream.ProtocolResponses
 	} else if !source.Chat {
-		return application.ResponseResult{}, providerFailure("responses_protocol_unsupported", 0, false)
+		return application.ResponseResult{}, providerFailure("responses_protocol_unsupported", http.StatusBadRequest, false)
 	}
 	transport := upstream.TransportHTTP
 	if stream && target.UseWebSocket && protocol == upstream.ProtocolResponses {
@@ -192,11 +192,15 @@ func (a *Adapter) respondExternal(
 	if err != nil {
 		return application.ResponseResult{}, err
 	}
-	// Z.AI searches the live web whatever external_web_access says.
-	if source.Kind == domain.ModelSourceZAI || !slices.Contains(capabilities.AllowedHostedTools, hostedWebSearch) {
-		if body, err = withoutCachedWebSearch(body); err != nil {
+	// A configured search is the operator's choice; Z.AI searches the live web
+	// whatever external_web_access says.
+	if hosted := slices.Contains(capabilities.AllowedHostedTools, hostedWebSearch); !hosted || source.Kind == domain.ModelSourceZAI {
+		if body, err = withoutDeclaredWebSearch(body, hosted); err != nil {
 			return application.ResponseResult{}, err
 		}
+	}
+	if !capabilities.Reasoning {
+		body = withoutIdleReasoning(body)
 	}
 	ctx, release, err := a.beginSource(ctx, source)
 	if err != nil {

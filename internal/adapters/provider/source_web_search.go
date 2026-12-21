@@ -12,11 +12,12 @@ import (
 // hostedWebSearch is the tool type of a provider's own web search.
 const hostedWebSearch = "web_search"
 
-// withoutCachedWebSearch leaves out web_search tools that forbid live access.
-// Codex declares one in every request by default, so a source without a cached
-// search must not refuse the whole request for it, nor search the live web.
-// A request that insists on the search is refused.
-func withoutCachedWebSearch(body json.RawMessage) (json.RawMessage, error) {
+// withoutDeclaredWebSearch leaves out the web_search tool that Codex declares
+// in every request, cached or, with full access, live. A source that cannot
+// search must not refuse the whole request for it. keepLive is for a source
+// that searches only the live web. A request that insists on the search is
+// refused.
+func withoutDeclaredWebSearch(body json.RawMessage, keepLive bool) (json.RawMessage, error) {
 	if !bytes.Contains(body, []byte(`"external_web_access"`)) {
 		return body, nil
 	}
@@ -31,7 +32,7 @@ func withoutCachedWebSearch(body json.RawMessage) (json.RawMessage, error) {
 			Type string `json:"type"`
 			Live *bool  `json:"external_web_access"`
 		}
-		if json.Unmarshal(raw, &tool) == nil && tool.Type == hostedWebSearch && tool.Live != nil && !*tool.Live {
+		if json.Unmarshal(raw, &tool) == nil && tool.Type == hostedWebSearch && tool.Live != nil && (!keepLive || !*tool.Live) {
 			continue
 		}
 		kept = append(kept, raw)
@@ -47,4 +48,19 @@ func withoutCachedWebSearch(body json.RawMessage) (json.RawMessage, error) {
 	}
 	object["tools"] = encodeRawArray(kept)
 	return wirejson.EncodeObject(object), nil
+}
+
+// withoutIdleReasoning leaves out a reasoning object of a model without
+// reasoning. An effort was refused before; Codex sends the object in every
+// request, also without one.
+func withoutIdleReasoning(body json.RawMessage) json.RawMessage {
+	if !bytes.Contains(body, []byte(`"reasoning"`)) {
+		return body
+	}
+	var object, reasoning map[string]json.RawMessage
+	if json.Unmarshal(body, &object) != nil || json.Unmarshal(object["reasoning"], &reasoning) != nil || reasoning == nil {
+		return body // The request decoder answers for itself.
+	}
+	delete(object, "reasoning")
+	return wirejson.EncodeObject(object)
 }

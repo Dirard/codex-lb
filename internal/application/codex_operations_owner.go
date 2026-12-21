@@ -73,6 +73,9 @@ func (s *CodexOperations) compactAccount(ctx context.Context, options CodexOpera
 			return domain.Account{}, nil, nil, nil, err
 		}
 		account, lease, err = s.selectCompact(ctx, key.ID, &request, settings, domain.Account{}, nil, affinity.preferredAccountID())
+		if err != nil && s.accountAdmissionProxy != nil && s.accountAdmissionProxy.onlySourcesServe(ctx, key.ID, request.Model) {
+			err = compactionUnsupported()
+		}
 	}
 	if err != nil {
 		return domain.Account{}, nil, nil, nil, err

@@ -295,6 +295,10 @@ func providerFailureMessage(code string) string {
 		return "The selected model does not support a tool or feature that this request needs"
 	case "reasoning_effort_unsupported":
 		return "The selected model does not support the requested reasoning effort"
+	case "streaming_unsupported":
+		return "The selected model does not support streaming"
+	case "responses_protocol_unsupported":
+		return "The selected model does not support this API"
 	case "upstream_timeout":
 		return "The upstream provider did not start answering within the time limit"
 	case "upstream_unavailable":
