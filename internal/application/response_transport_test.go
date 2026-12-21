@@ -119,6 +119,18 @@ func TestAudioInStoredContinuationHistoryPrefersWebSocket(t *testing.T) {
 	}
 }
 
+func TestAudioPrefersWebSocketWithoutCatalogTransportHint(t *testing.T) {
+	request, err := parseResponse(json.RawMessage(`{"model":"gpt-6.3-astra","input":[{"type":"message","content":[{"type":"input_audio","audio_url":"data:audio/wav;base64,AA=="}]}]}`), domain.APIKey{}, domain.RuntimeSettings{}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	settings := domain.RuntimeSettings{HTTPTransportPolicy: "smart"}
+	ws, fallback := responseTransport(ResponseOptions{}, request, settings, domain.APIKey{}, domain.Account{Kind: domain.AccountChatGPT}, request.Wire, false)
+	if !ws || fallback {
+		t.Fatalf("audio transport ignored stale catalog hint ws=%v fallback=%v", ws, fallback)
+	}
+}
+
 func TestLargeWebSocketKeepsProviderReferences(t *testing.T) {
 	opt := ResponseOptions{Transport: CapabilityTransportWebSocket, WebSocketMessageBytes: (14 << 20) + 1}
 	for _, input := range []string{

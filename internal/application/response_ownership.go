@@ -28,7 +28,7 @@ func (p *Proxy) resolveOwner(ctx context.Context, options ResponseOptions, reque
 		return resolved, nil, err
 	}
 	owner := resolved.Owner
-	if request.Previous == "" || owner == nil || len(owner.ContextEncrypted) == 0 {
+	if owner == nil || len(owner.ContextEncrypted) == 0 {
 		return resolved, nil, nil
 	}
 	encrypted := owner.ContextEncrypted

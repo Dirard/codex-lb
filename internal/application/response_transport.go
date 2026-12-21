@@ -114,18 +114,21 @@ func responseTransport(options ResponseOptions, request responseRequest, setting
 	case "websocket":
 		return true, false
 	}
-	if account.Kind != domain.AccountChatGPT || !(request.PreferWebsockets || options.NativeTransportHint) {
-		return false, false
-	}
-	// Native Codex traffic historically uses HTTP for ordinary requests. Audio
-	// continuations are the exception because the subscription wire accepts
-	// them on the same WebSocket path as the direct client.
-	if options.NativeCodexClient && !request.RequiresAudio {
+	if account.Kind != domain.AccountChatGPT {
 		return false, false
 	}
 	policy := settings.HTTPTransportPolicy
 	if key.TransportPolicyOverride != nil {
 		policy = *key.TransportPolicyOverride
+	}
+	// Audio continuations need the same subscription WebSocket path as direct
+	// Codex even when a stale model catalog has no websocket preference yet.
+	// Explicit HTTP and pinned policies remain authoritative.
+	if request.RequiresAudio && policy != "always_http" && policy != "pinned" {
+		return true, false
+	}
+	if options.NativeCodexClient || !(request.PreferWebsockets || options.NativeTransportHint) {
+		return false, false
 	}
 	switch policy {
 	case "always_http", "pinned":
