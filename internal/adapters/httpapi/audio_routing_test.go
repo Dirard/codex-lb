@@ -697,6 +697,41 @@ func TestQuotaRefusalAfterAnAudioRefusal(t *testing.T) {
 		f.wantNote(t, 200, got)
 		f.wantCalls(t, "wire-account", "wire-account", "backup-account", "wire-account")
 	})
+	// A web search cannot be replayed elsewhere. That shows only after a third
+	// account was selected, which must not keep its slot.
+	t.Run("third account cannot take the conversation", func(t *testing.T) {
+		const search = `{"type":"web_search_call","id":"ws_1","status":"completed"}`
+		f := setup(t)
+		f.add(t, "third-account")
+		ctx := context.Background()
+		settings, err := f.store.LoadSettings(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		one := 1
+		settings.ProxyAccountStreamLimitOverride = &one
+		if err := f.store.SaveSettings(ctx, settings); err != nil {
+			t.Fatal(err)
+		}
+		status, body := f.post(t, "one", audioRequest(heardMessage, search, answerMessage(1), goOnMessage))
+		f.wantNote(t, status, body)
+		f.wantCalls(t, "wire-account", "backup-account", "wire-account")
+		f = setup(t)
+		f.add(t, "third-account")
+		if err := f.store.SaveSettings(ctx, settings); err != nil {
+			t.Fatal(err)
+		}
+		if status, body := f.post(t, "one", audioRequest(plainMessage, search, answerMessage(1), heardMessage)); status != 400 || !strings.Contains(body, audioRefusalText) {
+			t.Fatalf("new audio: %d %s", status, body)
+		}
+		f.wantCalls(t, "wire-account", "backup-account")
+		if status, body := f.post(t, "two", audioTurn); status != 200 {
+			t.Fatalf("the third account kept its slot: %d %s", status, body)
+		}
+		if calls := f.calls(); calls[len(calls)-1] != "third-account" {
+			t.Fatalf("calls: %v", calls)
+		}
+	})
 	t.Run("compaction", func(t *testing.T) {
 		f := setup(t)
 		status, body := f.compaction(t, "", "", heardMessage)
@@ -813,6 +848,16 @@ func TestCompactionWithNotes(t *testing.T) {
 		status, body := f.compaction(t, "one", previous, goOnMessage)
 		f.wantNote(t, status, body)
 		f.wantCalls(t, "wire-account", "wire-account", "wire-account")
+	})
+	t.Run("known refusers of stored audio are not asked again", func(t *testing.T) {
+		f := ownedAudio(t)
+		for i, want := range []int{4, 5, 6} {
+			status, body := f.compaction(t, "one", previous, goOnMessage)
+			f.wantNote(t, status, body)
+			if got := len(f.calls()); got != want {
+				t.Fatalf("compaction %d: %d calls, want %d", i, got, want)
+			}
+		}
 	})
 	t.Run("bound stored history", func(t *testing.T) {
 		f := ownedAudio(t, `{"type":"compaction","encrypted_content":"opaque"}`)
@@ -950,4 +995,111 @@ func TestBusyAcceptingAccountIsNotAnAudioRefusal(t *testing.T) {
 	if status != 429 || !strings.Contains(body, "account_stream_cap") {
 		t.Fatalf("busy account: %d %s", status, body)
 	}
+}
+
+// A moved chat stores what the new account got: the former owner's encrypted
+// reasoning must not reach it later, its own must stay (R3, R11).
+func TestMovedChatForgetsTheReasoningOfItsFormerAccount(t *testing.T) {
+	next := func(id string, items ...string) string {
+		return `{"model":"gpt-6-luna","stream":true,"previous_response_id":"` + id + `","input":[` + strings.Join(items, ",") + `]}`
+	}
+	send := func(t *testing.T, f *audioFixture, body string) {
+		t.Helper()
+		if status, answer := f.post(t, "one", body); status != 200 {
+			t.Fatalf("%d %s", status, answer)
+		}
+	}
+	check := func(t *testing.T, f *audioFixture, status int, body string) {
+		t.Helper()
+		f.wantNote(t, status, body)
+		if calls := f.calls(); calls[len(calls)-1] != "backup-account" {
+			t.Fatalf("calls: %v", calls)
+		}
+		for i, account := range f.accounts {
+			if account == "backup-account" && strings.Contains(f.inputs[i], "secret-reasoning") {
+				t.Fatalf("call %d has the former account's reasoning: %s", i+1, f.inputs[i])
+			}
+		}
+	}
+	audioMove := func(t *testing.T) *audioFixture {
+		f := ownedAudio(t, secretThought)
+		f.set(func() { delete(f.refuse, "backup-account") })
+		send(t, f, next("resp_1", goOnMessage))
+		return f
+	}
+	refuse := func(f *audioFixture) { f.set(func() { f.refuse["backup-account"] = true }) }
+	t.Run("audio move", func(t *testing.T) {
+		f := audioMove(t)
+		refuse(f)
+		status, body := f.post(t, "one", next("resp_3", goOnMessage))
+		check(t, f, status, body)
+	})
+	t.Run("quota move", func(t *testing.T) {
+		f := ownedAudio(t, secretThought)
+		f.set(func() { f.refuse = map[string]bool{}; f.exhausted["wire-account"] = true })
+		send(t, f, next("resp_1", goOnMessage))
+		refuse(f)
+		status, body := f.post(t, "one", next("resp_3", goOnMessage))
+		check(t, f, status, body)
+	})
+	t.Run("quota move without an owner", func(t *testing.T) {
+		f := newAudioFixture(t)
+		f.set(func() { f.refuse = map[string]bool{}; f.exhausted["wire-account"] = true })
+		send(t, f, audioRequest(secretThought, heardMessage))
+		refuse(f)
+		status, body := f.post(t, "one", next("resp_2", goOnMessage))
+		check(t, f, status, body)
+	})
+	t.Run("compaction", func(t *testing.T) {
+		f := audioMove(t)
+		refuse(f)
+		status, body := f.compaction(t, "one", `"previous_response_id":"resp_3",`, goOnMessage)
+		check(t, f, status, body)
+	})
+	t.Run("own reasoning stays", func(t *testing.T) {
+		f := audioMove(t)
+		send(t, f, next("resp_3", strings.ReplaceAll(secretThought, "secret-reasoning", "own-thought"), goOnMessage))
+		refuse(f)
+		status, body := f.post(t, "one", next("resp_4", goOnMessage))
+		check(t, f, status, body)
+		if !strings.Contains(f.lastInput(), "own-thought") {
+			t.Fatal("the account lost its own reasoning")
+		}
+	})
+}
+
+// Only one account may do security work: the chat stays there without the old
+// audio, and a new recording gets the audio error instead of 503 (R4, R9).
+func TestSecurityWorkTurnContinuesWithoutOldAudio(t *testing.T) {
+	f := newAudioFixture(t)
+	f.set(func() { f.refuse["backup-account"] = true })
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	account, err := f.store.GetAccount(ctx, "wire-account")
+	if err != nil {
+		t.Fatal(err)
+	}
+	account.SecurityWorkAuthorized = true
+	if err := f.store.SaveAccount(ctx, account); err != nil {
+		t.Fatal(err)
+	}
+	client, _, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(f.server.URL, "http")+"/backend-api/codex/responses", &websocket.DialOptions{HTTPHeader: http.Header{
+		"Authorization": {"Bearer synthetic-key"}, "User-Agent": {"codex_cli_rs/0.156.0"}, domain.RequiredCapabilityHeader: {domain.TrustedCyberCapability}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.CloseNow()
+	turn := wsTurn(t, ctx, client)
+	frame := func(body string) string {
+		return strings.Replace(body, `{"model"`, `{"type":"response.create","model"`, 1)
+	}
+	got := turn(frame(audioThenText))
+	if !strings.Contains(got, "response.completed") {
+		t.Fatalf("old audio: %s", got)
+	}
+	f.wantNote(t, 200, got)
+	if got := turn(frame(audioTurn)); !strings.Contains(got, audioRefusalText) {
+		t.Fatalf("new audio: %s", got)
+	}
+	f.wantCalls(t, "wire-account", "wire-account", "wire-account")
 }

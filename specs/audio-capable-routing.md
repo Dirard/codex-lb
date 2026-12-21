@@ -134,7 +134,7 @@ Audio SHALL count as new only in the last user message, and only while no model 
 While every permitted account has a current refusal entry, a turn with only old audio SHALL be sent without it at once, without asking the accounts again. A turn with new audio SHALL ask them.
 
   R11:
-The stored conversation SHALL be the one that was sent, so that later turns and replays of the chat carry the note instead of the audio. A client that still sends its recording SHALL be recognized as the same conversation. A turn bound to a provider-side `conversation` SHALL NOT be stored as a complete conversation, because only the provider holds the earlier turns.
+The stored conversation SHALL be the one that was sent, so that later turns and replays of the chat carry the note instead of the audio, and a moved chat does not keep the encrypted reasoning of its former account. A client that still sends its recording SHALL be recognized as the same conversation. A turn bound to a provider-side `conversation` SHALL NOT be stored as a complete conversation, because only the provider holds the earlier turns.
 
 Tests:
 internal/adapters/httpapi/audio_routing_test.go
@@ -150,6 +150,8 @@ internal/adapters/httpapi/audio_routing_test.go
    requirements: R9
  - description: a recording followed by a Codex skill message is refused, not replaced
    requirements: R9
+ - description: after a move the new account never gets the encrypted reasoning of the former one, and keeps its own
+   requirements: R11
  - description: a provider-side `conversation` is neither rebuilt from its tail nor moved
    requirements: R11
 
@@ -191,4 +193,5 @@ None blocking.
 - 2026-12-21 (review): the first implementation missed the encrypted spill buffer, which rejected the new startup events and would have failed every large turn with 503. Buffer and output now share one definition of a startup event.
 - 2026-12-21 (second review): notes go to the account that refused first, not last. Otherwise the chat changed its owner and lost its encrypted reasoning only because every account had refused.
 - 2026-12-21 (second review): the list of Codex messages behind the prompt is explicit. Skipping every text message would turn old audio into new audio and bring the error back.
+- 2026-12-21 (recheck): the stored history of a moved chat still held the former account's encrypted reasoning. Nothing sent it before, because every replay drops reasoning; a turn with notes keeps it. The fix is in what is stored, not in what is sent.
 - 2026-12-21: `server_is_overloaded` refusals are out of scope. Their failover awaits the owner's decision.

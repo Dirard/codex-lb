@@ -104,6 +104,17 @@ func (s *CodexOperations) CompactWithOptions(ctx context.Context, options CodexO
 		}
 		return true
 	}
+	// carriesAudio also finds audio that only the owner's stored history holds.
+	carriesAudio := func() bool {
+		if jsonContainsType(prepared, "input_audio") {
+			return true
+		}
+		if previous == "" || owner == nil || replayed || audioReplaced {
+			return false
+		}
+		whole, err := s.ownConversation(prepared, owner)
+		return err == nil && jsonContainsType(whole, "input_audio")
+	}
 	for {
 		if err := ctx.Err(); err != nil {
 			return CodexOperationResult{}, err
@@ -112,8 +123,7 @@ func (s *CodexOperations) CompactWithOptions(ctx context.Context, options CodexO
 		audioRefused := false
 		var result CodexOperationResult
 		var callErr error
-		if !alreadyRefused && s.accountAdmissionProxy != nil && s.accountAdmissionProxy.audio.refused(account, modelFromCompact(prepared), time.Now()) &&
-			jsonContainsType(prepared, "input_audio") {
+		if !alreadyRefused && s.accountAdmissionProxy != nil && s.accountAdmissionProxy.audio.refused(account, modelFromCompact(prepared), time.Now()) && carriesAudio() {
 			lease.release() // Its answer is known (R10).
 			lease, audioRefused, callErr = nil, true, AudioRefusal()
 		} else if !alreadyRefused {

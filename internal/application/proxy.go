@@ -590,7 +590,17 @@ func (p *Proxy) Respond(ctx context.Context, options ResponseOptions, body json.
 			if plannedErr == nil && sameAccountReplay == nil && !quota && result.ResponseID != "" && (callErr == nil || output.visible) {
 				history, historyErr = storedHistory.get()
 				if plannedErr = request.loadInput(); plannedErr == nil {
-					plan.Continuation, plan.Aliases, plannedErr = p.continuationPlan(options, request, history, historyErr == nil, owner, account, result, target.TurnState != "", callErr == nil && !result.Failed)
+					stored, earlier := request, history
+					if hydrated {
+						// Store what was sent (R11): a rebuilt body is complete and
+						// lacks the former owner's encrypted reasoning.
+						var sent struct{ Input []json.RawMessage }
+						plannedErr = json.Unmarshal(wire, &sent)
+						stored.Input, earlier = sent.Input, responseContext{}
+					}
+					if plannedErr == nil {
+						plan.Continuation, plan.Aliases, plannedErr = p.continuationPlan(options, stored, earlier, historyErr == nil, owner, account, result, target.TurnState != "", callErr == nil && !result.Failed)
+					}
 				}
 			}
 		}
@@ -693,7 +703,14 @@ func (p *Proxy) Respond(ctx context.Context, options ResponseOptions, body json.
 		}
 		wire, err = replayBody(request, history)
 		if err != nil {
-			return result, replayUnavailable()
+			if firstRefused == nil || audioReplaced {
+				return result, replayUnavailable()
+			}
+			accountLease.release() // The selected account cannot take this conversation.
+			accountLease = nil
+			if err := stay(); err != nil {
+				return result, err
+			}
 		}
 	}
 }

@@ -117,6 +117,8 @@ func noOtherAccount(err error) bool {
 		switch local.Code {
 		case "account_stream_cap", "account_response_create_cap", "api_key_stream_fair_share", "local_capacity_exceeded":
 			return false
+		case "no_security_work_authorized_accounts":
+			return true // Decided by the accounts' flags, not by load.
 		}
 		return local.Status < 500
 	}

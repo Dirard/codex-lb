@@ -109,11 +109,12 @@ func TestOnlyAMissingAccountEndsTheSearch(t *testing.T) {
 		pricing.ErrUnpriced:    true,
 		context.Canceled:       false,
 		errors.New("database"): false,
-		&ProxyError{Code: "account_stream_cap", Status: 429}:             false,
-		&ProxyError{Code: "account_response_create_cap", Status: 429}:    false,
-		&ProxyError{Code: "api_key_stream_fair_share", Status: 429}:      false,
-		&ProxyError{Code: "capability_lineage_unavailable", Status: 503}: false,
-		&ProxyError{Code: "quota_exhausted", Status: 429}:                true,
+		&ProxyError{Code: "account_stream_cap", Status: 429}:                   false,
+		&ProxyError{Code: "account_response_create_cap", Status: 429}:          false,
+		&ProxyError{Code: "api_key_stream_fair_share", Status: 429}:            false,
+		&ProxyError{Code: "capability_lineage_unavailable", Status: 503}:       false,
+		&ProxyError{Code: "no_security_work_authorized_accounts", Status: 503}: true,
+		&ProxyError{Code: "quota_exhausted", Status: 429}:                      true,
 	} {
 		if got := noOtherAccount(err); got != want {
 			t.Fatalf("%v: %v", err, got)
