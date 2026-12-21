@@ -123,6 +123,9 @@ func TestCompactQuotaFailoverOnAuthenticatedRoutes(t *testing.T) {
 				if err := store.MarkContinuationQuotaRefused(ctx, "wire-key", "old-response", "wire-account", reservation.ID); err != nil {
 					t.Fatal(err)
 				}
+				if err := store.RecordAccountOutcome(ctx, "wire-account", reservation.ID, true, false); err != nil {
+					t.Fatal(err)
+				}
 			}
 			adapter := provider.New(store, fixedTokenSource{}, nil, provider.Config{HTTPClient: upstream.Client(), ChatGPTBaseURL: upstream.URL + "/codex"})
 			defer adapter.Close()
@@ -204,7 +207,7 @@ func TestCompactDoesNotRetryNonQuotaUnsafeHistoryOrAccountingFailure(t *testing.
 		{"output then quota", "usage_limit_reached", `[{"role":"user","content":"new"}]`, false, false, false, 1},
 		{"output then zero quota", "usage_limit_reached", `[{"role":"user","content":"new"}]`, false, false, false, 1},
 		{"invalid billing owner quota", "usage_limit_reached", `[{"role":"user","content":"new"}]`, false, true, false, 1},
-		{"encrypted context", "usage_limit_reached", `[{"type":"compaction","encrypted_content":"opaque"},{"role":"user","content":"new"}]`, false, false, false, 1},
+		{"stored item", "usage_limit_reached", `[{"type":"item_reference","id":"opaque"},{"role":"user","content":"new"}]`, false, false, false, 1},
 		{"settlement", "usage_limit_reached", `[{"role":"user","content":"new"}]`, true, false, false, 1},
 		{"outcome persistence", "usage_limit_reached", `[{"role":"user","content":"new"}]`, false, false, false, 1},
 		{"missing prior context", "usage_limit_reached", `[{"role":"user","content":"only new tail"}]`, false, true, false, 1},

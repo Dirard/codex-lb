@@ -67,9 +67,14 @@ func TestHeldResponseAndFileOwnersCannotUseChangedAccount(t *testing.T) {
 			}
 			proxy := application.NewProxy(stale, provider, cipher, application.ProxyConfig{})
 			ctx := context.Background()
-			if _, err := proxy.Respond(ctx, application.ResponseOptions{KeyID: "key-test"},
-				[]byte(`{"model":"gpt-6-sol","previous_response_id":"response-old","input":"continue"}`), nil); !staleOwnerError(err) {
+			continued := []byte(`{"model":"gpt-6-sol","previous_response_id":"response-old","input":"continue"}`)
+			var failure *application.ProxyError
+			if _, err := proxy.Respond(ctx, application.ResponseOptions{KeyID: "key-test"}, continued, nil); !errors.As(err, &failure) || failure.Code != "previous_response_not_found" {
 				t.Fatalf("held response owner used changed account: %v", err)
+			}
+			stale.owner.FilePinned = true
+			if _, err := proxy.Respond(ctx, application.ResponseOptions{KeyID: "key-test"}, continued, nil); !staleOwnerError(err) {
+				t.Fatalf("held bound response used changed account: %v", err)
 			}
 			if _, err := proxy.Respond(ctx, application.ResponseOptions{KeyID: "key-test"},
 				[]byte(`{"model":"gpt-6-sol","input":[{"role":"user","content":[{"type":"input_file","file_id":"file-old"}]}]}`), nil); !staleOwnerError(err) {

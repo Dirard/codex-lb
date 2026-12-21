@@ -38,6 +38,8 @@ type audioFixture struct {
 	message           string
 	textQuota         string
 	proxy             *application.Proxy
+	operations        *application.CodexOperations
+	forgets           bool // named responses are unknown upstream
 	bodies            []string
 	hold              chan struct{}
 	httpStatus        int
@@ -84,6 +86,7 @@ func newAudioFixture(t *testing.T) *audioFixture {
 	operations := application.NewCodexOperations(f.store, f.store, adapter, time.Hour)
 	operations.ConfigureAdmission(proxy)
 	operations.ConfigureAccountSelection(proxy)
+	f.operations = operations
 	mux := http.NewServeMux()
 	httpapi.RegisterCodexOperationRoutes(mux, f.store, operations, nil)
 	f.compact = httptest.NewServer(mux)
@@ -109,6 +112,9 @@ func (f *audioFixture) upstream(w http.ResponseWriter, r *http.Request) {
 		telemetry := []string{`{"type":"codex.rate_limits","account":"` + account + `"}`, `{"type":"codex.response.metadata","account":"` + account + `"}`}
 		if f.exhausted[account] {
 			return []string{`{"type":"error","status":429,"error":{"type":"usage_limit_reached","code":"usage_limit_reached","message":"Synthetic quota refusal"}}`}
+		}
+		if f.forgets && request.Previous != "" {
+			return []string{`{"type":"error","status":400,"error":{"type":"invalid_request_error","code":"previous_response_not_found","param":"previous_response_id","message":"Previous response not found."}}`}
 		}
 		audio := strings.Contains(string(request.Input), "input_audio") || f.heard[request.Previous]
 		if f.refuse[account] && audio {
@@ -335,13 +341,14 @@ func TestOldAudioIsReplacedWhenNoAccountAcceptsIt(t *testing.T) {
 	})
 	t.Run("recording before a compaction item", func(t *testing.T) {
 		f := newAudioFixture(t)
+		f.set(func() { f.refuse["backup-account"] = true })
 		status, body := f.post(t, "one", audioRequest(heardMessage, `{"type":"compaction","encrypted_content":"opaque"}`))
 		f.wantNote(t, status, body)
-		f.wantCalls(t, "wire-account", "wire-account")
+		f.wantCalls(t, "wire-account", "backup-account", "wire-account")
 	})
 	t.Run("provider-bound conversation", func(t *testing.T) {
 		f := newAudioFixture(t)
-		status, body := f.post(t, "one", strings.Replace(audioThenText, `"input":[`, `"input":[{"type":"compaction","encrypted_content":"opaque"},`, 1))
+		status, body := f.post(t, "one", strings.Replace(audioThenText, `"input":[`, `"input":[{"type":"item_reference","id":"opaque"},`, 1))
 		f.wantNote(t, status, body)
 		f.wantCalls(t, "wire-account", "wire-account")
 		if !strings.Contains(f.lastInput(), "opaque") {
@@ -551,7 +558,7 @@ func TestCompactionMovesAfterAnAudioRefusal(t *testing.T) {
 func TestBoundCompactionStaysAndDropsTheAudio(t *testing.T) {
 	f := newAudioFixture(t)
 	status, body := liteHTTPPost(t, f.compact.URL+"/backend-api/codex/responses/compact",
-		`{"model":"gpt-6-luna","input":[{"type":"compaction","encrypted_content":"opaque"},{"role":"user","content":[`+audioPart+`]}]}`, http.Header{})
+		`{"model":"gpt-6-luna","input":[{"type":"item_reference","id":"opaque"},{"role":"user","content":[`+audioPart+`]}]}`, http.Header{})
 	f.wantNote(t, status, body)
 	f.wantCalls(t, "wire-account", "wire-account")
 }
@@ -708,10 +715,10 @@ func TestQuotaRefusalAfterAnAudioRefusal(t *testing.T) {
 		f.wantNote(t, 200, got)
 		f.wantCalls(t, "wire-account", "wire-account", "backup-account", "wire-account")
 	})
-	// A web search cannot be replayed elsewhere. That shows only after a third
-	// account was selected, which must not keep its slot.
+	// A connector call cannot be replayed elsewhere. That shows only after a
+	// third account was selected, which must not keep its slot.
 	t.Run("third account cannot take the conversation", func(t *testing.T) {
-		const search = `{"type":"web_search_call","id":"ws_1","status":"completed"}`
+		const connector = `{"type":"mcp_call","id":"mcp_1","name":"read","arguments":"{}"}`
 		f := setup(t)
 		f.add(t, "third-account")
 		ctx := context.Background()
@@ -724,7 +731,7 @@ func TestQuotaRefusalAfterAnAudioRefusal(t *testing.T) {
 		if err := f.store.SaveSettings(ctx, settings); err != nil {
 			t.Fatal(err)
 		}
-		status, body := f.post(t, "one", audioRequest(heardMessage, search, answerMessage(1), goOnMessage))
+		status, body := f.post(t, "one", audioRequest(heardMessage, connector, answerMessage(1), goOnMessage))
 		f.wantNote(t, status, body)
 		f.wantCalls(t, "wire-account", "backup-account", "wire-account")
 		f = setup(t)
@@ -732,7 +739,7 @@ func TestQuotaRefusalAfterAnAudioRefusal(t *testing.T) {
 		if err := f.store.SaveSettings(ctx, settings); err != nil {
 			t.Fatal(err)
 		}
-		if status, body := f.post(t, "one", audioRequest(plainMessage, search, answerMessage(1), heardMessage)); status != 400 || !strings.Contains(body, audioRefusalText) {
+		if status, body := f.post(t, "one", audioRequest(plainMessage, connector, answerMessage(1), heardMessage)); status != 400 || !strings.Contains(body, audioRefusalText) {
 			t.Fatalf("new audio: %d %s", status, body)
 		}
 		f.wantCalls(t, "wire-account", "backup-account")
@@ -782,7 +789,7 @@ func TestNotesKeepTheOwnerAndItsState(t *testing.T) {
 		})
 	}
 	t.Run("bound state stays on a later quota refusal", func(t *testing.T) {
-		f := ownedAudio(t, `{"type":"compaction","encrypted_content":"opaque"}`)
+		f := ownedAudio(t, `{"type":"item_reference","id":"opaque"}`)
 		f.textQuota = "wire-account"
 		status, body := f.post(t, "one", `{"model":"gpt-6-luna","stream":true,"previous_response_id":"resp_1","input":[`+goOnMessage+`]}`)
 		if status == 200 || slices.Contains(f.calls(), "backup-account") {
@@ -871,7 +878,7 @@ func TestCompactionWithNotes(t *testing.T) {
 		}
 	})
 	t.Run("bound stored history", func(t *testing.T) {
-		f := ownedAudio(t, `{"type":"compaction","encrypted_content":"opaque"}`)
+		f := ownedAudio(t, `{"type":"item_reference","id":"opaque"}`)
 		status, body := f.compaction(t, "one", previous, goOnMessage)
 		f.wantNote(t, status, body)
 		if !strings.Contains(f.lastInput(), "opaque") || slices.Contains(f.calls(), "backup-account") {
@@ -926,7 +933,7 @@ func TestFinishedCompactionTriggerIsNotReplayed(t *testing.T) {
 	turn(`{"type":"response.create","model":"gpt-6-luna","input":[` + plainMessage + `]}`)
 	turn(`{"type":"response.create","model":"gpt-6-luna","previous_response_id":"resp_1","input":[{"type":"compaction_trigger"}]}`)
 	f.set(func() { f.exhausted["wire-account"] = true })
-	if got := turn(`{"type":"response.create","model":"gpt-6-luna","previous_response_id":"resp_2","input":[` + goOnMessage + `]}`); !strings.Contains(got, "quota_failover_requires_context") {
+	if got := turn(`{"type":"response.create","model":"gpt-6-luna","previous_response_id":"resp_2","input":[` + goOnMessage + `]}`); !strings.Contains(got, "previous_response_not_found") {
 		t.Fatalf("answer: %s", got)
 	}
 	f.wantCalls(t, "wire-account", "wire-account", "wire-account")
@@ -1291,7 +1298,7 @@ func TestChatIsNotAskedAgainAboutOmittedAudio(t *testing.T) {
 func TestOmittedAudioDoesNotChangeTheAccount(t *testing.T) {
 	f := newAudioFixture(t)
 	bound := func(items ...string) string {
-		return strings.Replace(audioRequest(append([]string{`{"type":"compaction","encrypted_content":"opaque"}`, heardMessage, goOnMessage}, items...)...), `"stream":true`, `"stream":true,"prompt_cache_key":"one"`, 1)
+		return strings.Replace(audioRequest(append([]string{`{"type":"item_reference","id":"opaque"}`, heardMessage, goOnMessage}, items...)...), `"stream":true`, `"stream":true,"prompt_cache_key":"one"`, 1)
 	}
 	status, body := f.post(t, "one", bound())
 	f.wantNote(t, status, body)
@@ -1367,12 +1374,12 @@ func TestOmittedAudioDoesNotCount(t *testing.T) {
 // A sub-agent may land on an account that refuses what the main chat's account
 // accepted. Going on without the recording concerns only the sub-agent (R12).
 func TestSubAgentDoesNotTakeARecordingFromItsMainChat(t *testing.T) {
-	const compacted = `{"type":"compaction","encrypted_content":"opaque"}`
+	const bound = `{"type":"item_reference","id":"opaque"}`
 	for name, tc := range map[string]struct {
 		history []string
 		steer   func(*testing.T, *audioFixture)
 	}{
-		"compacted chat": {[]string{compacted, heardMessage}, func(t *testing.T, f *audioFixture) {
+		"bound chat": {[]string{bound, heardMessage}, func(t *testing.T, f *audioFixture) {
 			for id, policy := range map[string]string{"wire-account": "normal", "backup-account": "burn_first"} {
 				account, err := f.store.GetAccount(t.Context(), id)
 				if err != nil {

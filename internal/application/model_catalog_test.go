@@ -296,7 +296,12 @@ func TestModelCatalogPolicyDistinguishesTierOriginAndOwners(t *testing.T) {
 	if len(client.Candidates) != 0 || client.EffectiveTier != "priority" {
 		t.Fatalf("unadvertised explicit tier was not rejected: %+v", client)
 	}
-	owner := service.FilterAccounts(ModelCatalogSelection{Model: "gpt-x", Candidates: []domain.Account{{ID: "c", Kind: domain.AccountChatGPT, PlanType: "pro"}}, EstablishedOwnerID: "c"})
+	unread := ModelCatalogSelection{Model: "gpt-x", ServiceTier: "priority", Candidates: []domain.Account{{ID: "c", Kind: domain.AccountChatGPT, PlanType: "pro"}}, EstablishedOwnerID: "c"}
+	if owner := service.FilterAccounts(unread); len(owner.Candidates) != 1 {
+		t.Fatalf("an owner whose catalog was never read was refused: %+v", owner)
+	}
+	service.snapshot.AccountPlans["c"] = "pro"
+	owner := service.FilterAccounts(ModelCatalogSelection{Model: "gpt-x", Candidates: unread.Candidates, EstablishedOwnerID: "c"})
 	if len(owner.Candidates) != 0 {
 		t.Fatalf("catalog mismatch rebalanced an owner: %+v", owner)
 	}

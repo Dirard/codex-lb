@@ -1,6 +1,7 @@
 package application
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
@@ -73,16 +74,28 @@ func (p *Proxy) resolveFileOwner(ctx context.Context, keyID string, input json.R
 	return fileOwner, nil
 }
 
+// switchesQuota reports a chat that turns to a separately metered model, whose
+// quota says nothing about the account that served the chat so far.
+func switchesQuota(from, to string) bool {
+	_, metered := domain.AdditionalQuotaForModel(to)
+	return metered && canonicalModel(from) != canonicalModel(to)
+}
+
 func (p *Proxy) accountCandidates(ctx context.Context, keyID string, request *responseRequest, settings domain.RuntimeSettings, route CapabilityRoute, owner *domain.Continuation, previous domain.Account, excluded map[string]bool) ([]accountCandidate, error) {
 	model := request.Model
 	if owner != nil && !owner.QuotaRefused {
-		if _, mapped := domain.AdditionalQuotaForModel(model); mapped && canonicalModel(owner.Model) != canonicalModel(model) {
-			return nil, ownerUnavailable()
-		}
 		scoped, err := p.store.ScopedAccountForOwner(ctx, keyID, owner.AccountID, time.Now())
-		if err != nil || scoped.Provider != owner.ProviderID || scoped.Generation != owner.AccountGeneration || scoped.RouteRevision != owner.RouteRevision {
+		if err != nil && !errors.Is(err, domain.ErrNoAccounts) {
+			return nil, err
+		}
+		if err != nil || scoped.Provider != owner.ProviderID || !heldBy(*owner, scoped) {
 			p.retireRequiredSocket(route, owner.AccountID, keyID)
 			return nil, ownerUnavailable()
+		}
+		if switchesQuota(owner.Model, model) && !scoped.StickyOnly {
+			if blocked, err := p.quotaBlocked(ctx, scoped, model); err != nil || blocked {
+				return nil, cmp.Or(err, ownerUnavailable())
+			}
 		}
 		if request.CompactionTrigger && scoped.Kind != domain.AccountChatGPT {
 			return nil, compactionUnsupported()
@@ -243,8 +256,8 @@ func (p *Proxy) accountCandidates(ctx context.Context, keyID string, request *re
 		choices = append(choices, entry)
 	}
 	if len(choices) == 0 {
-		// A quota refusal lets a chat change its account, not its provider.
-		if owner != nil && p.onlyAnotherProviderServes(ctx, keyID, previous, model) {
+		// A chat may change its account, not its provider.
+		if previous.ID != "" && p.onlyAnotherProviderServes(ctx, keyID, previous, model) {
 			return nil, chatOfAnotherProvider()
 		}
 		if blockedByData {
@@ -314,8 +327,9 @@ func (p *Proxy) continuationPlan(options ResponseOptions, request responseReques
 	items = append(items, response.Output...)
 	now := time.Now().UTC()
 	// The history is the previous owner's stored items and the input was checked
-	// at parse time; only the new output needs a scan.
-	filePinned := request.FilePinned || previous != nil && previous.FilePinned || accountBoundItems(response.Output)
+	// at parse time; only the new output needs a scan. A complete request carries
+	// its whole history, so an earlier response binds it only through its input.
+	filePinned := request.FilePinned || request.Previous != "" && previous != nil && previous.FilePinned || accountBoundItems(response.Output)
 	owner := domain.Continuation{ResponseID: result.ResponseID, KeyID: options.KeyID, AccountID: account.ID, AccountGeneration: account.Generation, RouteRevision: account.RouteRevision, ProviderID: account.Provider, Model: request.Model, CreatedAt: now, ExpiresAt: now.Add(p.config.ContinuationTTL), FilePinned: filePinned}
 	if valid {
 		plain, err := json.Marshal(responseContext{Items: items})

@@ -76,6 +76,17 @@ func (p *Proxy) WebSocketUploadHint(ctx context.Context, options ResponseOptions
 	return webSocketHistoryThreshold
 }
 
+// requiresCapability reports a conversation that only accounts with a special
+// authorization may serve.
+func (p *Proxy) requiresCapability(ctx context.Context, keyID string, identity conversationIdentity, previous string) (bool, error) {
+	aliases := capabilityAliases(CapabilitySignalRequest{SessionID: identity.SessionID, ThreadID: identity.ThreadID, TurnState: identity.TurnState, PreviousResponseIDs: []string{previous}}, nil, nil)
+	required, err := p.store.IsCapabilityRequired(ctx, domain.TrustedCyberCapability, keyID, aliases)
+	if err != nil {
+		return false, capabilityUnavailable()
+	}
+	return required, nil
+}
+
 // NativeCodexClient recognizes transport intent, never authentication or scope.
 func NativeCodexClient(userAgent, originator string) bool {
 	userAgent = strings.ToLower(strings.TrimSpace(userAgent))

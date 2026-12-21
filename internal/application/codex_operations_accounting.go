@@ -240,14 +240,10 @@ func (s *CodexOperations) rememberCompact(
 		ResponseID: response.ID, KeyID: options.KeyID, AccountID: account.ID, AccountGeneration: account.Generation, RouteRevision: account.RouteRevision, ProviderID: account.Provider,
 		Model: model, CreatedAt: now, ExpiresAt: now.Add(s.ttl), FilePinned: filePinned,
 	}
-	if err := s.store.SaveContinuation(ctx, continuation, domain.ContinuationBounds{
-		MaxRecords: 4096, MaxContextBytes: 128 << 20,
-	}); err != nil {
+	if err := s.store.SaveContinuation(ctx, continuation, defaultContinuationBounds); err != nil {
 		return &ProxyError{Code: "continuation_persistence_failed", Status: 503, Message: "Compaction ownership could not be persisted"}
 	}
-	if err := rememberConversationAliases(ctx, s.store, continuation, options.identity(), forwardTurn, reservationID, domain.ContinuationBounds{
-		MaxRecords: 4096, MaxContextBytes: 128 << 20,
-	}); err != nil {
+	if err := rememberConversationAliases(ctx, s.store, continuation, options.identity(), forwardTurn, reservationID, defaultContinuationBounds); err != nil {
 		return &ProxyError{Code: "continuation_persistence_failed", Status: 503, Message: "Compaction session ownership could not be persisted"}
 	}
 	return nil

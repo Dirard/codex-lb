@@ -1,6 +1,7 @@
 package application
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -46,7 +47,7 @@ func (s *CodexOperations) accountForOwner(ctx context.Context, keyID string, own
 	return domain.Account{}, domain.ErrNoAccounts
 }
 
-func (s *CodexOperations) compactAccount(ctx context.Context, options CodexOperationOptions, key domain.APIKey, owner *domain.Continuation, fileOwner *CodexResourceOwner, body json.RawMessage, modelEnforced bool, settings domain.RuntimeSettings) (domain.Account, json.RawMessage, *accountLease, *requestAffinity, error) {
+func (s *CodexOperations) compactAccount(ctx context.Context, options CodexOperationOptions, key domain.APIKey, owner *domain.Continuation, fileOwner *CodexResourceOwner, former *domain.Continuation, excluded map[string]bool, body json.RawMessage, modelEnforced bool, settings domain.RuntimeSettings) (domain.Account, json.RawMessage, *accountLease, *requestAffinity, error) {
 	request := responseRequest{TierEnforced: key.EnforcedServiceTier != nil, ModelEnforced: modelEnforced, CompactionTrigger: true}
 	_ = json.Unmarshal(body, &request.Object) // prepareCompact already validated these fields.
 	_ = json.Unmarshal(request.Object["model"], &request.Model)
@@ -66,6 +67,11 @@ func (s *CodexOperations) compactAccount(ctx context.Context, options CodexOpera
 		if account.Kind == domain.AccountChatGPT && s.accountAdmissionProxy != nil && s.accountAdmissionProxy.onlySourcesServe(ctx, key.ID, request.Model) {
 			return domain.Account{}, nil, nil, nil, chatOfAnotherProvider()
 		}
+		if owner != nil && switchesQuota(owner.Model, request.Model) && !account.StickyOnly && s.accountAdmissionProxy != nil {
+			if blocked, err := s.accountAdmissionProxy.quotaBlocked(ctx, account, request.Model); err != nil || blocked {
+				return domain.Account{}, nil, nil, nil, cmp.Or(err, ownerUnavailable())
+			}
+		}
 		_, _, err = filterCatalogAccounts(s.Catalog, &request, []domain.Account{account}, account.ID, true)
 	} else {
 		if s.selectCompact == nil {
@@ -75,7 +81,13 @@ func (s *CodexOperations) compactAccount(ctx context.Context, options CodexOpera
 		if err != nil {
 			return domain.Account{}, nil, nil, nil, err
 		}
-		account, lease, err = s.selectCompact(ctx, key.ID, &request, settings, domain.Account{}, nil, affinity.preferredAccountID())
+		var previous domain.Account
+		if former != nil {
+			if previous, err = s.store.GetAccount(ctx, former.AccountID); err != nil {
+				return domain.Account{}, nil, nil, nil, err
+			}
+		}
+		account, lease, err = s.selectCompact(ctx, key.ID, &request, settings, previous, excluded, affinity.preferredAccountID())
 	}
 	if err != nil {
 		return domain.Account{}, nil, nil, nil, err

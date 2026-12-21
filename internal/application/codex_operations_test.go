@@ -315,12 +315,13 @@ func TestCodexOperationsRejectHeldOwnersFromOldIncarnation(t *testing.T) {
 	store.eligible[0] = fresh
 	store.owner = &domain.Continuation{ResponseID: sessionLookupID("session"), KeyID: "key",
 		AccountID: fresh.ID, AccountGeneration: 0, ProviderID: fresh.Provider, ExpiresAt: time.Now().Add(time.Hour)}
+	// The session of the old incarnation has no owner any more and starts anew.
 	if _, err := service.Control(context.Background(), "key", "session", "", CodexControlRequest{
 		Method: "POST", Path: "thread/goal/set",
-	}); err == nil || len(provider.targets) != 0 {
-		t.Fatalf("old session used fresh account: err=%v calls=%d", err, len(provider.targets))
+	}); err != nil || len(provider.targets) != 1 || provider.targets[0].Account.Generation != 1 || provider.targets[0].TurnState != "" {
+		t.Fatalf("session of a replaced account: err=%v targets=%+v", err, provider.targets)
 	}
-	store.owner = nil
+	store.owner, provider.targets, store.events = nil, nil, nil
 	owners.items["file\x00key\x00file-old"] = CodexResourceOwner{AccountID: fresh.ID, AccountGeneration: 0}
 	if _, err := service.FinalizeFile(context.Background(), "key", "file-old"); err == nil || len(provider.targets) != 0 {
 		t.Fatalf("old file used fresh account: err=%v calls=%d", err, len(provider.targets))

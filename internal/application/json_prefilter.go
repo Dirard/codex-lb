@@ -11,9 +11,9 @@ var (
 	unicodeEscape = []byte(`\u`)
 	// accountBoundMarkers: file-handle strings and keys (file_id, file_ids),
 	// container_id, vector_store_id(s), input_audio call IDs, item_reference
-	// and compaction items, and Lite additional_tools bundles.
+	// items and the tools of additional_tools bundles and tool searches.
 	accountBoundMarkers = [][]byte{[]byte(`"file-`), []byte(`"file_`), []byte(`"container_id"`), []byte(`"vector_store_id`),
-		[]byte(`input_audio`), []byte(`item_reference`), []byte(`"compaction"`), []byte(`additional_tools`)}
+		[]byte(`input_audio`), []byte(`item_reference`), []byte(`additional_tools`), []byte(`tool_search_output`)}
 	// fileIDMarkers: the file_id and file_ids keys.
 	fileIDMarkers = [][]byte{[]byte(`"file_id`)}
 	// imageMarkers: input_image, image_url and image_generation items.

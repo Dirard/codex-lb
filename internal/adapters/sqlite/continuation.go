@@ -139,12 +139,13 @@ func saveContinuationTx(ctx context.Context, tx *sql.Tx, c domain.Continuation, 
 		if err := tx.QueryRowContext(ctx, `SELECT records,context_bytes FROM continuation_stats WHERE id=1`).Scan(&count, &bytes); err != nil {
 			return err
 		}
-		if count <= int64(bounds.MaxRecords) && bytes <= bounds.MaxContextBytes {
+		evict := evictOldestRecordSQL
+		if bytes > bounds.MaxContextBytes {
+			evict = evictOldestContextSQL
+		} else if count <= int64(bounds.MaxRecords) {
 			return nil
 		}
-		res, err := tx.ExecContext(ctx, `DELETE FROM continuations WHERE (response_id,key_id) IN (
- SELECT response_id,key_id FROM continuations WHERE NOT (response_id=? AND key_id=?)
- ORDER BY created_at,response_id,key_id LIMIT 1)`, c.ResponseID, c.KeyID)
+		res, err := tx.ExecContext(ctx, evict, c.ResponseID, c.KeyID)
 		if err != nil {
 			return err
 		}
@@ -157,6 +158,19 @@ func saveContinuationTx(ctx context.Context, tx *sql.Tx, c domain.Continuation, 
 		}
 	}
 }
+
+// Histories fill their limit within minutes. The records without one bind a
+// chat to its account for a day, so only histories make room for histories.
+const (
+	evictOldestContextSQL = `DELETE FROM continuations WHERE (response_id,key_id) IN (
+ SELECT response_id,key_id FROM continuations INDEXED BY idx_continuations_context
+ WHERE context_encrypted IS NOT NULL AND NOT (response_id=? AND key_id=?)
+ ORDER BY created_at,response_id,key_id LIMIT 1)`
+	evictOldestRecordSQL = `DELETE FROM continuations WHERE (response_id,key_id) IN (
+ SELECT response_id,key_id FROM continuations INDEXED BY idx_continuations_oldest
+ WHERE NOT (response_id=? AND key_id=?)
+ ORDER BY created_at,response_id,key_id LIMIT 1)`
+)
 
 func (s *Store) MarkContinuationQuotaRefused(ctx context.Context, keyID, responseID, accountID, reservationID string) error {
 	if keyID == "" || responseID == "" || accountID == "" || reservationID == "" {

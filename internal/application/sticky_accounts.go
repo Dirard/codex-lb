@@ -1,8 +1,10 @@
 package application
 
 import (
+	"context"
 	"errors"
 	"net/http"
+	"time"
 
 	"codex-lb/internal/domain"
 )
@@ -11,17 +13,39 @@ import (
 // its conversation ran out of quota: the account limit, not a billing error.
 const UsageLimitCode = "usage_limit_reached"
 
-// stickyOwner realizes "dispatch to the owner even after an earlier quota
-// mark": a conversation whose owner account is sticky-only is sent to that
-// owner again, so a quota mark left by an earlier refusal (or set before the
-// option was enabled) never moves it. Other owners are returned unchanged.
-func stickyOwner(owner *domain.Continuation, ownerAccount domain.Account) *domain.Continuation {
-	if owner == nil || !owner.QuotaRefused || !ownerAccount.StickyOnly || ownerAccount.ID != owner.AccountID {
-		return owner
+// currentOwner drops a quota mark that no longer counts, so that the
+// conversation is dispatched to its owner again. A sticky-only account keeps
+// its conversations whatever an earlier refusal said, and any other account
+// takes them back once it is not blocked for the model any more
+// (specs/chat-account-continuity.md R11). Other owners are returned unchanged.
+func (p *Proxy) currentOwner(ctx context.Context, owner *domain.Continuation, account domain.Account, model string) (*domain.Continuation, error) {
+	if owner == nil || !owner.QuotaRefused || account.ID != owner.AccountID {
+		return owner, nil
+	}
+	if !account.StickyOnly {
+		if blocked, err := p.quotaBlocked(ctx, account, model); err != nil || blocked {
+			return owner, err
+		}
 	}
 	kept := *owner
 	kept.QuotaRefused = false
-	return &kept
+	return &kept, nil
+}
+
+// quotaBlocked judges one account by the evidence that selection uses.
+func (p *Proxy) quotaBlocked(ctx context.Context, account domain.Account, model string) (bool, error) {
+	snapshot, err := p.store.AccountSelectionSnapshot(ctx, []string{account.ID})
+	if err != nil {
+		return false, err
+	}
+	state, now := snapshot[account.ID], time.Now()
+	if definition, metered := domain.AdditionalQuotaForModel(model); metered && account.Kind == domain.AccountChatGPT {
+		applies, eligibility, primary, secondary := additionalQuotaEligibility(account, definition, state.Additional, false, now)
+		if applies {
+			return eligibility != "eligible" || account.Status == domain.AccountQuotaExceeded && !additionalQuotaBlockRecovered(state.RefusalAt, primary, secondary, now), nil
+		}
+	}
+	return account.Status != domain.AccountActive && EffectiveAccountQuotaStatus(account, state.Quotas, state.Credits, state.RefusalAt, now) != domain.AccountActive, nil
 }
 
 // keepsStickyConversation realizes "settle it uncharged without marking the

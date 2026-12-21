@@ -130,12 +130,8 @@ func TestProxyUnpricedModelAndLiveTariff(t *testing.T) {
 			if err := store.SaveAccount(ctx, account); err != nil {
 				t.Fatal(err)
 			}
-			wantStatus, wantCode := 503, "no_available_accounts"
-			if conn != nil {
-				// The same WebSocket retains its established conversation owner.
-				wantStatus, wantCode = 409, "previous_response_owner_unavailable"
-			}
-			if status, body := request(""); status != wantStatus || !strings.Contains(body, wantCode) || calls.Load() != 1 {
+			// The WebSocket conversation is not trapped on the paused account either.
+			if status, body := request(""); status != 503 || !strings.Contains(body, "no_available_accounts") || calls.Load() != 1 {
 				t.Fatalf("account availability error changed: status=%d calls=%d body=%s", status, calls.Load(), body)
 			}
 			checkUsage(20)

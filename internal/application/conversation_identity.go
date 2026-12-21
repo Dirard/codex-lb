@@ -17,8 +17,15 @@ type conversationIdentity struct {
 	SynthesizedTurnState           bool
 }
 
+// defaultContinuationBounds keeps the records that bind chats to accounts for
+// their whole lifetime; stored histories share a limit of their own.
+var defaultContinuationBounds = domain.ContinuationBounds{MaxRecords: 32768, MaxContextBytes: 128 << 20}
+
 type resolvedConversation struct {
-	Owner             *domain.Continuation
+	Owner *domain.Continuation
+	// Former is the owner of a conversation whose account the key can no longer
+	// use. The conversation then has no owner.
+	Former            *domain.Continuation
 	UpstreamTurnState string
 	UnknownTurnState  bool
 }
@@ -64,9 +71,14 @@ func turnStateLookupID(state string) string {
 	return fmt.Sprintf("session:turn:%x", sha256.Sum256([]byte(state)))
 }
 
+type conversationOwners interface {
+	Continuations
+	ScopedAccountForOwner(context.Context, string, string, time.Time) (domain.Account, error)
+}
+
 // resolveConversation compares independent hard aliases before locality/routing.
 // File ownership is checked by the caller once its operation's file pins resolve.
-func resolveConversation(ctx context.Context, store Continuations, keyID, previous string, identity conversationIdentity, now time.Time) (resolvedConversation, error) {
+func resolveConversation(ctx context.Context, store conversationOwners, keyID, previous string, identity conversationIdentity, now time.Time) (resolvedConversation, error) {
 	result := resolvedConversation{}
 	if len(identity.SessionID) > 4096 || len(identity.ThreadID) > 4096 || len(identity.TurnState) > 8192 {
 		return result, &ProxyError{Code: "invalid_request", Status: 400, Message: "Conversation identity is too large"}
@@ -100,7 +112,29 @@ func resolveConversation(ctx context.Context, store Continuations, keyID, previo
 		if err != nil {
 			return result, err
 		}
+		if result.Owner == nil || result.Owner.AccountID != owner.AccountID {
+			gone, err := ownerGone(ctx, store, keyID, owner, now)
+			if err != nil {
+				return result, err
+			}
+			if gone {
+				result.Former = &owner
+				if source.previous && owner.FilePinned {
+					return result, ownerUnavailable()
+				}
+				if source.previous {
+					return result, resendConversation()
+				}
+				if source.turn {
+					result.UpstreamTurnState = ""
+				}
+				continue
+			}
+		}
 		if result.Owner != nil && (result.Owner.AccountID != owner.AccountID || result.Owner.AccountGeneration != owner.AccountGeneration || result.Owner.RouteRevision != owner.RouteRevision || result.Owner.ProviderID != owner.ProviderID) {
+			if source.turn && identity.SynthesizedTurnState {
+				continue // It names a connection of this proxy; the conversation has moved on.
+			}
 			return result, &ProxyError{Code: "conversation_owner_conflict", Status: 409, Message: "Conversation identity sources have different owners"}
 		}
 		if result.Owner == nil {
@@ -110,7 +144,30 @@ func resolveConversation(ctx context.Context, store Continuations, keyID, previo
 			result.UpstreamTurnState = ""
 		}
 	}
+	if result.Owner != nil {
+		result.Former = nil
+	} else if result.Former != nil {
+		result.UpstreamTurnState, result.UnknownTurnState = "", false // It was a state of that account.
+	}
 	return result, nil
+}
+
+// ownerGone reports whether the key can no longer use the account that a record
+// names: it was removed from the key, deactivated or replaced. A record that
+// outlives its account must not trap the chat (specs/chat-account-continuity.md
+// R8, R9). Quota and load are no reasons.
+func ownerGone(ctx context.Context, store conversationOwners, keyID string, owner domain.Continuation, now time.Time) (bool, error) {
+	account, err := store.ScopedAccountForOwner(ctx, keyID, owner.AccountID, now)
+	if errors.Is(err, domain.ErrNoAccounts) {
+		return true, nil
+	}
+	return err == nil && (!heldBy(owner, account) || account.Provider != owner.ProviderID), err
+}
+
+// heldBy reports whether the account is the one that the record names, not a
+// later incarnation or route.
+func heldBy(owner domain.Continuation, account domain.Account) bool {
+	return account.ID == owner.AccountID && account.Generation == owner.AccountGeneration && account.RouteRevision == owner.RouteRevision
 }
 
 func (resolved resolvedConversation) validateFileOwner(accountID string, generation, revision int64) error {

@@ -120,10 +120,10 @@ func NewProxy(store ProxyStore, provider ResponseProvider, cipher SecretCipher, 
 		config.ContinuationTTL = 24 * time.Hour
 	}
 	if config.ContinuationBounds.MaxRecords <= 0 {
-		config.ContinuationBounds.MaxRecords = 4096
+		config.ContinuationBounds.MaxRecords = defaultContinuationBounds.MaxRecords
 	}
 	if config.ContinuationBounds.MaxContextBytes <= 0 {
-		config.ContinuationBounds.MaxContextBytes = 128 << 20
+		config.ContinuationBounds.MaxContextBytes = defaultContinuationBounds.MaxContextBytes
 	}
 	return &Proxy{store: store, provider: provider, cipher: cipher, config: config, streams: make(chan struct{}, config.MaxStreams), admitted: make(chan struct{}, config.MaxStreams+config.MaxQueued), draining: make(chan struct{}), sessions: make(chan struct{}), accountAdmission: newAccountAdmission(), Capabilities: NewCapabilityRouter(store), ResolvePrice: func(_ context.Context, account domain.Account, model string) (pricing.Price, error) {
 		if account.Kind != domain.AccountChatGPT {
@@ -193,6 +193,12 @@ func (p *Proxy) Respond(ctx context.Context, options ResponseOptions, body json.
 	defer release()
 	queueMS := time.Since(started).Milliseconds()
 	resolved, storedHistory, err := p.resolveOwner(ctx, options, request)
+	if resolved.Former != nil {
+		p.retireRequiredSocket(route, resolved.Former.AccountID, key.ID)
+		if route.RequireSecurityWorkAuthorized {
+			return ResponseResult{}, ownerUnavailable() // Only a quota refusal moves such a conversation.
+		}
+	}
 	if err != nil {
 		return ResponseResult{}, err
 	}
@@ -207,7 +213,7 @@ func (p *Proxy) Respond(ctx context.Context, options ResponseOptions, body json.
 	}
 	var history responseContext
 	var historyErr error
-	owner := resolved.Owner
+	owner, former := resolved.Owner, resolved.Former
 	fileOwner, err := p.resolveFileOwner(ctx, key.ID, request.Object["input"])
 	if err != nil {
 		return ResponseResult{}, err
@@ -238,17 +244,27 @@ func (p *Proxy) Respond(ctx context.Context, options ResponseOptions, body json.
 			}
 		}
 	}
+	if former != nil && request.FilePinned && (fileOwnerID == "" || fileOwnerID == former.AccountID) {
+		return ResponseResult{}, ownerUnavailable()
+	}
 	var pinned domain.Account
+	if former != nil {
+		if pinned, err = p.store.GetAccount(ctx, former.AccountID); err != nil {
+			return ResponseResult{}, err
+		}
+	}
 	if owner != nil {
 		pinned, err = p.store.GetAccount(ctx, owner.AccountID)
-		if err != nil || pinned.Generation != owner.AccountGeneration || pinned.RouteRevision != owner.RouteRevision {
+		if err != nil || !heldBy(*owner, pinned) {
 			p.retireRequiredSocket(route, owner.AccountID, key.ID)
 			return ResponseResult{}, ownerUnavailable()
 		}
-		owner = stickyOwner(owner, pinned)
+		if owner, err = p.currentOwner(ctx, owner, pinned, request.Model); err != nil {
+			return ResponseResult{}, err
+		}
 	}
 	if owner != nil && owner.QuotaRefused && (request.FilePinned || request.Previous != "" && owner.FilePinned) {
-		return ResponseResult{}, replayUnavailable()
+		return ResponseResult{}, replayUnavailable(errAccountBound)
 	}
 	var account domain.Account
 	var price pricing.Price
@@ -256,7 +272,7 @@ func (p *Proxy) Respond(ctx context.Context, options ResponseOptions, body json.
 	if owner != nil && owner.QuotaRefused {
 		// The replay below is built before dispatch and needs the history now.
 		if history, err = storedHistory.get(); err != nil {
-			return ResponseResult{}, err
+			return ResponseResult{}, resendConversation() // Only a named response has one.
 		}
 		request.ResponsesLite = request.ResponsesLite || inputUsesResponsesLite(history.Items)
 	}
@@ -280,6 +296,20 @@ func (p *Proxy) Respond(ctx context.Context, options ResponseOptions, body json.
 		}
 	} else {
 		account, price, accountLease, err = p.selectAccountAdmitted(ctx, key.ID, &request, settings, route, owner, pinned, nil, owner != nil && !owner.QuotaRefused, true, affinity.preferredAccountID())
+		if owner != nil && ownerCannotServe(err) && !request.FilePinned && !route.RequireSecurityWorkAuthorized {
+			if request.Previous != "" && !owner.FilePinned {
+				return ResponseResult{}, resendConversation()
+			}
+			if request.Previous == "" {
+				// The account lost the model or never had it. The chat goes on elsewhere.
+				owner, former = nil, owner
+				account, price, accountLease, err = p.selectAccountAdmitted(ctx, key.ID, &request, settings, route, nil, pinned, nil, false, true)
+				if err == nil && heldBy(*former, account) { // For new work an incomplete catalog rules nobody out.
+					accountLease.release()
+					account, price, accountLease, err = p.selectAccountAdmitted(ctx, key.ID, &request, settings, route, nil, pinned, map[string]bool{pinned.ID: true}, false, true)
+				}
+			}
+		}
 	}
 	if err != nil {
 		return ResponseResult{}, err
@@ -293,7 +323,7 @@ func (p *Proxy) Respond(ctx context.Context, options ResponseOptions, body json.
 	}
 	if options.Transport == CapabilityTransportWebSocket && request.Previous != "" && owner != nil &&
 		!owner.QuotaRefused && p.stateless.contains(*owner) {
-		return ResponseResult{}, &ProxyError{Code: "previous_response_not_found", Status: 409, Message: "Resend the full conversation without previous_response_id"}
+		return ResponseResult{}, resendConversation()
 	}
 	request.PreserveReasoning = account.Kind == domain.AccountExternal
 	wire := request.Wire
@@ -304,13 +334,27 @@ func (p *Proxy) Respond(ctx context.Context, options ResponseOptions, body json.
 		if err := request.loadInput(); err != nil {
 			return ResponseResult{}, err
 		}
-		wire, err = replayBody(request, history)
-		if err != nil || request.Previous != "" && (len(owner.ContextEncrypted) == 0 || owner.FilePinned) {
-			return ResponseResult{}, replayUnavailable()
+		if request.Previous != "" && len(owner.ContextEncrypted) == 0 {
+			return ResponseResult{}, resendConversation() // It is not bound: checked above.
+		}
+		if wire, err = replayBody(request, history); err != nil {
+			return ResponseResult{}, request.replayRefusal(err)
+		}
+	}
+	// rebuilt is the conversation for an account that does not hold it.
+	rebuilt := func() (json.RawMessage, error) {
+		if former != nil {
+			return newBody(request) // There is no owner to return to.
+		}
+		return replayBody(request, history)
+	}
+	if former != nil {
+		if wire, err = rebuilt(); err != nil {
+			return ResponseResult{}, err
 		}
 	}
 	excluded := map[string]bool{}
-	hydrated := owner != nil && owner.QuotaRefused
+	hydrated := former != nil || owner != nil && owner.QuotaRefused
 	audioReplaced := false
 	// firstRefused is the attempt that first met an audio refusal. Its account
 	// gets the notes with its own body when no account takes the audio (R9).
@@ -404,7 +448,7 @@ func (p *Proxy) Respond(ctx context.Context, options ResponseOptions, body json.
 		// Built after selection, which may change the service tier.
 		moved := request.Wire
 		if owner != nil || hydrated {
-			moved, err = replayBody(request, history)
+			moved, err = rebuilt()
 		} else if !request.WireClean {
 			moved, err = json.Marshal(request.Object)
 		}
@@ -609,7 +653,12 @@ func (p *Proxy) Respond(ctx context.Context, options ResponseOptions, body json.
 				if plannedErr = request.loadInput(); plannedErr == nil {
 					replayRequest.Input = request.Input
 					if _, plannedErr = p.catalogAccounts(&replayRequest, []domain.Account{account}, account.ID); plannedErr == nil {
-						if replay, err := replayBody(replayRequest, history); err == nil {
+						// Only a complete history is replayed, with the account's own reasoning.
+						replay, err := replayBody(replayRequest, history)
+						if err == nil && account.Kind == domain.AccountChatGPT {
+							replay, err = ownBody(replayRequest, history)
+						}
+						if err == nil {
 							sameAccountReplay, replayWire = &replayRequest, replay
 						}
 					}
@@ -702,14 +751,15 @@ func (p *Proxy) Respond(ctx context.Context, options ResponseOptions, body json.
 		if keepsStickyConversation(owner, account) {
 			return result, finishOutput(output, stickyQuotaError(callErr))
 		}
-		if request.FilePinned || owner != nil && request.Previous != "" && (owner.FilePinned || len(owner.ContextEncrypted) == 0) {
+		if history, historyErr = storedHistory.get(); historyErr != nil || request.FilePinned ||
+			owner != nil && request.Previous != "" && (owner.FilePinned || len(owner.ContextEncrypted) == 0) {
 			if err := finishOutput(output, callErr); callErr == nil && err != nil {
 				return result, err
 			}
-			return result, replayUnavailable()
-		}
-		if history, historyErr = storedHistory.get(); historyErr != nil {
-			return result, replayUnavailable() // Unreadable history cannot be replayed elsewhere.
+			if request.FilePinned || owner != nil && owner.FilePinned {
+				return result, replayUnavailable(errAccountBound)
+			}
+			return result, resendConversation() // The complete conversation can move.
 		}
 		hydrated = true
 		request.ResponsesLite = request.ResponsesLite || inputUsesResponsesLite(history.Items)
@@ -729,10 +779,10 @@ func (p *Proxy) Respond(ctx context.Context, options ResponseOptions, body json.
 		if err := request.loadInput(); err != nil {
 			return result, err
 		}
-		wire, err = replayBody(request, history)
+		wire, err = rebuilt()
 		if err != nil {
 			if firstRefused == nil || audioReplaced {
-				return result, replayUnavailable()
+				return result, request.replayRefusal(err)
 			}
 			accountLease.release() // The selected account cannot take this conversation.
 			accountLease = nil
@@ -1027,6 +1077,24 @@ func quotaFailure(result ResponseResult, err error) bool {
 func ownerUnavailable() error {
 	return &ProxyError{Code: "previous_response_owner_unavailable", Status: 409, Message: "The previous response owner is no longer allowed for this key"}
 }
-func replayUnavailable() error {
-	return &ProxyError{Code: "quota_failover_requires_context", Status: 409, Message: "Quota was refused but this request cannot safely be replayed on another account"}
+
+// ownerCannotServe recognizes ownerUnavailable: the account is gone, or its plan
+// does not serve the model or tier.
+func ownerCannotServe(err error) bool {
+	var failure *ProxyError
+	return errors.As(err, &failure) && failure.Code == "previous_response_owner_unavailable"
+}
+
+// replayUnavailable names what keeps the conversation on its account.
+func replayUnavailable(reason error) error {
+	return &ProxyError{Code: "quota_failover_requires_context", Status: 409, Message: "Quota was refused but this request cannot safely be replayed on another account: " + reason.Error()}
+}
+
+// replayRefusal reports that the conversation could not be rebuilt for another
+// account. A client that named previous_response_id can still send all of it.
+func (request responseRequest) replayRefusal(reason error) error {
+	if request.Previous != "" {
+		return resendConversation()
+	}
+	return replayUnavailable(reason)
 }
