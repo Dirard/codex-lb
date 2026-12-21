@@ -9,6 +9,7 @@ import (
 	"math"
 	"net/http"
 	"net/http/httptrace"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -147,7 +148,7 @@ func (a *Adapter) respondExternal(
 		return application.ResponseResult{}, providerFailure("model_source_model_unavailable", 0, false)
 	}
 	if stream && !model.Streaming {
-		return application.ResponseResult{}, providerFailure("streaming_unsupported", 0, false)
+		return application.ResponseResult{}, providerFailure("streaming_unsupported", http.StatusBadRequest, false)
 	}
 	grok := source.Kind == domain.ModelSourceGrokSubscription
 	// A Grok Responses request is reshaped to what xAI accepts, which
@@ -181,7 +182,7 @@ func (a *Adapter) respondExternal(
 	if source.Responses {
 		protocol = upstream.ProtocolResponses
 	} else if !source.Chat {
-		return application.ResponseResult{}, providerFailure("responses_protocol_unsupported", 0, false)
+		return application.ResponseResult{}, providerFailure("responses_protocol_unsupported", http.StatusBadRequest, false)
 	}
 	transport := upstream.TransportHTTP
 	if stream && target.UseWebSocket && protocol == upstream.ProtocolResponses {
@@ -190,6 +191,16 @@ func (a *Adapter) respondExternal(
 	capabilities, err := sourceCapabilities(source, model, protocol, transport)
 	if err != nil {
 		return application.ResponseResult{}, err
+	}
+	// A configured search is the operator's choice; Z.AI searches the live web
+	// whatever external_web_access says.
+	if hosted := slices.Contains(capabilities.AllowedHostedTools, hostedWebSearch); !hosted || source.Kind == domain.ModelSourceZAI {
+		if body, err = withoutDeclaredWebSearch(body, hosted); err != nil {
+			return application.ResponseResult{}, err
+		}
+	}
+	if !capabilities.Reasoning {
+		body = withoutIdleReasoning(body)
 	}
 	ctx, release, err := a.beginSource(ctx, source)
 	if err != nil {
@@ -457,7 +468,7 @@ func validateReasoningEffort(body json.RawMessage, model domain.ModelSourceModel
 		return providerFailure("invalid_model_metadata", 0, false)
 	}
 	if !metadata.SupportsReasoning {
-		return providerFailure(upstream.ErrorCodeUnsupportedCapability, 0, false)
+		return providerFailure(upstream.ErrorCodeUnsupportedCapability, http.StatusBadRequest, false)
 	}
 	supported := metadata.reasoningEfforts()
 	if len(supported) == 0 {
@@ -468,7 +479,7 @@ func validateReasoningEffort(body json.RawMessage, model domain.ModelSourceModel
 			return nil
 		}
 	}
-	return providerFailure("reasoning_effort_unsupported", 0, false)
+	return providerFailure("reasoning_effort_unsupported", http.StatusBadRequest, false)
 }
 
 func applicationUsage(usage upstream.Usage) (domain.UsageAmount, bool) {
@@ -495,7 +506,11 @@ func wrapUpstreamFailure(err error) error {
 	dispatched := upstreamErr.Status != 0 || upstreamErr.Code != upstream.ErrorCodeInvalidRequest &&
 		upstreamErr.Code != upstream.ErrorCodeInvalidConfiguration &&
 		upstreamErr.Code != upstream.ErrorCodeUnsupportedCapability && upstreamErr.Code != upstream.ErrorCodeContinuationNotFound
-	failure := providerFailure(upstreamErr.Code, upstreamErr.Status, dispatched)
+	status := upstreamErr.Status
+	if !dispatched && upstreamErr.Code == upstream.ErrorCodeUnsupportedCapability {
+		status = http.StatusBadRequest // Final: a repeat cannot succeed.
+	}
+	failure := providerFailure(upstreamErr.Code, status, dispatched)
 	failure.WebSocketHTTPFallback = upstreamErr.WebSocketHTTPFallback
 	failure.RejectedBeforeExecution = upstreamErr.RejectedBeforeExecution
 	failure.LimitHeaders = upstreamErr.LimitHeaders

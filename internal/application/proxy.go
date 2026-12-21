@@ -270,7 +270,7 @@ func (p *Proxy) Respond(ctx context.Context, options ResponseOptions, body json.
 	}
 	defer func() { accountLease.release() }()
 	if request.CompactionTrigger && account.Kind != domain.AccountChatGPT {
-		return ResponseResult{}, ownerUnavailable()
+		return ResponseResult{}, compactionUnsupported()
 	}
 	if err := request.resolveReasoningEffort(account.Kind); err != nil {
 		return ResponseResult{}, err

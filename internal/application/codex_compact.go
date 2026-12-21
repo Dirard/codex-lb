@@ -61,7 +61,7 @@ func (s *CodexOperations) CompactWithOptions(ctx context.Context, options CodexO
 	}
 	defer func() { lease.release() }()
 	if account.Kind != domain.AccountChatGPT {
-		return CodexOperationResult{}, ownerUnavailable()
+		return CodexOperationResult{}, compactionUnsupported()
 	}
 	owner = stickyOwner(owner, account)
 	excluded := map[string]bool{}

@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"net/http"
 	"slices"
 
 	"codex-lb/internal/adapters/upstream"
@@ -118,7 +119,7 @@ func adaptGrokTools(raw json.RawMessage, names grokToolNames) (json.RawMessage, 
 					return nil, providerFailure("invalid_response_request", 0, false)
 				}
 				if kind != "function" {
-					return nil, providerFailure(upstream.ErrorCodeUnsupportedCapability, 0, false)
+					return nil, providerFailure(upstream.ErrorCodeUnsupportedCapability, http.StatusBadRequest, false)
 				}
 				flat := grokFlatName(head.Name, name)
 				if err := declare(flat); err != nil {
