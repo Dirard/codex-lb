@@ -143,12 +143,19 @@ func newAudioItem(items []json.RawMessage) int {
 			if !codexContextMessage(raw) {
 				return -1
 			}
-		case item.Role == "assistant", item.Type == "reasoning", strings.HasSuffix(item.Type, "_call"),
-			item.Type == "compaction", item.Type == "compaction_summary", item.Type == "context_compaction":
+		case modelOutput(item.Type, item.Role):
 			return -1
 		}
 	}
 	return -1
+}
+
+func modelOutput(kind, role string) bool {
+	switch kind {
+	case "reasoning", "compaction", "compaction_summary", "context_compaction":
+		return true
+	}
+	return role == "assistant" || strings.HasSuffix(kind, "_call")
 }
 
 // codexContextTags open the user-role messages that Codex itself can record

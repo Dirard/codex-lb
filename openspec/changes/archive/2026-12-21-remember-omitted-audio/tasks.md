@@ -6,4 +6,4 @@
 ## 2. Verification
 
 - [x] 2.1 Route tests: after the hour, without an owner record, in a compaction, with a new and with a repeated recording.
-- [ ] 2.2 Gates, strict OpenSpec validation and release notes.
+- [x] 2.2 Gates, strict OpenSpec validation and release notes.

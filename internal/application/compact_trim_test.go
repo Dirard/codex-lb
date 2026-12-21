@@ -22,7 +22,7 @@ func compactTestItem(fields map[string]any) json.RawMessage {
 func TestCompactScalarInputCannotBypassHistoryBudget(t *testing.T) {
 	for _, size := range []int{20, compactTokenBudget * 4} {
 		body := compactTestItem(map[string]any{"model": "gpt-6-sol", "input": strings.Repeat("x", size), "max_output_tokens": "ignored-by-compact"})
-		prepared, _, err := prepareCompact(context.Background(), body, domain.APIKey{}, domain.RuntimeSettings{}, false)
+		prepared, _, err := prepareCompact(context.Background(), body, domain.APIKey{}, domain.RuntimeSettings{}, false, nil)
 		if size == 20 {
 			var object map[string]json.RawMessage
 			var input []json.RawMessage

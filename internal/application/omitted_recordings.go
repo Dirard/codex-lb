@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 )
@@ -49,6 +50,16 @@ func (o *omittedRecordings) known(chat recordingChat, now time.Time) bool {
 	return entry != nil && entry.until.After(now)
 }
 
+// touch keeps a used memory. It does not add recordings: another request of the
+// chat may have got one accepted in the meantime.
+func (o *omittedRecordings) touch(chat recordingChat, now time.Time) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if entry := o.chats[chat]; entry != nil {
+		entry.until = now.Add(omittedRecordingTTL)
+	}
+}
+
 func (o *omittedRecordings) has(chat recordingChat, sum recordingSum) bool {
 	o.mu.Lock()
 	defer o.mu.Unlock()
@@ -58,7 +69,7 @@ func (o *omittedRecordings) has(chat recordingChat, sum recordingSum) bool {
 
 // remember is the step "the chat went on without these recordings".
 func (o *omittedRecordings) remember(chat recordingChat, sums []recordingSum, now time.Time) {
-	if len(sums) == 0 {
+	if len(sums) == 0 || chat.session == "" { // Without a session every chat of the key would share it.
 		return
 	}
 	o.mu.Lock()
@@ -116,65 +127,99 @@ func (o *omittedRecordings) forget(chat recordingChat, items []json.RawMessage, 
 }
 
 // apply puts the notes back into a request that still carries recordings its
-// chat went on without. Audio in the current message counts as new.
-func (o *omittedRecordings) apply(chat recordingChat, request *responseRequest, now time.Time) error {
+// chat went on without, and reports whether it did.
+func (o *omittedRecordings) apply(chat recordingChat, request *responseRequest, now time.Time) (bool, error) {
 	if !request.RequiresAudio || !o.known(chat, now) {
-		return nil
+		return false, nil
 	}
 	if err := request.loadInput(); err != nil {
-		return err
+		return false, err
 	}
 	items, omitted, err := o.replace(chat, request.Input, request.CompactionTrigger)
 	if err != nil || len(omitted) == 0 {
-		return nil // Unreadable audio is for the provider to judge.
+		return false, nil // Unreadable audio is for the provider to judge.
 	}
-	request.Input, request.WireClean, request.Omitted = items, false, omitted
+	o.touch(chat, now)
+	request.Input, request.WireClean = items, false
 	request.Object["input"], err = json.Marshal(items)
 	request.RequiresAudio = containsAudioInput(items)
-	return err
+	return true, err
 }
 
 // applyCompaction does the same for a compaction, where no audio is new.
-func (o *omittedRecordings) applyCompaction(chat recordingChat, body json.RawMessage, now time.Time) (json.RawMessage, []recordingSum) {
+func (o *omittedRecordings) applyCompaction(chat recordingChat, body json.RawMessage, now time.Time) json.RawMessage {
 	if !o.known(chat, now) || !jsonContainsType(body, "input_audio") {
-		return body, nil
+		return body
 	}
 	var object map[string]json.RawMessage
 	if json.Unmarshal(body, &object) != nil {
-		return body, nil
+		return body
 	}
 	items, err := responseInput(object["input"])
 	if err != nil {
-		return body, nil
+		return body
 	}
 	items, omitted, err := o.replace(chat, items, true)
 	if err != nil || len(omitted) == 0 {
-		return body, nil
+		return body
 	}
+	o.touch(chat, now)
 	object["input"], _ = json.Marshal(items)
 	encoded, err := json.Marshal(object)
 	if err != nil {
-		return body, nil
+		return body
 	}
-	return encoded, omitted
+	return encoded
 }
 
-func (o *omittedRecordings) replace(chat recordingChat, items []json.RawMessage, allOld bool) ([]json.RawMessage, []recordingSum, error) {
-	current := -1
-	if !allOld {
-		current = newAudioItem(items)
+// noteInline is applied before a compaction is trimmed, so that recordings
+// that are not sent take no room. Uploaded ones wait for their file owner.
+func (o *omittedRecordings) noteInline(chat recordingChat, items []json.RawMessage, now time.Time) []json.RawMessage {
+	if !o.known(chat, now) {
+		return items
 	}
+	items = slices.Clone(items)
+	for i, item := range items {
+		if len(collectFileIDs(item)) != 0 {
+			continue
+		}
+		if noted, omitted, err := o.replace(chat, items[i:i+1], true); err == nil && len(omitted) != 0 {
+			items[i] = noted[0]
+		}
+	}
+	return items
+}
+
+// replace notes the known recordings, except those the model has not been
+// offered yet: in the current message and in tool results without an answer.
+func (o *omittedRecordings) replace(chat recordingChat, items []json.RawMessage, allOld bool) ([]json.RawMessage, []recordingSum, error) {
 	known := func(sum recordingSum) bool { return o.has(chat, sum) }
-	if current < 0 {
+	if allOld {
 		return noteAudio(items, known)
 	}
-	before, omitted, err := noteAudio(items[:current], known)
-	if err != nil {
-		return nil, nil, err
+	current, unanswered := newAudioItem(items), unansweredFrom(items)
+	result, omitted := slices.Clone(items), []recordingSum(nil)
+	for i, item := range items {
+		if i == current || i >= unanswered && strings.HasSuffix(compactItemType(item), "_call_output") {
+			continue
+		}
+		noted, sums, err := noteAudio(items[i:i+1], known)
+		if err != nil {
+			return nil, nil, err
+		}
+		result[i], omitted = noted[0], append(omitted, sums...)
 	}
-	after, more, err := noteAudio(items[current+1:], known)
-	if err != nil {
-		return nil, nil, err
+	return result, omitted, nil
+}
+
+// unansweredFrom is the index behind the last model output.
+func unansweredFrom(items []json.RawMessage) int {
+	for i, raw := range slices.Backward(items) {
+		var item struct{ Type, Role string }
+		_ = json.Unmarshal(raw, &item)
+		if modelOutput(item.Type, item.Role) {
+			return i + 1
+		}
 	}
-	return slices.Concat(before, items[current:current+1], after), append(omitted, more...), nil
+	return 0
 }

@@ -201,11 +201,15 @@ func TestOmittedRecordingsAreBoundedAndExpire(t *testing.T) {
 	var memory omittedRecordings
 	notes := func(chat recordingChat, now time.Time) bool {
 		request := responseRequest{Object: map[string]json.RawMessage{}, Input: items, RequiresAudio: true, CompactionTrigger: true}
-		if err := memory.apply(chat, &request, now); err != nil {
+		noted, err := memory.apply(chat, &request, now)
+		if err != nil {
 			t.Fatal(err)
 		}
-		if request.RequiresAudio == (len(request.Omitted) == 1) {
-			t.Fatalf("audio %v with %d notes", request.RequiresAudio, len(request.Omitted))
+		if len(request.Omitted) != 0 {
+			t.Fatal("an applied note would be remembered again, also when the chat got the recording accepted meanwhile")
+		}
+		if request.RequiresAudio == noted {
+			t.Fatalf("audio %v noted %v", request.RequiresAudio, noted)
 		}
 		return !request.RequiresAudio
 	}
@@ -217,8 +221,11 @@ func TestOmittedRecordingsAreBoundedAndExpire(t *testing.T) {
 		t.Fatal("the memory is not limited to its chat")
 	}
 	later := now.Add(omittedRecordingTTL - time.Hour)
-	memory.remember(chat, sums, later) // Each use starts the time again.
-	if !notes(chat, now.Add(omittedRecordingTTL+time.Hour)) || notes(chat, later.Add(omittedRecordingTTL+time.Second)) {
+	if !notes(chat, later) || !notes(chat, later.Add(omittedRecordingTTL-time.Hour)) { // Each use starts the time again.
+		t.Fatal("a used chat was forgotten")
+	}
+	memory.remember(chat, sums, later)
+	if notes(chat, later.Add(omittedRecordingTTL+time.Second)) {
 		t.Fatal("wrong lifetime")
 	}
 	memory.forget(chat, items, later)

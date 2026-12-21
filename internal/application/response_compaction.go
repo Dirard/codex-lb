@@ -115,7 +115,7 @@ func compactOutputItem(raw json.RawMessage) json.RawMessage {
 }
 
 // prepareCompact validates and selects retained input before resolving owners.
-func prepareCompact(ctx context.Context, body json.RawMessage, key domain.APIKey, settings domain.RuntimeSettings, codexTrigger bool) (json.RawMessage, string, error) {
+func prepareCompact(ctx context.Context, body json.RawMessage, key domain.APIKey, settings domain.RuntimeSettings, codexTrigger bool, note func(model string, input []json.RawMessage) []json.RawMessage) (json.RawMessage, string, error) {
 	var object map[string]json.RawMessage
 	if err := json.Unmarshal(body, &object); err != nil || object == nil {
 		return nil, "", &ProxyError{Code: "invalid_request", Status: 400, Message: "Invalid compact request"}
@@ -136,6 +136,9 @@ func prepareCompact(ctx context.Context, body json.RawMessage, key domain.APIKey
 		return nil, "", err
 	}
 	input := request.Input
+	if note != nil {
+		input = note(request.Model, input)
+	}
 	if len(input) > 0 {
 		var terminal struct {
 			Type string `json:"type"`

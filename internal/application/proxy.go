@@ -226,12 +226,16 @@ func (p *Proxy) Respond(ctx context.Context, options ResponseOptions, body json.
 	// After the affinity lookup, whose key may depend on the original input, and
 	// before the choice of an account, which old recordings must not affect.
 	recordings := options.identity().recordings(key.ID, request.Model)
-	if err := p.omitted.apply(recordings, &request, time.Now()); err != nil {
+	noted, err := p.omitted.apply(recordings, &request, time.Now())
+	if err != nil {
 		return ResponseResult{}, err
 	}
-	if len(request.Omitted) != 0 && owner != nil {
-		if stored, loadErr := storedHistory.get(); loadErr == nil {
-			request.includeHistoryAudio(stored)
+	if noted {
+		options.WebSocketMessageBytes = 0 // The client's frame is not what is sent.
+		if owner != nil {
+			if stored, loadErr := storedHistory.get(); loadErr == nil {
+				request.includeHistoryAudio(stored)
+			}
 		}
 	}
 	var pinned domain.Account
@@ -356,6 +360,7 @@ func (p *Proxy) Respond(ctx context.Context, options ResponseOptions, body json.
 			return first.refusal
 		}
 		request, wire, audioReplaced = text, text.Wire, true
+		options.WebSocketMessageBytes = 0
 		hydrated = hydrated || continuation
 		storedHistory, history, historyErr = nil, responseContext{}, nil
 		for _, id := range audioRefusers {
@@ -565,9 +570,14 @@ func (p *Proxy) Respond(ctx context.Context, options ResponseOptions, body json.
 		audioRefused := audioInputRefused(callErr)
 		if audioRefused {
 			p.audio.remember(account, request.Model, time.Now())
-		} else if callErr == nil && !result.Failed {
-			p.omitted.remember(recordings, request.Omitted, time.Now())
-			if request.RequiresAudio {
+		} else {
+			succeeded := callErr == nil && !result.Failed
+			if succeeded {
+				p.omitted.remember(recordings, request.Omitted, time.Now())
+			}
+			// Audio is refused before any output, so output proves acceptance even
+			// when the answer then fails or is interrupted.
+			if request.RequiresAudio && (succeeded || result.OutputObserved) {
 				p.audio.forget(account, request.Model)
 				if err := request.loadInput(); err == nil {
 					p.omitted.forget(recordings, request.Input, time.Now()) // Also its earlier copies.

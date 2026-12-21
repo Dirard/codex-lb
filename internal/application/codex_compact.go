@@ -23,7 +23,12 @@ func (s *CodexOperations) CompactWithOptions(ctx context.Context, options CodexO
 	if err != nil {
 		return CodexOperationResult{}, err
 	}
-	prepared, previous, err := prepareCompact(ctx, body, key, settings, options.CodexResponsesTrigger)
+	prepared, previous, err := prepareCompact(ctx, body, key, settings, options.CodexResponsesTrigger, func(model string, input []json.RawMessage) []json.RawMessage {
+		if s.accountAdmissionProxy == nil {
+			return input
+		}
+		return s.accountAdmissionProxy.omitted.noteInline(options.identity().recordings(key.ID, model), input, time.Now())
+	})
 	if err != nil {
 		return CodexOperationResult{}, err
 	}
@@ -58,7 +63,7 @@ func (s *CodexOperations) CompactWithOptions(ctx context.Context, options CodexO
 	recordings := options.identity().recordings(key.ID, modelFromCompact(prepared))
 	var omitted []recordingSum
 	if s.accountAdmissionProxy != nil {
-		prepared, omitted = s.accountAdmissionProxy.omitted.applyCompaction(recordings, prepared, time.Now())
+		prepared = s.accountAdmissionProxy.omitted.applyCompaction(recordings, prepared, time.Now())
 	}
 	modelEnforced := key.EnforcedModel != nil && (!options.CodexResponsesTrigger || key.ApplyToCodexModel)
 	account, prepared, lease, affinity, err := s.compactAccount(ctx, options, key, owner, fileOwner, prepared, modelEnforced, settings)
