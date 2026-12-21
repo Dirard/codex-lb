@@ -73,10 +73,17 @@ func (p *Proxy) resolveFileOwner(ctx context.Context, keyID string, input json.R
 	return fileOwner, nil
 }
 
+// switchesQuota reports a chat that turns to a separately metered model, whose
+// quota says nothing about the account that served the chat so far.
+func switchesQuota(from, to string) bool {
+	_, metered := domain.AdditionalQuotaForModel(to)
+	return metered && canonicalModel(from) != canonicalModel(to)
+}
+
 func (p *Proxy) accountCandidates(ctx context.Context, keyID string, request *responseRequest, settings domain.RuntimeSettings, route CapabilityRoute, owner *domain.Continuation, previous domain.Account, excluded map[string]bool) ([]accountCandidate, error) {
 	model := request.Model
 	if owner != nil && !owner.QuotaRefused {
-		if _, mapped := domain.AdditionalQuotaForModel(model); mapped && canonicalModel(owner.Model) != canonicalModel(model) {
+		if switchesQuota(owner.Model, model) {
 			return nil, ownerUnavailable()
 		}
 		scoped, err := p.store.ScopedAccountForOwner(ctx, keyID, owner.AccountID, time.Now())

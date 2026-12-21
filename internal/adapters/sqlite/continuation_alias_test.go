@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"fmt"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -116,6 +117,77 @@ func TestContinuationBoundsUseIncrementalCounters(t *testing.T) {
 		t.Fatal(err)
 	}
 	assertContinuationStats(t, store)
+}
+
+// Histories fill their limit within minutes; the records that bind chats to
+// their accounts must survive that (specs/chat-account-continuity.md R6, R7).
+func TestHistoriesDoNotEvictTheRecordsOfAccounts(t *testing.T) {
+	ctx := context.Background()
+	store, plan := finalizeFixture(t)
+	f := plan("chat")
+	f.Continuation.ContextEncrypted = largeCiphertext(4 << 10)
+	f.Aliases[0].ContextEncrypted, f.Aliases[0].ContextResponseID = nil, f.Continuation.ResponseID
+	if result, err := store.FinalizeResponse(ctx, f); err != nil || result.ContinuationErr != nil {
+		t.Fatalf("finalize: %+v %v", result, err)
+	}
+	bounds := domain.ContinuationBounds{MaxRecords: 6, MaxContextBytes: int64(2 * len(f.Continuation.ContextEncrypted))}
+	now := time.Now().UTC()
+	save := func(id string, after time.Duration, history []byte) {
+		t.Helper()
+		if err := store.SaveContinuation(ctx, domain.Continuation{ResponseID: id, KeyID: "key", AccountID: "acct", ProviderID: "openai", Model: "gpt-test",
+			CreatedAt: now.Add(after), ExpiresAt: now.Add(time.Hour), ContextEncrypted: history}, bounds); err != nil {
+			t.Fatal(err)
+		}
+		if records, bytes := assertContinuationStats(t, store); records > int64(bounds.MaxRecords) || bytes > bounds.MaxContextBytes {
+			t.Fatalf("bounds exceeded: %d records, %d bytes", records, bytes)
+		}
+	}
+	for i := range 8 {
+		save(fmt.Sprintf("resp-other-%d", i), time.Duration(i+1)*time.Second, f.Continuation.ContextEncrypted)
+	}
+	if owner, err := store.GetContinuation(ctx, "key", f.Aliases[0].ResponseID, time.Now()); err != nil || owner.AccountID != f.Continuation.AccountID || len(owner.ContextEncrypted) != 0 {
+		t.Fatalf("the chat lost its account: %+v %v", owner, err)
+	}
+	if _, err := store.GetContinuation(ctx, "key", f.Continuation.ResponseID, time.Now()); err == nil {
+		t.Fatal("the oldest history survived")
+	}
+	// Records without a history are bounded by their number.
+	for i := range 8 {
+		save(fmt.Sprintf("resp-small-%d", i), time.Duration(i+10)*time.Second, nil)
+	}
+	if _, err := store.GetContinuation(ctx, "key", f.Aliases[0].ResponseID, time.Now()); err == nil {
+		t.Fatal("the oldest record survived the record limit")
+	}
+	if _, err := store.GetContinuation(ctx, "key", "resp-small-7", time.Now()); err != nil {
+		t.Fatalf("the newest record was evicted: %v", err)
+	}
+}
+
+// Every settled turn may evict, so the search must not read all records.
+func TestContinuationEvictionUsesItsIndexes(t *testing.T) {
+	store, _ := testStore(t)
+	for index, query := range map[string]string{"idx_continuations_context": evictOldestContextSQL, "idx_continuations_oldest": evictOldestRecordSQL} {
+		rows, err := store.db.Query("EXPLAIN QUERY PLAN "+query, "resp", "key")
+		if err != nil {
+			t.Fatal(err)
+		}
+		plan := ""
+		for rows.Next() {
+			var id, parent, unused int
+			var detail string
+			if err := rows.Scan(&id, &parent, &unused, &detail); err != nil {
+				t.Fatal(err)
+			}
+			plan += detail + "\n"
+		}
+		if err := rows.Err(); err != nil {
+			t.Fatal(err)
+		}
+		rows.Close()
+		if !strings.Contains(plan, "INDEX "+index) || strings.Contains(plan, "TEMP B-TREE FOR ORDER") {
+			t.Fatalf("eviction plan:\n%s", plan)
+		}
+	}
 }
 
 // Schema 33 alias rows keep their own context and the counters start exact.

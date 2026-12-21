@@ -66,7 +66,17 @@ func (s *CodexOperations) CompactWithOptions(ctx context.Context, options CodexO
 		prepared = s.accountAdmissionProxy.omitted.applyCompaction(recordings, prepared, time.Now())
 	}
 	modelEnforced := key.EnforcedModel != nil && (!options.CodexResponsesTrigger || key.ApplyToCodexModel)
-	account, prepared, lease, affinity, err := s.compactAccount(ctx, options, key, owner, fileOwner, prepared, modelEnforced, settings)
+	var former domain.Account
+	if resolved.Former != nil {
+		// The new account gets nothing that belonged to the former one.
+		if prepared, err = s.compactReplay(ctx, prepared, body, nil); err != nil {
+			return CodexOperationResult{}, ownerUnavailable()
+		}
+		if former, err = s.store.GetAccount(ctx, resolved.Former.AccountID); err != nil {
+			return CodexOperationResult{}, err
+		}
+	}
+	account, prepared, lease, affinity, err := s.compactAccount(ctx, options, key, owner, fileOwner, former, prepared, modelEnforced, settings)
 	if err != nil {
 		return CodexOperationResult{}, err
 	}
@@ -74,7 +84,7 @@ func (s *CodexOperations) CompactWithOptions(ctx context.Context, options CodexO
 	if account.Kind != domain.AccountChatGPT {
 		return CodexOperationResult{}, compactionUnsupported()
 	}
-	owner = stickyOwner(owner, account)
+	owner = currentOwner(owner, account)
 	excluded := map[string]bool{}
 	replayed := false
 	var replay json.RawMessage

@@ -120,10 +120,10 @@ func NewProxy(store ProxyStore, provider ResponseProvider, cipher SecretCipher, 
 		config.ContinuationTTL = 24 * time.Hour
 	}
 	if config.ContinuationBounds.MaxRecords <= 0 {
-		config.ContinuationBounds.MaxRecords = 4096
+		config.ContinuationBounds.MaxRecords = defaultContinuationBounds.MaxRecords
 	}
 	if config.ContinuationBounds.MaxContextBytes <= 0 {
-		config.ContinuationBounds.MaxContextBytes = 128 << 20
+		config.ContinuationBounds.MaxContextBytes = defaultContinuationBounds.MaxContextBytes
 	}
 	return &Proxy{store: store, provider: provider, cipher: cipher, config: config, streams: make(chan struct{}, config.MaxStreams), admitted: make(chan struct{}, config.MaxStreams+config.MaxQueued), draining: make(chan struct{}), sessions: make(chan struct{}), accountAdmission: newAccountAdmission(), Capabilities: NewCapabilityRouter(store), ResolvePrice: func(_ context.Context, account domain.Account, model string) (pricing.Price, error) {
 		if account.Kind != domain.AccountChatGPT {
@@ -193,6 +193,9 @@ func (p *Proxy) Respond(ctx context.Context, options ResponseOptions, body json.
 	defer release()
 	queueMS := time.Since(started).Milliseconds()
 	resolved, storedHistory, err := p.resolveOwner(ctx, options, request)
+	if resolved.Former != nil {
+		p.retireRequiredSocket(route, resolved.Former.AccountID, key.ID)
+	}
 	if err != nil {
 		return ResponseResult{}, err
 	}
@@ -207,7 +210,10 @@ func (p *Proxy) Respond(ctx context.Context, options ResponseOptions, body json.
 	}
 	var history responseContext
 	var historyErr error
-	owner := resolved.Owner
+	owner, former := resolved.Owner, resolved.Former
+	if owner != nil && request.Previous == "" && switchesQuota(owner.Model, request.Model) {
+		owner, former = nil, owner // The quota of the new model decides anew.
+	}
 	fileOwner, err := p.resolveFileOwner(ctx, key.ID, request.Object["input"])
 	if err != nil {
 		return ResponseResult{}, err
@@ -239,13 +245,21 @@ func (p *Proxy) Respond(ctx context.Context, options ResponseOptions, body json.
 		}
 	}
 	var pinned domain.Account
+	if former != nil {
+		if request.FilePinned {
+			return ResponseResult{}, ownerUnavailable()
+		}
+		if pinned, err = p.store.GetAccount(ctx, former.AccountID); err != nil {
+			return ResponseResult{}, err
+		}
+	}
 	if owner != nil {
 		pinned, err = p.store.GetAccount(ctx, owner.AccountID)
 		if err != nil || pinned.Generation != owner.AccountGeneration || pinned.RouteRevision != owner.RouteRevision {
 			p.retireRequiredSocket(route, owner.AccountID, key.ID)
 			return ResponseResult{}, ownerUnavailable()
 		}
-		owner = stickyOwner(owner, pinned)
+		owner = currentOwner(owner, pinned)
 	}
 	if owner != nil && owner.QuotaRefused && (request.FilePinned || request.Previous != "" && owner.FilePinned) {
 		return ResponseResult{}, replayUnavailable(errAccountBound)
@@ -311,8 +325,14 @@ func (p *Proxy) Respond(ctx context.Context, options ResponseOptions, body json.
 			return ResponseResult{}, request.replayRefusal(err)
 		}
 	}
+	if former != nil {
+		// The new account gets nothing that belonged to the former one.
+		if wire, err = replayBody(request, responseContext{}); err != nil {
+			return ResponseResult{}, ownerUnavailable()
+		}
+	}
 	excluded := map[string]bool{}
-	hydrated := owner != nil && owner.QuotaRefused
+	hydrated := former != nil || owner != nil && owner.QuotaRefused
 	audioReplaced := false
 	// firstRefused is the attempt that first met an audio refusal. Its account
 	// gets the notes with its own body when no account takes the audio (R9).

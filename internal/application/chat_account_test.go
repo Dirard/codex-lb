@@ -1,0 +1,146 @@
+package application_test
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"strings"
+	"testing"
+	"time"
+
+	"codex-lb/internal/adapters/sqlite"
+	"codex-lb/internal/application"
+	"codex-lb/internal/domain"
+	"codex-lb/internal/domain/pricing"
+)
+
+const chatTurn = `{"model":"gpt-6-sol","input":[{"role":"user","content":"hello"},{"type":"reasoning","encrypted_content":"former-thought"},{"role":"assistant","content":"hi"},{"role":"user","content":"go on"}]}`
+
+// scopeFailure answers the owner check with an error of the database.
+type scopeFailure struct {
+	*sqlite.Store
+	err error
+}
+
+func (s *scopeFailure) ScopedAccountForOwner(ctx context.Context, keyID, accountID string, now time.Time) (domain.Account, error) {
+	if s.err != nil {
+		return domain.Account{}, s.err
+	}
+	return s.Store.ScopedAccountForOwner(ctx, keyID, accountID, now)
+}
+
+// The new account gets neither the turn state nor the reasoning of the former
+// one, and a failed check says nothing about the account
+// (specs/chat-account-continuity.md R8).
+func TestChatOfAGoneAccountTakesNoStateAlong(t *testing.T) {
+	_, database, stub, vault := proxyFixtureParts(t)
+	store := &scopeFailure{Store: database}
+	proxy := application.NewProxy(store, stub, vault, application.ProxyConfig{})
+	var turnStates []string
+	stub.respond = func(_ context.Context, target application.ResponseTarget, _ json.RawMessage, emit func(application.ResponseEvent) error) (application.ResponseResult, error) {
+		turnStates = append(turnStates, target.TurnState)
+		return complete("resp_"+target.Account.ID, emit)
+	}
+	ctx := context.Background()
+	chat := application.ResponseOptions{KeyID: "key-test", SessionID: "session", ThreadID: "thread"}
+	if _, err := proxy.Respond(ctx, chat, json.RawMessage(chatTurn), nil); err != nil || stub.accounts[0] != "account-a" {
+		t.Fatalf("first turn: %v %v", err, stub.accounts)
+	}
+	chat.TurnState = "state-of-account-a"
+	if _, err := proxy.Respond(ctx, application.ResponseOptions{KeyID: "key-test", TurnState: "unknown"}, json.RawMessage(chatTurn), nil); err == nil {
+		t.Fatal("an unknown turn state without a chat was accepted")
+	}
+	store.err = errors.New("synthetic database failure")
+	if _, err := proxy.Respond(ctx, chat, json.RawMessage(chatTurn), nil); !errors.Is(err, store.err) || len(stub.accounts) != 1 {
+		t.Fatalf("a failed check released the chat: %v %v", err, stub.accounts)
+	}
+	store.err = nil
+	account, err := database.GetAccount(ctx, "account-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	account.Status = domain.AccountDeactivated
+	if err := database.SaveAccount(ctx, account); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := proxy.Respond(ctx, chat, json.RawMessage(chatTurn), nil); err != nil {
+		t.Fatal(err)
+	}
+	if stub.accounts[1] != "account-b" || turnStates[1] != "" || strings.Contains(string(stub.bodies[1]), "former-thought") || !strings.Contains(string(stub.bodies[1]), "go on") {
+		t.Fatalf("moved chat: %v, turn state %q, body %s", stub.accounts, turnStates[1], stub.bodies[1])
+	}
+}
+
+// A chat never changes its provider, also when its account is gone.
+func TestChatOfAGoneAccountKeepsItsProvider(t *testing.T) {
+	proxy, store, stub := proxyFixture(t)
+	proxy.ResolvePrice = func(context.Context, domain.Account, string) (pricing.Price, error) {
+		return pricing.Price{Standard: pricing.Rates{Input: 1_000_000, Output: 1_000_000}}, nil
+	}
+	ctx := context.Background()
+	chat := application.ResponseOptions{KeyID: "key-test", SessionID: "session", ThreadID: "thread"}
+	if _, err := proxy.Respond(ctx, chat, json.RawMessage(chatTurn), nil); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	source := domain.ModelSource{ID: "source-c", Name: "Synthetic", Kind: domain.ModelSourceOpenAICompatible, BaseURL: "http://127.0.0.1:1/v1",
+		Enabled: true, Responses: true, Models: []domain.ModelSourceModel{{Model: "gpt-6-sol", Enabled: true, Streaming: true}}, CreatedAt: now, UpdatedAt: now}
+	if err := store.SaveModelSource(ctx, source, nil); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"account-a", "account-b"} {
+		account, err := store.GetAccount(ctx, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		account.Status = domain.AccountPaused
+		if err := store.SaveAccount(ctx, account); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := proxy.Respond(ctx, chat, json.RawMessage(chatTurn), nil); !errors.Is(err, domain.ErrNoAccounts) || len(stub.accounts) != 1 {
+		t.Fatalf("the chat changed its provider: %v %v", err, stub.accounts)
+	}
+	chat.ThreadID = "new-thread"
+	if _, err := proxy.Respond(ctx, chat, json.RawMessage(chatTurn), nil); err != nil || stub.accounts[len(stub.accounts)-1] != "source-c" {
+		t.Fatalf("a new chat: %v %v", err, stub.accounts)
+	}
+}
+
+// Codex-Spark has a quota of its own, which decides where the chat goes on (R10).
+func TestChatSwitchesToASeparatelyMeteredModel(t *testing.T) {
+	proxy, store, stub := proxyFixture(t)
+	proxy.ResolvePrice = func(context.Context, domain.Account, string) (pricing.Price, error) {
+		return pricing.Price{Standard: pricing.Rates{Input: 1_000_000, Output: 1_000_000}}, nil
+	}
+	ctx := context.Background()
+	chat := application.ResponseOptions{KeyID: "key-test", SessionID: "session", ThreadID: "thread"}
+	if _, err := proxy.Respond(ctx, chat, json.RawMessage(chatTurn), nil); err != nil || stub.accounts[0] != "account-a" {
+		t.Fatalf("first turn: %v %v", err, stub.accounts)
+	}
+	now := time.Now().UTC()
+	reset := now.Add(time.Hour)
+	for id, used := range map[string]float64{"account-a": 100, "account-b": 0} {
+		account, err := store.GetAccount(ctx, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		account.PlanType = "pro"
+		if err := store.SaveAccount(ctx, account); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.SaveAccountUsageSnapshot(ctx, domain.AccountUsageSnapshot{AccountID: id, ObservedAt: now, AdditionalReported: true,
+			AdditionalQuotas: []domain.AccountAdditionalQuota{{AccountID: id, QuotaKey: "codex_spark", Window: "primary", UsedPercent: used, ResetAt: &reset, ObservedAt: now}}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	spark := json.RawMessage(strings.Replace(chatTurn, "gpt-6-sol", "gpt-5.3-codex-spark", 1))
+	for range 2 {
+		if _, err := proxy.Respond(ctx, chat, spark, nil); err != nil {
+			t.Fatalf("switch to the metered model: %v %v", err, stub.accounts)
+		}
+	}
+	if stub.accounts[1] != "account-b" || stub.accounts[2] != "account-b" {
+		t.Fatalf("accounts: %v", stub.accounts)
+	}
+}

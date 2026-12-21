@@ -73,7 +73,7 @@ func TestSchemaFloorRequiresImageAwareReaders(t *testing.T) {
 			t.Fatalf("migration %d should be additive", version)
 		}
 	}
-	if SchemaVersion() != 57 || additiveMigrations[57] || SchemaFloor() != 57 {
+	if SchemaVersion() != 58 || additiveMigrations[57] || !additiveMigrations[58] || SchemaFloor() != 57 {
 		t.Fatalf("schema %d floor %d", SchemaVersion(), SchemaFloor())
 	}
 	store, path := testStore(t)

@@ -46,7 +46,7 @@ func (s *CodexOperations) accountForOwner(ctx context.Context, keyID string, own
 	return domain.Account{}, domain.ErrNoAccounts
 }
 
-func (s *CodexOperations) compactAccount(ctx context.Context, options CodexOperationOptions, key domain.APIKey, owner *domain.Continuation, fileOwner *CodexResourceOwner, body json.RawMessage, modelEnforced bool, settings domain.RuntimeSettings) (domain.Account, json.RawMessage, *accountLease, *requestAffinity, error) {
+func (s *CodexOperations) compactAccount(ctx context.Context, options CodexOperationOptions, key domain.APIKey, owner *domain.Continuation, fileOwner *CodexResourceOwner, former domain.Account, body json.RawMessage, modelEnforced bool, settings domain.RuntimeSettings) (domain.Account, json.RawMessage, *accountLease, *requestAffinity, error) {
 	request := responseRequest{TierEnforced: key.EnforcedServiceTier != nil, ModelEnforced: modelEnforced, CompactionTrigger: true}
 	_ = json.Unmarshal(body, &request.Object) // prepareCompact already validated these fields.
 	_ = json.Unmarshal(request.Object["model"], &request.Model)
@@ -75,7 +75,7 @@ func (s *CodexOperations) compactAccount(ctx context.Context, options CodexOpera
 		if err != nil {
 			return domain.Account{}, nil, nil, nil, err
 		}
-		account, lease, err = s.selectCompact(ctx, key.ID, &request, settings, domain.Account{}, nil, affinity.preferredAccountID())
+		account, lease, err = s.selectCompact(ctx, key.ID, &request, settings, former, nil, affinity.preferredAccountID())
 	}
 	if err != nil {
 		return domain.Account{}, nil, nil, nil, err

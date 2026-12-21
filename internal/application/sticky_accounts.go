@@ -11,12 +11,13 @@ import (
 // its conversation ran out of quota: the account limit, not a billing error.
 const UsageLimitCode = "usage_limit_reached"
 
-// stickyOwner realizes "dispatch to the owner even after an earlier quota
-// mark": a conversation whose owner account is sticky-only is sent to that
-// owner again, so a quota mark left by an earlier refusal (or set before the
-// option was enabled) never moves it. Other owners are returned unchanged.
-func stickyOwner(owner *domain.Continuation, ownerAccount domain.Account) *domain.Continuation {
-	if owner == nil || !owner.QuotaRefused || !ownerAccount.StickyOnly || ownerAccount.ID != owner.AccountID {
+// currentOwner drops a quota mark that no longer counts, so that the
+// conversation is dispatched to its owner again. A sticky-only account keeps
+// its conversations whatever an earlier refusal said, and any other account
+// takes them back once it is active again. Other owners are returned unchanged.
+func currentOwner(owner *domain.Continuation, account domain.Account) *domain.Continuation {
+	if owner == nil || !owner.QuotaRefused || account.ID != owner.AccountID ||
+		!account.StickyOnly && account.Status != domain.AccountActive {
 		return owner
 	}
 	kept := *owner

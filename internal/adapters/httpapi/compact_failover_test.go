@@ -123,6 +123,9 @@ func TestCompactQuotaFailoverOnAuthenticatedRoutes(t *testing.T) {
 				if err := store.MarkContinuationQuotaRefused(ctx, "wire-key", "old-response", "wire-account", reservation.ID); err != nil {
 					t.Fatal(err)
 				}
+				if err := store.RecordAccountOutcome(ctx, "wire-account", reservation.ID, true, false); err != nil {
+					t.Fatal(err)
+				}
 			}
 			adapter := provider.New(store, fixedTokenSource{}, nil, provider.Config{HTTPClient: upstream.Client(), ChatGPTBaseURL: upstream.URL + "/codex"})
 			defer adapter.Close()
