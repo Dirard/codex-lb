@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -135,7 +136,7 @@ func TestTelemetryBeyondThePreludeLimitIsDelivered(t *testing.T) {
 	if len(got) != 0 || output.visible {
 		t.Fatalf("telemetry became visible: %v", got)
 	}
-	if err := output.send(ResponseEvent{Type: "response.created"}); err != nil || len(got) != MaxResponsePreludeEvents+1 || !output.visible {
+	if err := output.send(ResponseEvent{Type: "codex.rate_limits"}); err != nil || len(got) != MaxResponsePreludeEvents+1 || !output.visible {
 		t.Fatalf("overflow: %v %v", err, got)
 	}
 	plain := newResponseOutput(func(ResponseEvent) error { return nil }, nil)
@@ -145,6 +146,29 @@ func TestTelemetryBeyondThePreludeLimitIsDelivered(t *testing.T) {
 	}
 	if err == nil {
 		t.Fatal("the lifecycle limit is gone")
+	}
+}
+
+// Codex can steer a turn only when it knows the response ID, so a response
+// that started after telemetry is delivered before its first output (R5).
+func TestStartedResponseIsDeliveredWithTelemetry(t *testing.T) {
+	for _, kinds := range [][]string{
+		{"codex.rate_limits", "codex.response.metadata", "response.created"},
+		{"response.created", "response.in_progress", "codex.rate_limits"},
+	} {
+		var got []string
+		output := newResponseOutput(func(event ResponseEvent) error { got = append(got, event.Type); return nil }, nil)
+		for i, kind := range kinds {
+			if err := output.send(ResponseEvent{Type: kind}); err != nil {
+				t.Fatal(err)
+			}
+			if last := i == len(kinds)-1; output.visible != last {
+				t.Fatalf("after %s: visible %v", kind, output.visible)
+			}
+		}
+		if !slices.Equal(got, kinds) {
+			t.Fatalf("delivered %v, want %v", got, kinds)
+		}
 	}
 }
 

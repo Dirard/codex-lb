@@ -75,7 +75,7 @@ Every request SHALL be sent with its audio to an account at most once.
 When the turn can neither move nor continue without its audio (R9), the client SHALL receive status 400, code `invalid_value`, `param: input` and the exact message. When only the stored history is missing for a WebSocket request with `previous_response_id`, the client SHALL receive 409 `previous_response_not_found`, so that Codex resends the whole conversation. A local capacity or storage error during the search for another account SHALL reach the client as it is, because an accepting account may only be busy.
 
   R5:
-`codex.rate_limits` and `codex.response.metadata` that arrive before any other output SHALL be buffered with the response prelude. They SHALL reach the client in order with the first later event, and SHALL be discarded with an attempt that is sent elsewhere. When telemetry exceeds the prelude limit, the buffered events SHALL be delivered at once instead of failing the turn.
+`codex.rate_limits` and `codex.response.metadata` that arrive before any other output SHALL be buffered with the response prelude. They SHALL reach the client in order with the first later event, and SHALL be discarded with an attempt that is sent elsewhere. Once both telemetry and `response.created` have arrived, the buffered events SHALL be delivered at once, because Codex can steer a turn only when it knows the response ID. When telemetry exceeds the prelude limit, the buffered events SHALL be delivered at once instead of failing the turn.
 
   R6:
 Compaction SHALL follow R2 to R4 for its own request. A compaction with an owner SHALL be rebuilt under the existing compaction replay rules, which SHALL accept inline `input_audio` (a `data:audio/` URL) and still reject uploaded files. All audio of a compaction counts as old audio (R9).
@@ -176,7 +176,7 @@ internal/adapters/httpapi/audio_routing_test.go
 3. [x] Classification, prelude and settlement (R1, R2, R5).
 4. [x] Move, selection and replacement for Responses (R3, R4, R7, R9 to R11).
 5. [x] Compaction (R6, R9).
-6. [ ] Review, gates, release notes `go-v1.25.0`, archive the OpenSpec change, merge and publish. The owner updates the server.
+6. [x] Review, gates, release notes `go-v1.25.0`, archive the OpenSpec change, merge and publish. The owner updates the server.
 
 ## Open questions
 
@@ -194,4 +194,5 @@ None blocking.
 - 2026-12-21 (second review): notes go to the account that refused first, not last. Otherwise the chat changed its owner and lost its encrypted reasoning only because every account had refused.
 - 2026-12-21 (second review): the list of Codex messages behind the prompt is explicit. Skipping every text message would turn old audio into new audio and bring the error back.
 - 2026-12-21 (recheck): the stored history of a moved chat still held the former account's encrypted reasoning. Nothing sent it before, because every replay drops reasoning; a turn with notes keeps it. The fix is in what is stored, not in what is sent.
+- 2026-12-21 (last review): holding `response.created` until the first output delayed steering in ordinary chats by the time to first output. The provider refuses audio before `response.created`, so a started response is no longer held after telemetry.
 - 2026-12-21: `server_is_overloaded` refusals are out of scope. Their failover awaits the owner's decision.

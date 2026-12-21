@@ -7,12 +7,15 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"codex-lb/internal/adapters/credentials"
 	"codex-lb/internal/adapters/provider"
+	"codex-lb/internal/adapters/streambuffer"
 	"codex-lb/internal/application"
 	"codex-lb/internal/domain"
 	"github.com/coder/websocket"
@@ -130,6 +133,72 @@ func TestResponseInterruptRoutesAndContinuation(t *testing.T) {
 			if err != nil || totals.RequestCount != 2 || totals.Usage.InputTokens+totals.Usage.OutputTokens != 25 {
 				t.Fatalf("follow-up usage was not settled once: %+v %v", totals, err)
 			}
+		})
+	}
+}
+
+// Codex interrupts a response only when it knows its ID. chatgpt.com sends
+// telemetry around response.created, and the model can stay silent for long.
+func TestSteerReachesAResponseWithoutOutput(t *testing.T) {
+	event := func(kind, extra string) application.ResponseEvent {
+		return application.ResponseEvent{Type: kind, Data: []byte(`{"type":"` + kind + `"` + extra + `}`)}
+	}
+	created := func(padding int) application.ResponseEvent {
+		return event("response.created", `,"response":{"id":"resp-silent","status":"in_progress","instructions":"`+strings.Repeat("x", padding)+`"}`)
+	}
+	limits, metadata := event("codex.rate_limits", ""), event("codex.response.metadata", "")
+	for name, events := range map[string][]application.ResponseEvent{
+		"telemetry first":                       {limits, metadata, created(0)},
+		"telemetry last":                        {created(0), limits, metadata},
+		"telemetry after a large startup event": {created(100 << 10), limits, metadata},
+	} {
+		t.Run(name, func(t *testing.T) {
+			server, _, proxy := wireFixtureWithProxy(t, wireProvider(func(ctx context.Context, target application.ResponseTarget, _ json.RawMessage, emit func(application.ResponseEvent) error) (application.ResponseResult, error) {
+				interrupts := make(chan string, 1)
+				target.OnInterruptReady(interrupts)
+				defer target.OnInterruptReady(nil)
+				for _, event := range events {
+					if err := emit(event); err != nil {
+						return application.ResponseResult{}, err
+					}
+				}
+				select {
+				case <-interrupts:
+				case <-ctx.Done():
+					return application.ResponseResult{}, ctx.Err()
+				}
+				if err := emit(event("response.interrupt.accepted", `,"response_id":"resp-silent"`)); err != nil {
+					return application.ResponseResult{}, err
+				}
+				return wireComplete("resp-silent", emit)
+			}))
+			directory := t.TempDir()
+			vault, err := credentials.Open(filepath.Join(directory, "key"), true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			proxy.OpenResponsePrelude = func() (application.ResponsePrelude, error) { return streambuffer.New(directory, vault) }
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			connection := interruptConnection(t, ctx, server, "/backend-api/codex/responses")
+			connection.SetReadLimit(1 << 20)
+			interruptWrite(t, ctx, connection, `{"type":"response.create","model":"gpt-6-sol","input":"first"}`)
+			next := func(want string) {
+				t.Helper()
+				for {
+					kind, frame := interruptRead(t, ctx, connection)
+					if kind == want {
+						return
+					}
+					if !strings.HasPrefix(kind, "codex.") {
+						t.Fatalf("event %s, want %s: %.300s", kind, want, frame)
+					}
+				}
+			}
+			next("response.created")
+			interruptWrite(t, ctx, connection, `{"type":"response.interrupt","response_id":"resp-silent","mode":"discard_partial_items"}`)
+			next("response.interrupt.accepted")
+			next("response.completed")
 		})
 	}
 }

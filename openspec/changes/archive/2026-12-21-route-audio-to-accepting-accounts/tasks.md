@@ -8,4 +8,4 @@
 ## 2. Verification
 
 - [x] 2.1 Unit and route tests, including the upstream WebSocket path with telemetry events.
-- [ ] 2.2 Gates, strict OpenSpec validation and release notes.
+- [x] 2.2 Gates, strict OpenSpec validation and release notes.

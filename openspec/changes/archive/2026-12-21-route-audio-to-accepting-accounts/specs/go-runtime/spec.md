@@ -12,7 +12,7 @@ When the turn has new audio and cannot move, the client SHALL receive status 400
 
 A refusal SHALL be remembered per account, account generation and model for 1 hour in the worker's memory. While another candidate remains, a request whose input or stored history contains `input_audio` SHALL NOT select an account with a current entry; when every candidate has one, all SHALL stay eligible. An accepted audio request SHALL remove the entry. Requests without audio SHALL be selected as before.
 
-`codex.rate_limits` and `codex.response.metadata` that arrive before any other output SHALL be buffered with the response prelude, delivered in order with the first later event, and discarded with an attempt that is sent elsewhere. When telemetry exceeds the prelude limit, the buffered events SHALL be delivered at once instead of failing the turn.
+`codex.rate_limits` and `codex.response.metadata` that arrive before any other output SHALL be buffered with the response prelude, delivered in order with the first later event, and discarded with an attempt that is sent elsewhere. Once both telemetry and `response.created` have arrived, the buffered events SHALL be delivered at once, so that a client can interrupt the response before its first output. When telemetry exceeds the prelude limit, the buffered events SHALL be delivered at once instead of failing the turn.
 
 #### Scenario: One account of the group accepts audio
 - **WHEN** a chat with audio is sent to an account that answers with `codex.rate_limits`, `codex.response.metadata` and then the audio refusal, and another permitted account accepts audio

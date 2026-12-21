@@ -176,11 +176,7 @@ type countedPrelude struct {
 func (p *countedPrelude) Close() error { p.closed.Add(1); return p.ResponsePrelude.Close() }
 
 func largePreludeEvents(id string) []application.ResponseEvent {
-	// chatgpt.com starts with Codex telemetry, which waits in the same buffer.
-	events := []application.ResponseEvent{
-		{Type: "codex.rate_limits", Data: json.RawMessage(`{"type":"codex.rate_limits"}`)},
-		{Type: "codex.response.metadata", Data: json.RawMessage(`{"type":"codex.response.metadata"}`)},
-	}
+	events := []application.ResponseEvent{}
 	for _, kind := range []string{"response.created", "response.in_progress"} {
 		data, _ := json.Marshal(map[string]any{"type": kind, "response": map[string]any{"id": id, "status": "in_progress", "instructions": strings.Repeat("synthetic context", 8192)}})
 		events = append(events, application.ResponseEvent{Type: kind, Data: data})

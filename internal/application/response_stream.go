@@ -18,6 +18,7 @@ type responseOutput struct {
 	terminal     *ResponseEvent
 	visible      bool
 	telemetry    bool
+	created      bool
 	started      time.Time
 	firstEventMS int64
 	firstTokenMS int64
@@ -59,20 +60,26 @@ func (o *responseOutput) send(event ResponseEvent) error {
 	}
 	if ResponseStartupEvent(event.Type) && !o.visible {
 		o.telemetry = o.telemetry || strings.HasPrefix(event.Type, "codex.")
-		full := o.preludeCount >= MaxResponsePreludeEvents
-		if full && !o.telemetry || len(event.Data) > MaxResponsePreludeEventBytes {
-			return &ProxyError{Code: "response_prelude_limit_exceeded", Status: 502, Message: "Upstream response startup exceeds the supported event limit"}
-		}
-		// Telemetry never fails a turn: past the limit everything is delivered,
-		// which only gives up a later move to another account.
-		if !full {
-			o.preludeCount++
-			if o.spilled != nil || o.preludeBytes+len(event.Data) > 64<<10 {
-				return o.spill(event)
+		o.created = o.created || event.Type == "response.created"
+		// The provider refuses after telemetry and before the response starts. A
+		// started response is delivered at once: Codex can steer a turn only
+		// when it knows the response ID.
+		if !o.telemetry || !o.created {
+			full := o.preludeCount >= MaxResponsePreludeEvents
+			if full && !o.telemetry || len(event.Data) > MaxResponsePreludeEventBytes {
+				return &ProxyError{Code: "response_prelude_limit_exceeded", Status: 502, Message: "Upstream response startup exceeds the supported event limit"}
 			}
-			o.prelude = append(o.prelude, event)
-			o.preludeBytes += len(event.Data)
-			return nil
+			// Telemetry never fails a turn: past the limit everything is delivered,
+			// which only gives up a later move to another account.
+			if !full {
+				o.preludeCount++
+				if o.spilled != nil || o.preludeBytes+len(event.Data) > 64<<10 {
+					return o.spill(event)
+				}
+				o.prelude = append(o.prelude, event)
+				o.preludeBytes += len(event.Data)
+				return nil
+			}
 		}
 	}
 	if err := o.flush(); err != nil {
