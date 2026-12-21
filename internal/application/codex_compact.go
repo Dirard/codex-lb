@@ -68,15 +68,22 @@ func (s *CodexOperations) CompactWithOptions(ctx context.Context, options CodexO
 	replayed := false
 	var replay json.RawMessage
 	var reservationID string
-	// An audio refusal that cannot move reaches the client as it is, not as a
-	// failed quota replay (specs/audio-capable-routing.md R4, R6).
+	// An audio refusal that cannot move is compacted here with notes instead
+	// of the audio (specs/audio-capable-routing.md R6, R9). stay reports that
+	// prepared changed that way, or the error for the client.
 	var refusal CodexOperationResult
 	var refusalErr error
-	stay := func(err error) (CodexOperationResult, error) {
-		if refusalErr != nil {
-			return refusal, refusalErr
+	stay := func(err error) (bool, CodexOperationResult, error) {
+		if refusalErr == nil {
+			return false, CodexOperationResult{}, err
 		}
-		return CodexOperationResult{}, err
+		text, _, _, ok := replaceAudio(prepared)
+		if !ok {
+			return false, refusal, refusalErr
+		}
+		prepared, replay, refusalErr = text, nil, nil
+		clear(excluded) // Every account can answer the text.
+		return true, CodexOperationResult{}, nil
 	}
 	for {
 		if err := ctx.Err(); err != nil {
@@ -110,6 +117,9 @@ func (s *CodexOperations) CompactWithOptions(ctx context.Context, options CodexO
 			lease = nil // billedAdmitted released this attempt before any replay.
 			audioRefused := audioInputRefused(callErr)
 			if !audioRefused && !compactQuotaRefusal(result, callErr) {
+				if callErr == nil && !result.Failed && s.accountAdmissionProxy != nil && jsonContainsType(prepared, "input_audio") {
+					s.accountAdmissionProxy.audio.forget(account, modelFromCompact(prepared))
+				}
 				return result, callErr
 			}
 			refusal, refusalErr = CodexOperationResult{}, nil
@@ -119,7 +129,7 @@ func (s *CodexOperations) CompactWithOptions(ctx context.Context, options CodexO
 					s.accountAdmissionProxy.audio.remember(account, modelFromCompact(prepared), time.Now())
 				}
 			}
-			if !replayed && keepsStickyConversation(owner, account) {
+			if !replayed && keepsStickyConversation(owner, account) && !audioRefused {
 				return result, stickyQuotaError(callErr)
 			}
 			if owner != nil && !replayed && !audioRefused {
@@ -134,39 +144,66 @@ func (s *CodexOperations) CompactWithOptions(ctx context.Context, options CodexO
 				return result, callErr // Quota proof does not authorize a second billed compact.
 			}
 		}
-		if fileOwner != nil || owner != nil && owner.FilePinned {
-			return stay(replayUnavailable())
-		}
-		if owner != nil {
-			if _, err := s.strictOwnerAccount(ctx, key.ID, owner.AccountID, owner.AccountGeneration, owner.RouteRevision); err != nil {
-				return CodexOperationResult{}, err
-			}
-		}
-		if replay == nil && refusalErr != nil && owner == nil {
-			replay = prepared // Never bound to the refusing account: resent unchanged.
-		}
-		if replay == nil {
-			replay, err = s.compactReplay(ctx, prepared, body, owner)
-			if err != nil {
-				return stay(err)
-			}
-		}
-		excluded[account.ID] = true
-		request, err := parseResponse(replay, key, settings, options.CodexResponsesTrigger)
+		next, nextLease, request, err := s.moveCompaction(ctx, key, options, settings, account, owner, fileOwner, prepared, body, &replay, excluded, refusalErr != nil)
 		if err != nil {
-			return CodexOperationResult{}, err
+			if refusalErr != nil && !noOtherAccount(err) {
+				return CodexOperationResult{}, err // An accepting account may only be busy.
+			}
+			again, result, err := stay(err)
+			if again {
+				continue
+			}
+			return result, err
 		}
-		request.CompactionTrigger = true // Compact is subscription-only.
-		if s.selectCompact == nil {
-			return CodexOperationResult{}, &ProxyError{Code: "compact_routing_unavailable", Status: 503, Message: "Compact account selection is not configured"}
-		}
-		account, lease, err = s.selectCompact(ctx, key.ID, &request, settings, account, excluded)
-		if err != nil {
-			return stay(err)
-		}
+		account, lease = next, nextLease
 		prepared, _ = json.Marshal(request.Object)
 		replayed = true
 	}
+}
+
+// moveCompaction selects another account for a refused compaction and the
+// request it receives; replay keeps the rebuilt body between attempts.
+func (s *CodexOperations) moveCompaction(ctx context.Context, key domain.APIKey, options CodexOperationOptions, settings domain.RuntimeSettings, account domain.Account,
+	owner *domain.Continuation, fileOwner *CodexResourceOwner, prepared, body json.RawMessage, replay *json.RawMessage, excluded map[string]bool, audioRefused bool) (domain.Account, *accountLease, responseRequest, error) {
+	fail := func(err error) (domain.Account, *accountLease, responseRequest, error) {
+		return domain.Account{}, nil, responseRequest{}, err
+	}
+	if fileOwner != nil || owner != nil && owner.FilePinned || audioRefused && keepsStickyConversation(owner, account) {
+		return fail(replayUnavailable())
+	}
+	if owner != nil {
+		if _, err := s.strictOwnerAccount(ctx, key.ID, owner.AccountID, owner.AccountGeneration, owner.RouteRevision); err != nil {
+			return fail(err)
+		}
+	}
+	if *replay == nil && audioRefused && owner == nil {
+		*replay = prepared // Never bound to the refusing account: resent unchanged.
+	}
+	if *replay == nil {
+		rebuilt, err := s.compactReplay(ctx, prepared, body, owner)
+		if err != nil {
+			return fail(err)
+		}
+		*replay = rebuilt
+	}
+	excluded[account.ID] = true
+	request, err := parseResponse(*replay, key, settings, options.CodexResponsesTrigger)
+	if err != nil {
+		return fail(err)
+	}
+	if request.FilePinned {
+		return fail(replayUnavailable()) // Provider-bound state stays on its account.
+	}
+	request.CompactionTrigger = true // Compact is subscription-only.
+	request.SkipAudioRefusers = audioRefused
+	if s.selectCompact == nil {
+		return fail(&ProxyError{Code: "compact_routing_unavailable", Status: 503, Message: "Compact account selection is not configured"})
+	}
+	next, lease, err := s.selectCompact(ctx, key.ID, &request, settings, account, excluded)
+	if err != nil {
+		return fail(err)
+	}
+	return next, lease, request, nil
 }
 
 func compactQuotaRefusal(result CodexOperationResult, err error) bool {

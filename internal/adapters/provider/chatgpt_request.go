@@ -104,8 +104,6 @@ func chatGPTAudioLimit(err error, body json.RawMessage) error {
 	return err
 }
 
-const audioRefusalMessage = "Audio input is not supported by this model."
-
 // chatGPTAudioRefusal recognizes the exact refusal of audio input by one
 // account (specs/audio-capable-routing.md R1). The catalog advertises audio for
 // such accounts too. Other errors are returned unchanged.
@@ -123,12 +121,10 @@ func chatGPTAudioRefusal(err error, body json.RawMessage) error {
 	}
 	detail := envelope.Error
 	if detail.Code != "invalid_value" || detail.Type != "" && detail.Type != "invalid_request_error" ||
-		detail.Param != "" && detail.Param != "input" || strings.TrimSpace(detail.Message) != audioRefusalMessage {
+		detail.Param != "" && detail.Param != "input" || strings.TrimSpace(detail.Message) != application.AudioRefusalMessage {
 		return err
 	}
-	return errors.Join(
-		&application.ProviderFailure{Code: application.AudioUnsupportedCode, Status: 400, Dispatched: true, AudioRefused: true},
-		&application.ProxyError{Status: 400, Code: detail.Code, Param: "input", Message: audioRefusalMessage})
+	return application.AudioRefusal()
 }
 
 func (a *Adapter) chatGPTWireBody(target *upstream.Target, body json.RawMessage, trustedLite bool) (json.RawMessage, error) {

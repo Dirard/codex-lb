@@ -41,7 +41,7 @@ func New(directory string, cipher application.SecretCipher) (application.Respons
 func (p *prelude) Append(event application.ResponseEvent) error {
 	if p.file == nil || len(p.events) >= application.MaxResponsePreludeEvents ||
 		len(event.Data) > application.MaxResponsePreludeEventBytes ||
-		(event.Type != "response.created" && event.Type != "response.in_progress") {
+		!application.ResponseStartupEvent(event.Type) {
 		return storageError()
 	}
 	encrypted, err := p.cipher.Encrypt(event.Data)

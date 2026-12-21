@@ -1,21 +1,27 @@
 package application
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
+	"slices"
+	"strings"
 	"sync"
 	"time"
 
 	"codex-lb/internal/domain"
+	"codex-lb/internal/domain/pricing"
 )
 
 const (
 	// AudioUnsupportedCode is recorded for an attempt whose account refused
 	// audio input; the client sees the provider's own code and message.
 	AudioUnsupportedCode = "audio_input_unsupported"
-	// audioRefusalTTL bounds how long an account stays avoided after OpenAI
-	// starts accepting audio on it.
-	audioRefusalTTL = 6 * time.Hour
+	// AudioRefusalMessage is the provider's exact refusal of audio input.
+	AudioRefusalMessage = "Audio input is not supported by this model."
+	// audioRefusalTTL bounds how long an account stays avoided: accounts start
+	// and stop accepting audio within hours.
+	audioRefusalTTL = time.Hour
 )
 
 // audioInputRefused reports the provider's explicit refusal of audio input by
@@ -59,10 +65,16 @@ func (a *audioRefusals) forget(account domain.Account, model string) {
 	delete(a.until, audioRefusalKey{account.ID, account.Generation, model})
 }
 
+func (a *audioRefusals) refused(account domain.Account, model string, now time.Time) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.until[audioRefusalKey{account.ID, account.Generation, model}].After(now)
+}
+
 // accepting is the step "drop the accounts known to refuse audio for the
-// model" (R7). It never empties the list: when every candidate refused, all
-// stay eligible and one of them is asked again.
-func (a *audioRefusals) accepting(choices []accountCandidate, model string, now time.Time) []accountCandidate {
+// model" (R7). When every candidate refused, all stay eligible and are asked
+// again, unless strict: then the turn can go on without its audio (R10).
+func (a *audioRefusals) accepting(choices []accountCandidate, model string, now time.Time, strict bool) []accountCandidate {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if len(a.until) == 0 {
@@ -74,32 +86,122 @@ func (a *audioRefusals) accepting(choices []accountCandidate, model string, now 
 			kept = append(kept, choice)
 		}
 	}
-	if len(kept) == 0 {
+	if len(kept) == 0 && !strict {
 		return choices
 	}
 	return kept
 }
 
-// errAudioHistoryMissing means only the stored conversation is missing: the
-// complete request, resent by the client, could move.
-var errAudioHistoryMissing = errors.New("the stored conversation is not available")
+// audioOmittedNote replaces audio no account accepts; the model reads it.
+const audioOmittedNote = "[Audio omitted: the provider did not accept audio input for this conversation.]"
 
-// audioReplayBody rebuilds an owned turn for another account under the rules
-// of a quota replay (R3): the stored history once, without account-bound state.
-func audioReplayBody(request *responseRequest, owner *domain.Continuation, history responseContext) (json.RawMessage, error) {
-	if request.FilePinned || request.Previous != "" && owner.FilePinned {
-		return nil, errors.New("account-bound conversation")
+// AudioRefusal is the provider's refusal of audio input: the classification
+// for the ledger and the exact answer for the client (R1, R4).
+func AudioRefusal() error {
+	return errors.Join(
+		&ProviderFailure{Code: AudioUnsupportedCode, Status: 400, Dispatched: true, AudioRefused: true},
+		&ProxyError{Status: 400, Code: "invalid_value", Param: "input", Message: AudioRefusalMessage})
+}
+
+// resendConversation asks a WebSocket client for the complete conversation.
+func resendConversation() error {
+	return &ProxyError{Code: "previous_response_not_found", Status: 409, Message: "Resend the full conversation without previous_response_id"}
+}
+
+// noOtherAccount reports a selection error that proves no permitted account
+// is left. Capacity, storage and context errors do not: an accepting account
+// may only be busy (R4).
+func noOtherAccount(err error) bool {
+	var local *ProxyError
+	if errors.As(err, &local) {
+		switch local.Code {
+		case "account_stream_cap", "account_response_create_cap", "api_key_stream_fair_share", "local_capacity_exceeded":
+			return false
+		}
+		return local.Status < 500
 	}
-	if request.Previous != "" && len(owner.ContextEncrypted) == 0 {
-		return nil, errAudioHistoryMissing
+	return errors.Is(err, domain.ErrNoAccounts) || errors.Is(err, pricing.ErrUnpriced)
+}
+
+// hasNewAudio is the step "find the audio the model has not been asked about
+// yet" (R9): audio in the last user message while no model output follows it.
+func hasNewAudio(items []json.RawMessage) bool {
+	for _, raw := range slices.Backward(items) {
+		var item struct{ Type, Role string }
+		_ = json.Unmarshal(raw, &item)
+		switch {
+		case item.Role == "user":
+			return jsonContainsType(raw, "input_audio")
+		case item.Role == "assistant", item.Type == "reasoning", strings.HasSuffix(item.Type, "_call"):
+			return false
+		}
 	}
-	if err := request.loadInput(); err != nil {
-		return nil, err
+	return false
+}
+
+// replaceAudio replaces every input_audio part of a complete request body with
+// a note and returns the body with its decoded object and input. It reports
+// false when the body has no audio.
+func replaceAudio(body json.RawMessage) (json.RawMessage, map[string]json.RawMessage, []json.RawMessage, bool) {
+	var object map[string]json.RawMessage
+	if json.Unmarshal(body, &object) != nil {
+		return nil, nil, nil, false
 	}
-	wire, err := replayBody(*request, history)
+	items, err := responseInput(object["input"])
 	if err != nil {
-		return nil, err
+		return nil, nil, nil, false
 	}
-	request.ResponsesLite = request.ResponsesLite || inputUsesResponsesLite(history.Items)
-	return wire, nil
+	items = slices.Clone(items)
+	replaced := false
+	var visit func(any) any
+	visit = func(value any) any {
+		switch value := value.(type) {
+		case map[string]any:
+			if value["type"] == "input_audio" {
+				replaced = true
+				return map[string]any{"type": "input_text", "text": audioOmittedNote}
+			}
+			for key, child := range value {
+				value[key] = visit(child)
+			}
+		case []any:
+			for i, child := range value {
+				value[i] = visit(child)
+			}
+		}
+		return value
+	}
+	for i, raw := range items {
+		if !jsonContainsType(raw, "input_audio") {
+			continue
+		}
+		decoder := json.NewDecoder(bytes.NewReader(raw))
+		decoder.UseNumber()
+		var value any
+		if decoder.Decode(&value) != nil {
+			return nil, nil, nil, false
+		}
+		if items[i], err = json.Marshal(visit(value)); err != nil {
+			return nil, nil, nil, false
+		}
+	}
+	if !replaced {
+		return nil, nil, nil, false
+	}
+	object["input"], _ = json.Marshal(items)
+	encoded, err := json.Marshal(object)
+	return encoded, object, items, err == nil
+}
+
+// withoutAudio is the complete conversation of body with notes instead of
+// audio (R9). It is also what the next stored context is built from (R11).
+func (request responseRequest) withoutAudio(body json.RawMessage) (responseRequest, bool) {
+	wire, object, items, ok := replaceAudio(body)
+	if !ok {
+		return request, false
+	}
+	request.Wire, request.WireClean, request.Object = wire, true, object
+	request.Input, request.DeferredInput, request.Previous, request.RequiresAudio = items, false, "", false
+	request.ResponsesLite = request.ResponsesLite || inputUsesResponsesLite(items)
+	return request, true
 }

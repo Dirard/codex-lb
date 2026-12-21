@@ -2,6 +2,7 @@ package application
 
 import (
 	"errors"
+	"strings"
 	"time"
 )
 
@@ -16,6 +17,7 @@ type responseOutput struct {
 	spilled      ResponsePrelude
 	terminal     *ResponseEvent
 	visible      bool
+	telemetry    bool
 	started      time.Time
 	firstEventMS int64
 	firstTokenMS int64
@@ -55,11 +57,15 @@ func (o *responseOutput) send(event ResponseEvent) error {
 		o.terminal = &event
 		return nil
 	}
-	if ResponseStartupEvent(event.Type) {
-		if !o.visible {
-			if o.preludeCount >= MaxResponsePreludeEvents || len(event.Data) > MaxResponsePreludeEventBytes {
-				return &ProxyError{Code: "response_prelude_limit_exceeded", Status: 502, Message: "Upstream response startup exceeds the supported event limit"}
-			}
+	if ResponseStartupEvent(event.Type) && !o.visible {
+		o.telemetry = o.telemetry || strings.HasPrefix(event.Type, "codex.")
+		full := o.preludeCount >= MaxResponsePreludeEvents
+		if full && !o.telemetry || len(event.Data) > MaxResponsePreludeEventBytes {
+			return &ProxyError{Code: "response_prelude_limit_exceeded", Status: 502, Message: "Upstream response startup exceeds the supported event limit"}
+		}
+		// Telemetry never fails a turn: past the limit everything is delivered,
+		// which only gives up a later move to another account.
+		if !full {
 			o.preludeCount++
 			if o.spilled != nil || o.preludeBytes+len(event.Data) > 64<<10 {
 				return o.spill(event)

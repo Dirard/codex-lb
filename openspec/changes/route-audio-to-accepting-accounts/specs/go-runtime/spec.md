@@ -4,13 +4,15 @@
 
 An upstream error with status 400 or 422, or with no status, code `invalid_value` and the exact message `Audio input is not supported by this model.` SHALL be classified as an audio refusal by that account; `type` and `param`, when present, SHALL be `invalid_request_error` and `input`. Any other message SHALL keep its existing handling and MUST NOT be relayed to the client.
 
-An audio refusal without visible output or reported usage SHALL be settled at once as an uncharged error with code `audio_input_unsupported`, SHALL NOT change account health or quota state and SHALL NOT be held for reconciliation. The turn SHALL then be sent to another account permitted for the key, never to one that already refused it. A request without an owner SHALL be resent unchanged; a request with an owner SHALL be rebuilt under the rules of a quota replay. File-pinned and provider-bound requests and conversations of a sticky-only owner SHALL NOT move. Compaction SHALL follow the same rules.
+An audio refusal without visible output or reported usage SHALL be settled at once as an uncharged error with code `audio_input_unsupported`, SHALL NOT change account health or quota state and SHALL NOT be held for reconciliation. The turn SHALL then be sent to another account permitted for the key, never to one that already refused it. A request without an owner SHALL be resent unchanged; a request with an owner SHALL be rebuilt under the rules of a quota replay. File-pinned and provider-bound requests and conversations of a sticky-only owner SHALL NOT move. A local capacity or storage error during the search SHALL reach the client as it is. Compaction SHALL follow the same rules.
 
-When the turn cannot move, the client SHALL receive status 400 with code `invalid_value`, `param` `input` and the exact message. When only the stored history is missing for a WebSocket request that names `previous_response_id`, the client SHALL receive 409 `previous_response_not_found`.
+When the turn cannot move, audio SHALL count as new only in the last user message while no model output follows it; in a compaction no audio is new. Every other `input_audio` part SHALL then be replaced by an `input_text` part saying that the audio was omitted, and the turn SHALL be sent once more to the account that refused it, keeping its owner and the rest of the conversation unchanged. The stored conversation SHALL be the one that was sent. While every permitted account has a current refusal entry, a turn without new audio SHALL be sent that way at once.
 
-A refusal SHALL be remembered per account, account generation and model for 6 hours in the worker's memory. While another candidate remains, a request whose input or stored history contains `input_audio` SHALL NOT select an account with a current entry; when every candidate has one, all SHALL stay eligible. An accepted audio request SHALL remove the entry. Requests without audio SHALL be selected as before.
+When the turn has new audio and cannot move, the client SHALL receive status 400 with code `invalid_value`, `param` `input` and the exact message. When only the stored history is missing for a WebSocket request that names `previous_response_id`, the client SHALL receive 409 `previous_response_not_found`.
 
-`codex.rate_limits` and `codex.response.metadata` that arrive before any other output SHALL be buffered with the response prelude, delivered in order with the first later event, and discarded with an attempt that is sent elsewhere.
+A refusal SHALL be remembered per account, account generation and model for 1 hour in the worker's memory. While another candidate remains, a request whose input or stored history contains `input_audio` SHALL NOT select an account with a current entry; when every candidate has one, all SHALL stay eligible. An accepted audio request SHALL remove the entry. Requests without audio SHALL be selected as before.
+
+`codex.rate_limits` and `codex.response.metadata` that arrive before any other output SHALL be buffered with the response prelude, delivered in order with the first later event, and discarded with an attempt that is sent elsewhere. When telemetry exceeds the prelude limit, the buffered events SHALL be delivered at once instead of failing the turn.
 
 #### Scenario: One account of the group accepts audio
 - **WHEN** a chat with audio is sent to an account that answers with `codex.rate_limits`, `codex.response.metadata` and then the audio refusal, and another permitted account accepts audio
@@ -23,11 +25,15 @@ A refusal SHALL be remembered per account, account generation and model for 6 ho
 - **AND** chats without audio still use both accounts
 
 #### Scenario: No permitted account accepts audio
-- **WHEN** every permitted account refuses the audio
-- **THEN** each is asked at most once and the client receives 400 `invalid_value` with the exact message
+- **WHEN** the current message contains a recording and every permitted account refuses the audio
+- **THEN** each is asked at most once with the audio and the client receives 400 `invalid_value` with the exact message
+
+#### Scenario: Old audio does not block the chat
+- **WHEN** every permitted account refuses audio and the user sends a text message in a chat that contains an earlier recording
+- **THEN** the turn is answered, the provider receives a note in place of the recording, and the next turn of the chat asks no account about audio
 
 #### Scenario: A sticky-only owner refuses audio
-- **WHEN** the owner of the conversation is sticky-only and refuses the audio
+- **WHEN** the owner of the conversation is sticky-only and refuses a recording in the current message
 - **THEN** the client receives the refusal and no other account is asked
 
 ## MODIFIED Requirements
@@ -85,7 +91,8 @@ established owner's authorized stored Responses history for `input_audio` before
 selecting an automatic ChatGPT subscription transport. A request without
 `previous_response_id` carries its complete conversation: its own input alone
 MUST decide, and stored history MUST NOT be added to it for replay or for the
-next stored context, even when a thread alias names its owner. When stored history contains audio and the
+next stored context, even when a thread alias names its owner. A missing stored
+context MUST NOT keep such a request from moving to another account. When stored history contains audio and the
 operator did not explicitly select HTTP, the proxy MUST use upstream WebSocket.
 
 #### Scenario: Text continuation with audio in stored history

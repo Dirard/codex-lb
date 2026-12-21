@@ -4,7 +4,7 @@
 
 ## Title and scope
 
-A Codex chat that contains audio stops answering when it lands on a ChatGPT account whose `gpt-6.3-astra` refuses audio («Audio input is not supported by this model»). codex-lb moves such a turn to another permitted account before the client sees anything, remembers which accounts refuse audio, and records the refusal as an uncharged error instead of `usage_reconciliation_required`. The same slice stops doubling the stored history of self-contained Codex requests, because a moved turn is rebuilt from that history.
+A Codex chat that contains audio stops answering when it lands on a ChatGPT account whose `gpt-6.3-astra` refuses audio («Audio input is not supported by this model»). codex-lb moves such a turn to another permitted account before the client sees anything, remembers which accounts refuse audio, and records the refusal as an uncharged error instead of `usage_reconciliation_required`. When no account accepts audio, it replaces the old audio of the conversation with a short note, so the chat continues as text. The same slice stops doubling the stored history of self-contained Codex requests, because a moved turn is rebuilt from that history.
 
 ## Planning anchor
 
@@ -16,6 +16,8 @@ A Codex chat that contains audio stops answering when it lands on a ChatGPT acco
   - one identical request with a second of silence per account of the group «GrowthTeam Артем», sent with the owner's approval through the production provider adapter over WebSocket: `0f25b477` answered, while `0b80f112`, `9f6ee091` and `3241176f` refused with 400 `invalid_value`, `param: input`;
   - all four accounts are Pro, and the catalog advertises `audio` for the model, so neither the plan nor the catalog predicts the refusal;
   - go-v1.24.1 to go-v1.24.4 changed only the upstream transport; the chat kept failing after them.
+- Reports on GitHub (read 2026-12-21) show that the refusal also changes over time on one account: openai/codex#69746 (accepted on 2026-12-19, refused on 2026-12-21, without a proxy) and router-for-me/CLIProxyAPI#9170 (all five accounts of a pool refused a payload accepted hours earlier). A refusal is therefore a temporary fact about an account, and all accounts may refuse at once.
+- Owner decision (2026-12-21, «Да, заменять»): when every account refuses, old audio is replaced by a note; new audio in the current message still gets the error.
 - Changed assumptions:
   - «Only a quota refusal moves a turn to another account». An explicit refusal of audio input proves the same thing: nothing ran, and this account cannot answer.
   - «Every upstream event except `response.created` and `response.in_progress` is visible output». The refusal follows `codex.rate_limits` and `codex.response.metadata`, which carry no model output.
@@ -64,18 +66,19 @@ An audio refusal before visible output, without reported usage, SHALL be settled
 The turn SHALL then be sent to another account permitted for the key, excluding every account that already refused it.
 - A request without an owner SHALL be resent unchanged, because it was never bound to the refusing account.
 - A request with an owner SHALL be rebuilt like a quota replay, without the former owner's turn state, session or encrypted reasoning.
-- File-pinned and provider-bound requests, and conversations of a sticky-only owner, SHALL stay.
+- File-pinned and provider-bound requests, and conversations of a sticky-only owner, SHALL stay, whether or not an owner is known.
+- The body SHALL be built after the new account is selected, because selection may change the service tier.
 
-Every request SHALL be sent to an account at most once for this reason.
+Every request SHALL be sent with its audio to an account at most once.
 
   R4:
-When the turn cannot move, the client SHALL receive status 400, code `invalid_value`, `param: input` and the exact message. When only the stored history is missing for a WebSocket request with `previous_response_id`, the client SHALL receive 409 `previous_response_not_found`, so that Codex resends the whole conversation.
+When the turn can neither move nor continue without its audio (R9), the client SHALL receive status 400, code `invalid_value`, `param: input` and the exact message. When only the stored history is missing for a WebSocket request with `previous_response_id`, the client SHALL receive 409 `previous_response_not_found`, so that Codex resends the whole conversation. A local capacity or storage error during the search for another account SHALL reach the client as it is, because an accepting account may only be busy.
 
   R5:
-`codex.rate_limits` and `codex.response.metadata` that arrive before any other output SHALL be buffered with the response prelude. They SHALL reach the client in order with the first later event, and SHALL be discarded with an attempt that is sent elsewhere.
+`codex.rate_limits` and `codex.response.metadata` that arrive before any other output SHALL be buffered with the response prelude. They SHALL reach the client in order with the first later event, and SHALL be discarded with an attempt that is sent elsewhere. When telemetry exceeds the prelude limit, the buffered events SHALL be delivered at once instead of failing the turn.
 
   R6:
-Compaction SHALL follow R2 to R4 for its own request. A compaction with an owner SHALL be rebuilt under the existing compaction replay rules, which SHALL accept inline `input_audio` (a `data:audio/` URL) and still reject uploaded files.
+Compaction SHALL follow R2 to R4 for its own request. A compaction with an owner SHALL be rebuilt under the existing compaction replay rules, which SHALL accept inline `input_audio` (a `data:audio/` URL) and still reject uploaded files. All audio of a compaction counts as old audio (R9).
 
 Files And Functions:
  - planned: internal/application/audio_routing.go - refusal check and memory
@@ -108,7 +111,7 @@ new audio request --list the permitted accounts--> candidates --drop the account
 Requirements:
 
   R7:
-An audio refusal SHALL be remembered per account, account generation and model for 6 hours in the worker's memory. A request whose input or stored history contains `input_audio` SHALL NOT select an account with a current entry while another candidate remains. When every candidate has an entry, all SHALL stay eligible, so that a changed account is noticed. An accepted audio request SHALL remove the entry. Requests without audio SHALL be unaffected.
+An audio refusal SHALL be remembered per account, account generation and model for 1 hour in the worker's memory. A request whose input or stored history contains `input_audio` SHALL NOT select an account with a current entry while another candidate remains. When every candidate has an entry, all SHALL stay eligible, so that a changed account is noticed. An accepted audio request SHALL remove the entry. Requests without audio SHALL be unaffected.
 
 Tests:
 internal/application/audio_routing_test.go
@@ -118,14 +121,40 @@ internal/adapters/httpapi/audio_routing_test.go
  - description: a second new chat with audio goes straight to the accepting account, while a text chat still uses the refusing one
    requirements: R7
 
-### 3. Keep one copy of a self-contained conversation
+### 3. Continue without old audio when no account accepts it
+
+turn with audio and no accepting account --find the audio the model has not been asked about yet--> [new audio in the current message --pass on the refusal--> truthful client error, only old audio --replace it with a note--> text conversation --send it to the same account--> answered turn]
+
+Requirements:
+
+  R9:
+Audio SHALL count as new only in the last user message, and only while no model output follows it. When the turn cannot move, every other `input_audio` part of the conversation SHALL be replaced by an `input_text` part that says the audio was omitted, and the turn SHALL be sent once to the account that refused it, keeping its owner. Nothing else in the conversation SHALL change.
+
+  R10:
+While every permitted account has a current refusal entry, a turn with only old audio SHALL be sent without it at once, without asking the accounts again. A turn with new audio SHALL ask them.
+
+  R11:
+The stored conversation SHALL be the one that was sent, so that later turns and replays of the chat carry the note instead of the audio.
+
+Tests:
+internal/adapters/httpapi/audio_routing_test.go
+ - description: with no accepting account a text turn after an audio message is answered, upstream gets the note and no audio, and the next turn asks nobody about audio
+   requirements: R9, R10, R11
+ - description: audio returned by a tool is replaced, new audio in the last user message is refused
+   requirements: R9
+ - description: a bound conversation and a sticky-only owner continue on their account without the audio
+   requirements: R9
+ - description: compaction continues without the audio
+   requirements: R9
+
+### 4. Keep one copy of a self-contained conversation
 
 request with an owner --check for `previous_response_id`--> [continuation --load the stored history--> tail with its history, complete request --use its own input only--> single conversation]
 
 Requirements:
 
   R8:
-Stored history SHALL be combined with a request only when the request names `previous_response_id`. A request without it SHALL be treated as the complete conversation for audio detection, replay and the next stored context, even when a thread alias names its owner.
+Stored history SHALL be combined with a request only when the request names `previous_response_id`. A request without it SHALL be treated as the complete conversation for audio detection, replay and the next stored context, even when a thread alias names its owner. A missing or evicted stored context SHALL NOT keep such a request from moving, for audio and quota refusals alike.
 
 Tests:
 internal/adapters/httpapi/audio_routing_test.go
@@ -137,8 +166,8 @@ internal/adapters/httpapi/audio_routing_test.go
 1. [ ] OpenSpec change `route-audio-to-accepting-accounts` and the AGENTS.md failover invariant.
 2. [ ] Stored history only with `previous_response_id` (R8), with the regression test.
 3. [ ] Classification, prelude and settlement (R1, R2, R5).
-4. [ ] Move and selection for Responses (R3, R4, R7).
-5. [ ] Compaction (R6).
+4. [ ] Move, selection and replacement for Responses (R3, R4, R7, R9 to R11).
+5. [ ] Compaction (R6, R9).
 6. [ ] Review, gates, release notes `go-v1.25.0`, archive the OpenSpec change, merge and publish. The owner updates the server.
 
 ## Open questions
@@ -149,6 +178,9 @@ None blocking.
 
 - 2026-12-21: the refusal is learned from upstream, not configured or read from the catalog. The catalog advertises audio for accounts that refuse it.
 - 2026-12-21: the memory is per worker and not stored. A new worker relearns it with one refused attempt of about a second per account, which needs no schema change.
-- 2026-12-21: 6 hours bounds how long an account stays avoided after OpenAI enables audio on it.
+- 2026-12-21: 1 hour, because reports show accounts changing within hours. It bounds how long an account stays avoided after it accepts audio again.
 - 2026-12-21: a sticky-only account keeps its audio chats although it cannot answer them, because the option promises that a conversation never moves.
+- 2026-12-21: audio returned by a tool counts as old. Codex itself replaces tool audio with a note for models without audio, and the model can go on with its turn; an error would stop it.
+- 2026-12-21: replacement is the last resort, after every movable account refused, because the model then no longer hears the recording.
+- 2026-12-21 (review): the first implementation missed the encrypted spill buffer, which rejected the new startup events and would have failed every large turn with 503. Buffer and output now share one definition of a startup event.
 - 2026-12-21: `server_is_overloaded` refusals are out of scope. Their failover awaits the owner's decision.

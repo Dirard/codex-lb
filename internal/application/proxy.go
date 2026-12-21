@@ -230,7 +230,7 @@ func (p *Proxy) Respond(ctx context.Context, options ResponseOptions, body json.
 		}
 		owner = stickyOwner(owner, pinned)
 	}
-	if owner != nil && owner.QuotaRefused && (request.FilePinned || owner.FilePinned) {
+	if owner != nil && owner.QuotaRefused && (request.FilePinned || request.Previous != "" && owner.FilePinned) {
 		return ResponseResult{}, replayUnavailable()
 	}
 	var account domain.Account
@@ -288,12 +288,96 @@ func (p *Proxy) Respond(ctx context.Context, options ResponseOptions, body json.
 			return ResponseResult{}, err
 		}
 		wire, err = replayBody(request, history)
-		if err != nil || len(owner.ContextEncrypted) == 0 || owner.FilePinned {
+		if err != nil || request.Previous != "" && (len(owner.ContextEncrypted) == 0 || owner.FilePinned) {
 			return ResponseResult{}, replayUnavailable()
 		}
 	}
 	excluded := map[string]bool{}
 	hydrated := owner != nil && owner.QuotaRefused
+	audioReplaced := false
+	// reroute realizes use cases 1 and 3 of specs/audio-capable-routing.md for
+	// an account that does not accept the request's audio: move the turn to
+	// another permitted account, else send it here with notes instead of old
+	// audio, else return the refusal. nil means: dispatch again.
+	reroute := func(refusal error) error {
+		if err := request.loadInput(); err != nil {
+			return err
+		}
+		replaceable := request.CompactionTrigger || !hasNewAudio(request.Input)
+		continuation := owner != nil && request.Previous != ""
+		historyMissing := continuation && len(owner.ContextEncrypted) == 0
+		if history, historyErr = storedHistory.get(); historyErr != nil {
+			historyMissing = true
+		}
+		excluded[account.ID] = true
+		if fileOwnerID == "" && !request.FilePinned && !historyMissing && !(continuation && owner.FilePinned) && !keepsStickyConversation(owner, account) {
+			request.SkipAudioRefusers = replaceable
+			next, nextPrice, nextLease, err := p.selectAccountAdmitted(ctx, key.ID, &request, settings, route, nil, account, excluded, false, true)
+			request.SkipAudioRefusers = false
+			if err != nil && !noOtherAccount(err) {
+				return err
+			}
+			if err == nil {
+				// Built after selection, which may change the service tier.
+				moved, movedErr := request.Wire, error(nil)
+				if owner != nil || hydrated {
+					moved, movedErr = replayBody(request, history)
+				} else if !request.WireClean {
+					moved, movedErr = json.Marshal(request.Object)
+				}
+				if movedErr == nil {
+					account, price, accountLease, wire = next, nextPrice, nextLease, moved
+					hydrated = hydrated || owner != nil
+					request.ResponsesLite = request.ResponsesLite || inputUsesResponsesLite(history.Items)
+					return nil
+				}
+				nextLease.release()
+			}
+		}
+		resend := continuation && !hydrated && options.Transport == CapabilityTransportWebSocket
+		if !replaceable {
+			if resend && historyMissing {
+				return resendConversation() // The complete conversation can move.
+			}
+			return refusal
+		}
+		complete := wire
+		if continuation && !hydrated {
+			err := errInvalidStoredContinuation
+			if !historyMissing {
+				complete, err = replayBody(request, history)
+			}
+			if err != nil && resend {
+				return resendConversation() // Notes need the complete conversation.
+			}
+			if err != nil {
+				return refusal
+			}
+		}
+		text, ok := request.withoutAudio(complete)
+		if !ok {
+			return refusal
+		}
+		request, wire, audioReplaced = text, text.Wire, true
+		hydrated = hydrated || continuation
+		storedHistory, history, historyErr = nil, responseContext{}, nil
+		clear(excluded) // Every account can answer the text.
+		_, lease, err := p.admittedAccount(ctx, []accountCandidate{{account: account, price: price}}, settings, key.ID, true, true)
+		accountLease = lease
+		return err
+	}
+	if request.RequiresAudio && p.audio.refused(account, request.Model, time.Now()) {
+		if err := request.loadInput(); err != nil {
+			return ResponseResult{}, err
+		}
+		if request.CompactionTrigger || !hasNewAudio(request.Input) {
+			accountLease.release()
+			accountLease = nil
+			if err := reroute(AudioRefusal()); err != nil {
+				return ResponseResult{}, err
+			}
+		}
+	}
 	var output *responseOutput
 	defer func() { output.close() }()
 	for {
@@ -521,31 +605,11 @@ func (p *Proxy) Respond(ctx context.Context, options ResponseOptions, body json.
 			}
 			continue // Same account only; a lost cache is not a quota refusal.
 		}
-		if audioRefused && safeZero {
-			refusal := finishOutput(output, callErr)
-			if fileOwnerID != "" || keepsStickyConversation(owner, account) {
-				return result, refusal
+		if audioRefused && safeZero && !audioReplaced {
+			request.RequiresAudio = true // Possibly known only to the provider.
+			if err := reroute(finishOutput(output, callErr)); err != nil {
+				return result, err
 			}
-			if owner != nil {
-				if history, historyErr = storedHistory.get(); historyErr != nil {
-					return result, refusal
-				}
-				replay, err := audioReplayBody(&request, owner, history)
-				if errors.Is(err, errAudioHistoryMissing) && options.Transport == CapabilityTransportWebSocket {
-					// Codex answers with the complete conversation, which can move.
-					return result, &ProxyError{Code: "previous_response_not_found", Status: 409, Message: "Resend the full conversation without previous_response_id"}
-				}
-				if err != nil {
-					return result, refusal
-				}
-				wire, hydrated = replay, true
-			}
-			excluded[account.ID] = true
-			next, nextPrice, nextLease, err := p.selectAccountAdmitted(ctx, key.ID, &request, settings, route, nil, account, excluded, false, true)
-			if err != nil {
-				return result, refusal // No other permitted account can try it.
-			}
-			account, price, accountLease = next, nextPrice, nextLease
 			continue
 		}
 		if !quota {
@@ -564,7 +628,7 @@ func (p *Proxy) Respond(ctx context.Context, options ResponseOptions, body json.
 		if keepsStickyConversation(owner, account) {
 			return result, finishOutput(output, stickyQuotaError(callErr))
 		}
-		if request.FilePinned || owner != nil && (owner.FilePinned || len(owner.ContextEncrypted) == 0) {
+		if request.FilePinned || owner != nil && request.Previous != "" && (owner.FilePinned || len(owner.ContextEncrypted) == 0) {
 			if err := finishOutput(output, callErr); callErr == nil && err != nil {
 				return result, err
 			}

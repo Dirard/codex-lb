@@ -249,7 +249,10 @@ func (p *Proxy) accountCandidates(ctx context.Context, keyID string, request *re
 		return nil, domain.ErrNoAccounts
 	}
 	if request.RequiresAudio {
-		choices = p.audio.accepting(choices, model, now)
+		choices = p.audio.accepting(choices, model, now, request.SkipAudioRefusers)
+		if len(choices) == 0 {
+			return nil, domain.ErrNoAccounts
+		}
 	}
 	return choices, nil
 }

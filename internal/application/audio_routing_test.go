@@ -1,10 +1,15 @@
 package application
 
 import (
+	"context"
+	"encoding/json"
+	"errors"
+	"strings"
 	"testing"
 	"time"
 
 	"codex-lb/internal/domain"
+	"codex-lb/internal/domain/pricing"
 )
 
 func TestAudioRefusalsAreScopedAndNeverEmptyTheChoice(t *testing.T) {
@@ -14,7 +19,7 @@ func TestAudioRefusalsAreScopedAndNeverEmptyTheChoice(t *testing.T) {
 	choices := []accountCandidate{{account: first}, {account: second}}
 	ids := func(model string, at time.Time) string {
 		out := ""
-		for _, choice := range refusals.accepting(choices, model, at) {
+		for _, choice := range refusals.accepting(choices, model, at, false) {
 			out += choice.account.ID
 		}
 		return out
@@ -31,15 +36,105 @@ func TestAudioRefusalsAreScopedAndNeverEmptyTheChoice(t *testing.T) {
 	}
 	renewed := first
 	renewed.Generation++
-	if got := refusals.accepting([]accountCandidate{{account: renewed}, {account: second}}, "gpt-6.3-astra", now); len(got) != 2 {
+	if got := refusals.accepting([]accountCandidate{{account: renewed}, {account: second}}, "gpt-6.3-astra", now, false); len(got) != 2 {
 		t.Fatalf("a re-authorized account inherited the refusal: %+v", got)
 	}
 	refusals.remember(second, "gpt-6.3-astra", now)
 	if got := ids("gpt-6.3-astra", now); got != "ab" {
 		t.Fatalf("no account left to ask: %q", got)
 	}
+	if got := refusals.accepting(choices, "gpt-6.3-astra", now, true); len(got) != 0 {
+		t.Fatalf("a strict choice kept refusing accounts: %+v", got)
+	}
 	refusals.forget(first, "gpt-6.3-astra")
 	if got := ids("gpt-6.3-astra", now); got != "a" {
 		t.Fatalf("an accepting account was not preferred: %q", got)
+	}
+}
+
+func TestNewAudioIsOnlyInTheUnansweredLastUserMessage(t *testing.T) {
+	const audio = `{"type":"input_audio","audio_url":"data:audio/wav;base64,AA=="}`
+	const heard, text = `{"role":"user","content":[` + audio + `]}`, `{"role":"user","content":"text"}`
+	const call, output = `{"type":"function_call","call_id":"c"}`, `{"type":"function_call_output","call_id":"c","output":[` + audio + `]}`
+	for input, want := range map[string]bool{
+		heard:                            true,
+		text + "," + heard:               true,
+		heard + "," + text:               false,
+		heard + "," + call:               false,
+		text + "," + call + "," + output: false,
+		output:                           false,
+		heard + `,{"role":"developer","content":"note"}`:   true,
+		heard + `,{"role":"assistant","content":"answer"}`: false,
+	} {
+		var items []json.RawMessage
+		if err := json.Unmarshal([]byte("["+input+"]"), &items); err != nil {
+			t.Fatal(err)
+		}
+		if got := hasNewAudio(items); got != want {
+			t.Fatalf("%s: %v", input, got)
+		}
+	}
+}
+
+func TestReplaceAudioChangesOnlyAudioParts(t *testing.T) {
+	body := json.RawMessage(`{"model":"m","n":12345678901234567890,"input":[{"role":"user","content":[{"type":"input_audio","audio_url":"data:audio/wav;base64,AA=="},{"type":"input_text","text":"a <b> input_audio"}]},{"type":"function_call_output","call_id":"c","output":[{"type":"input_audio","file_id":"file_1"}]}]}`)
+	wire, _, items, ok := replaceAudio(body)
+	if !ok || len(items) != 2 || containsAudioInput(items) || strings.Count(string(wire), audioOmittedNote) != 2 || !strings.Contains(string(wire), "12345678901234567890") {
+		t.Fatalf("%v %s", ok, wire)
+	}
+	var decoded struct {
+		Input []struct{ Content []struct{ Text string } }
+	}
+	if json.Unmarshal(wire, &decoded) != nil || decoded.Input[0].Content[1].Text != "a <b> input_audio" {
+		t.Fatalf("text changed: %s", wire)
+	}
+	if _, _, _, ok := replaceAudio(json.RawMessage(`{"input":"input_audio"}`)); ok {
+		t.Fatal("a text was taken for audio")
+	}
+}
+
+// A busy accepting account must not become a permanent audio error (R4).
+func TestOnlyAMissingAccountEndsTheSearch(t *testing.T) {
+	for err, want := range map[error]bool{
+		domain.ErrNoAccounts:   true,
+		modelNotAvailable():    true,
+		pricing.ErrUnpriced:    true,
+		context.Canceled:       false,
+		errors.New("database"): false,
+		&ProxyError{Code: "account_stream_cap", Status: 429}:             false,
+		&ProxyError{Code: "account_response_create_cap", Status: 429}:    false,
+		&ProxyError{Code: "api_key_stream_fair_share", Status: 429}:      false,
+		&ProxyError{Code: "capability_lineage_unavailable", Status: 503}: false,
+		&ProxyError{Code: "quota_exhausted", Status: 429}:                true,
+	} {
+		if got := noOtherAccount(err); got != want {
+			t.Fatalf("%v: %v", err, got)
+		}
+	}
+}
+
+// Telemetry never fails a turn: past the limit everything is delivered in
+// order; too many lifecycle events alone still fail it (R5).
+func TestTelemetryBeyondThePreludeLimitIsDelivered(t *testing.T) {
+	var got []string
+	output := newResponseOutput(func(event ResponseEvent) error { got = append(got, event.Type); return nil }, nil)
+	for range MaxResponsePreludeEvents {
+		if err := output.send(ResponseEvent{Type: "codex.rate_limits"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(got) != 0 || output.visible {
+		t.Fatalf("telemetry became visible: %v", got)
+	}
+	if err := output.send(ResponseEvent{Type: "response.created"}); err != nil || len(got) != MaxResponsePreludeEvents+1 || !output.visible {
+		t.Fatalf("overflow: %v %v", err, got)
+	}
+	plain := newResponseOutput(func(ResponseEvent) error { return nil }, nil)
+	var err error
+	for range MaxResponsePreludeEvents + 1 {
+		err = plain.send(ResponseEvent{Type: "response.in_progress"})
+	}
+	if err == nil {
+		t.Fatal("the lifecycle limit is gone")
 	}
 }

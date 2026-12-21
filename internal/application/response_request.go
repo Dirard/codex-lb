@@ -25,21 +25,23 @@ type ProxyError struct {
 func (e *ProxyError) Error() string { return e.Message }
 
 type responseRequest struct {
-	Object            map[string]json.RawMessage
-	Wire              json.RawMessage
-	WireClean         bool
-	Model             string
-	ModelEnforced     bool
-	Previous          string
-	Tier              string
-	TierEnforced      bool
-	ReasoningEffort   string
-	NeedsPersistent   bool
-	Stream            bool
-	MaxOutput         int64
-	Input             []json.RawMessage
-	DeferredInput     bool
-	RequiresAudio     bool
+	Object          map[string]json.RawMessage
+	Wire            json.RawMessage
+	WireClean       bool
+	Model           string
+	ModelEnforced   bool
+	Previous        string
+	Tier            string
+	TierEnforced    bool
+	ReasoningEffort string
+	NeedsPersistent bool
+	Stream          bool
+	MaxOutput       int64
+	Input           []json.RawMessage
+	DeferredInput   bool
+	RequiresAudio   bool
+	// SkipAudioRefusers leaves no account rather than one known to refuse audio.
+	SkipAudioRefusers bool
 	FilePinned        bool
 	CompactionTrigger bool
 	// ImageGeneration selects among subscription accounts without model-catalog
@@ -59,7 +61,8 @@ func (request *responseRequest) loadInput() error {
 		return &ProxyError{Code: "invalid_request", Status: 400, Message: "Invalid Responses request"}
 	}
 	request.Input, request.DeferredInput = input, false
-	request.RequiresAudio = containsAudioInput(input)
+	// Audio already found in the stored history still counts.
+	request.RequiresAudio = request.RequiresAudio || containsAudioInput(input)
 	return nil
 }
 
@@ -413,6 +416,7 @@ func replayBody(request responseRequest, history responseContext) (json.RawMessa
 				return nil, errors.New("tool output without retained call")
 			}
 			delete(pending, pair)
+		case "compaction_trigger": // Stateless; parseResponse allows it only at the end.
 		default:
 			return nil, errors.New("unsupported replay item")
 		}
