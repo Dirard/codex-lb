@@ -24,9 +24,21 @@ type omittedRecordings struct {
 	chats map[recordingChat]*omittedChat
 }
 
-// recordingChat is one conversation of a key. Sub-agents share the session of
-// their chat; a fork has its own and is asked once.
-type recordingChat struct{ keyID, session, model string }
+// recordingChat is one conversation of a key. A sub-agent has the session of
+// its main chat; a fork has its own and is asked once.
+type recordingChat struct{ keyID, session, subAgent, model string }
+
+// scopes are the memories that hold for a chat. A sub-agent starts from the
+// history of its main chat, so it goes on without the same recordings. What a
+// sub-agent went on without is its own: the main chat may have heard it.
+func (chat recordingChat) scopes() []recordingChat {
+	if chat.subAgent == "" {
+		return []recordingChat{chat}
+	}
+	main := chat
+	main.subAgent = ""
+	return []recordingChat{chat, main}
+}
 
 type recordingSum [sha256.Size]byte
 
@@ -36,35 +48,41 @@ type omittedChat struct {
 }
 
 func (identity conversationIdentity) recordings(keyID, model string) recordingChat {
-	session := identity.SessionID
-	if session == "" {
-		session = identity.ThreadID
+	chat := recordingChat{keyID: keyID, session: identity.SessionID, subAgent: identity.ThreadID, model: model}
+	if chat.session == "" {
+		chat.session = identity.ThreadID
 	}
-	return recordingChat{keyID, session, model}
+	if chat.subAgent == chat.session { // Codex names a session after its main thread.
+		chat.subAgent = ""
+	}
+	return chat
 }
 
-func (o *omittedRecordings) known(chat recordingChat, now time.Time) bool {
+// each calls visit with the current memories of a chat, under the lock.
+func (o *omittedRecordings) each(chat recordingChat, now time.Time, visit func(*omittedChat)) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	entry := o.chats[chat]
-	return entry != nil && entry.until.After(now)
+	for _, scope := range chat.scopes() {
+		if entry := o.chats[scope]; entry != nil && entry.until.After(now) {
+			visit(entry)
+		}
+	}
+}
+
+func (o *omittedRecordings) known(chat recordingChat, now time.Time) (known bool) {
+	o.each(chat, now, func(*omittedChat) { known = true })
+	return known
 }
 
 // touch keeps a used memory. It does not add recordings: another request of the
 // chat may have got one accepted in the meantime.
 func (o *omittedRecordings) touch(chat recordingChat, now time.Time) {
-	o.mu.Lock()
-	defer o.mu.Unlock()
-	if entry := o.chats[chat]; entry != nil {
-		entry.until = now.Add(omittedRecordingTTL)
-	}
+	o.each(chat, now, func(entry *omittedChat) { entry.until = now.Add(omittedRecordingTTL) })
 }
 
-func (o *omittedRecordings) has(chat recordingChat, sum recordingSum) bool {
-	o.mu.Lock()
-	defer o.mu.Unlock()
-	entry := o.chats[chat]
-	return entry != nil && entry.sums[sum]
+func (o *omittedRecordings) has(chat recordingChat, sum recordingSum, now time.Time) (found bool) {
+	o.each(chat, now, func(entry *omittedChat) { found = found || entry.sums[sum] })
+	return found
 }
 
 // remember is the step "the chat went on without these recordings".
@@ -117,11 +135,7 @@ func (o *omittedRecordings) forget(chat recordingChat, items []json.RawMessage, 
 		return
 	}
 	_, _, _ = noteAudio(items, func(sum recordingSum) bool {
-		o.mu.Lock()
-		defer o.mu.Unlock()
-		if entry := o.chats[chat]; entry != nil {
-			delete(entry.sums, sum)
-		}
+		o.each(chat, now, func(entry *omittedChat) { delete(entry.sums, sum) })
 		return false
 	})
 }
@@ -135,7 +149,7 @@ func (o *omittedRecordings) apply(chat recordingChat, request *responseRequest, 
 	if err := request.loadInput(); err != nil {
 		return false, err
 	}
-	items, omitted, err := o.replace(chat, request.Input, request.CompactionTrigger)
+	items, omitted, err := o.replace(chat, request.Input, request.CompactionTrigger, now)
 	if err != nil || len(omitted) == 0 {
 		return false, nil // Unreadable audio is for the provider to judge.
 	}
@@ -159,7 +173,7 @@ func (o *omittedRecordings) applyCompaction(chat recordingChat, body json.RawMes
 	if err != nil {
 		return body
 	}
-	items, omitted, err := o.replace(chat, items, true)
+	items, omitted, err := o.replace(chat, items, true, now)
 	if err != nil || len(omitted) == 0 {
 		return body
 	}
@@ -183,7 +197,7 @@ func (o *omittedRecordings) noteInline(chat recordingChat, items []json.RawMessa
 		if len(collectFileIDs(item)) != 0 {
 			continue
 		}
-		if noted, omitted, err := o.replace(chat, items[i:i+1], true); err == nil && len(omitted) != 0 {
+		if noted, omitted, err := o.replace(chat, items[i:i+1], true, now); err == nil && len(omitted) != 0 {
 			items[i] = noted[0]
 		}
 	}
@@ -192,8 +206,8 @@ func (o *omittedRecordings) noteInline(chat recordingChat, items []json.RawMessa
 
 // replace notes the known recordings, except those the model has not been
 // offered yet: in the current message and in tool results without an answer.
-func (o *omittedRecordings) replace(chat recordingChat, items []json.RawMessage, allOld bool) ([]json.RawMessage, []recordingSum, error) {
-	known := func(sum recordingSum) bool { return o.has(chat, sum) }
+func (o *omittedRecordings) replace(chat recordingChat, items []json.RawMessage, allOld bool, now time.Time) ([]json.RawMessage, []recordingSum, error) {
+	known := func(sum recordingSum) bool { return o.has(chat, sum, now) }
 	if allOld {
 		return noteAudio(items, known)
 	}

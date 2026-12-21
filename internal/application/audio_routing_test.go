@@ -192,7 +192,10 @@ func TestStoredNotesMatchTheClientsRecording(t *testing.T) {
 
 func TestOmittedRecordingsAreBoundedAndExpire(t *testing.T) {
 	now := time.Now()
-	chat, other := recordingChat{"key", "session", "model"}, recordingChat{"key", "session", "other"}
+	chatOf := func(session, thread, model string) recordingChat {
+		return conversationIdentity{SessionID: session, ThreadID: thread}.recordings("key", model)
+	}
+	chat, other := chatOf("session", "session", "model"), chatOf("session", "session", "other")
 	items := []json.RawMessage{json.RawMessage(`{"role":"user","content":[{"type":"input_audio","audio_url":"data:audio/wav;base64,AA=="}]}`)}
 	_, sums, err := noteAudio(items, nil)
 	if err != nil || len(sums) != 1 {
@@ -217,8 +220,15 @@ func TestOmittedRecordingsAreBoundedAndExpire(t *testing.T) {
 		t.Fatal("an empty memory omits audio")
 	}
 	memory.remember(chat, sums, now)
-	if !notes(chat, now) || notes(other, now) || notes(recordingChat{"key", "fork", "model"}, now) {
+	if !notes(chat, now) || notes(other, now) || notes(chatOf("fork", "fork", "model"), now) || !notes(chatOf("session", "", "model"), now) {
 		t.Fatal("the memory is not limited to its chat")
+	}
+	if !notes(chatOf("session", "sub-agent", "model"), now) {
+		t.Fatal("a sub-agent is asked about what its main chat went on without")
+	}
+	memory.remember(chatOf("main", "sub-agent", "model"), sums, now)
+	if notes(chatOf("main", "main", "model"), now) || notes(chatOf("main", "another", "model"), now) || !notes(chatOf("main", "sub-agent", "model"), now) {
+		t.Fatal("what a sub-agent went on without is not its own")
 	}
 	later := now.Add(omittedRecordingTTL - time.Hour)
 	if !notes(chat, later) || !notes(chat, later.Add(omittedRecordingTTL-time.Hour)) { // Each use starts the time again.
@@ -233,9 +243,9 @@ func TestOmittedRecordingsAreBoundedAndExpire(t *testing.T) {
 		t.Fatal("a heard recording is still omitted")
 	}
 	for i := range maxOmittedChats + 10 {
-		memory.remember(recordingChat{"key", fmt.Sprint(i), "model"}, sums, later.Add(time.Duration(i)*time.Second))
+		memory.remember(chatOf(fmt.Sprint(i), "", "model"), sums, later.Add(time.Duration(i)*time.Second))
 	}
-	if len(memory.chats) > maxOmittedChats || notes(recordingChat{"key", "0", "model"}, later) || !notes(recordingChat{"key", fmt.Sprint(maxOmittedChats + 9), "model"}, later) {
+	if len(memory.chats) > maxOmittedChats || notes(chatOf("0", "", "model"), later) || !notes(chatOf(fmt.Sprint(maxOmittedChats+9), "", "model"), later) {
 		t.Fatalf("%d chats, or the wrong one was dropped", len(memory.chats))
 	}
 }

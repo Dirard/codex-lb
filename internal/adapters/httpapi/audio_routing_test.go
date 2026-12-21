@@ -184,9 +184,11 @@ func (f *audioFixture) set(change func()) {
 	change()
 }
 
+// post sends a turn of a Codex session named after its main thread "one"; other
+// threads are its sub-agents.
 func (f *audioFixture) post(t *testing.T, thread, body string) (int, string) {
 	t.Helper()
-	return liteHTTPPost(t, f.server.URL+"/backend-api/codex/responses", body, http.Header{"Session_id": {"desktop"}, "Thread-Id": {thread}})
+	return liteHTTPPost(t, f.server.URL+"/backend-api/codex/responses", body, http.Header{"Session_id": {"one"}, "Thread-Id": {thread}})
 }
 
 func (f *audioFixture) wantCalls(t *testing.T, want ...string) {
@@ -577,7 +579,7 @@ func TestOwnedCompactionMovesWithItsHistoryAfterAnAudioRefusal(t *testing.T) {
 	if status, body := f.post(t, "one", `{"model":"gpt-6-luna","stream":true,"input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"original"}]}]}`); status != 200 {
 		t.Fatalf("first turn: %d %s", status, body)
 	}
-	headers := http.Header{"Session_id": {"desktop"}, "Thread-Id": {"one"}}
+	headers := http.Header{"Session_id": {"one"}, "Thread-Id": {"one"}}
 	request := `{"model":"gpt-6-luna","input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"original"}]},` +
 		`{"type":"message","role":"assistant","content":[{"type":"output_text","text":"answer 1"}]},{"type":"message","role":"user","content":[` + audioPart + `]}]}`
 	if status, body := liteHTTPPost(t, f.compact.URL+"/backend-api/codex/responses/compact", request, headers); status != 200 {
@@ -642,7 +644,7 @@ func (f *audioFixture) compaction(t *testing.T, thread, extra string, items ...s
 	t.Helper()
 	headers := http.Header{}
 	if thread != "" {
-		headers = http.Header{"Session_id": {"desktop"}, "Thread-Id": {thread}}
+		headers = http.Header{"Session_id": {"one"}, "Thread-Id": {thread}}
 	}
 	return liteHTTPPost(t, f.compact.URL+"/backend-api/codex/responses/compact", `{"model":"gpt-6-luna",`+extra+`"input":[`+strings.Join(items, ",")+`]}`, headers)
 }
@@ -1193,7 +1195,7 @@ func TestChatIsNotAskedAgainAboutOmittedAudio(t *testing.T) {
 	t.Run("learned by a compaction", func(t *testing.T) {
 		f := newAudioFixture(t)
 		f.refuses()
-		status, body := liteHTTPPost(t, f.server.URL+"/backend-api/codex/responses", audioRequest(plainMessage), http.Header{"Session_id": {"desktop"}, "Thread-Id": {"one"}})
+		status, body := liteHTTPPost(t, f.server.URL+"/backend-api/codex/responses", audioRequest(plainMessage), http.Header{"Session_id": {"one"}, "Thread-Id": {"one"}})
 		if status != 200 {
 			t.Fatalf("first turn: %d %s", status, body)
 		}
@@ -1360,4 +1362,51 @@ func TestOmittedAudioDoesNotCount(t *testing.T) {
 		send("", big, goOnMessage, answerMessage(3), goOnMessage)
 		send(fmt.Sprintf(`"previous_response_id":"resp_%d",`, len(f.calls())), goOnMessage)
 	})
+}
+
+// A sub-agent may land on an account that refuses what the main chat's account
+// accepted. Going on without the recording concerns only the sub-agent (R12).
+func TestSubAgentDoesNotTakeARecordingFromItsMainChat(t *testing.T) {
+	const compacted = `{"type":"compaction","encrypted_content":"opaque"}`
+	for name, tc := range map[string]struct {
+		history []string
+		steer   func(*testing.T, *audioFixture)
+	}{
+		"compacted chat": {[]string{compacted, heardMessage}, func(t *testing.T, f *audioFixture) {
+			for id, policy := range map[string]string{"wire-account": "normal", "backup-account": "burn_first"} {
+				account, err := f.store.GetAccount(t.Context(), id)
+				if err != nil {
+					t.Fatal(err)
+				}
+				account.RoutingPolicy = policy
+				if err := f.store.SaveAccount(t.Context(), account); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}},
+		"account full for new threads": {[]string{heardMessage}, func(t *testing.T, f *audioFixture) {
+			reset := time.Now().Add(time.Hour)
+			if err := f.store.SaveAccountQuota(t.Context(), domain.AccountQuota{AccountID: "wire-account", Window: "primary", UsedPercent: 100, ResetAt: &reset, ObservedAt: time.Now()}); err != nil {
+				t.Fatal(err)
+			}
+		}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newAudioFixture(t)
+			f.set(func() { f.refuse = map[string]bool{"backup-account": true} })
+			if status, body := f.post(t, "one", audioRequest(tc.history...)); status != 200 || !strings.Contains(f.lastInput(), audioPart) {
+				t.Fatalf("main chat: %d %s", status, body)
+			}
+			tc.steer(t, f)
+			status, body := f.post(t, "sub-agent", audioRequest(append(slices.Clone(tc.history), goOnMessage)...))
+			f.wantNote(t, status, body)
+			f.once(t, "backup-account", func() (int, string) {
+				return f.post(t, "sub-agent", audioRequest(append(slices.Clone(tc.history), goOnMessage, answerMessage(9), goOnMessage)...))
+			})
+			status, body = f.post(t, "one", audioRequest(append(slices.Clone(tc.history), answerMessage(1), goOnMessage)...))
+			if calls := f.calls(); status != 200 || calls[len(calls)-1] != "wire-account" || !strings.Contains(f.lastInput(), audioPart) || strings.Contains(f.lastInput(), "Audio omitted") {
+				t.Fatalf("the main chat lost its recording: %d %s, %v, upstream %s", status, body, calls, f.lastInput())
+			}
+		})
+	}
 }
