@@ -184,8 +184,8 @@ func compactItemsEqual(a, b []json.RawMessage) bool {
 			continue
 		}
 		// The client keeps its recording; the stored turn has the note (R11).
-		left, leftAudio := audioAsNote(left)
-		right, rightAudio := audioAsNote(right)
+		left, leftAudio := audioAsNote(left, nil)
+		right, rightAudio := audioAsNote(right, nil)
 		if leftAudio == rightAudio || !reflect.DeepEqual(left, right) {
 			return false
 		}

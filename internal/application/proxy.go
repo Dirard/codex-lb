@@ -90,6 +90,7 @@ type Proxy struct {
 	compact             *CodexOperations
 	stateless           statelessResponses
 	audio               audioRefusals
+	omitted             omittedRecordings // Recordings that chats went on without.
 
 	// sessions closes when drain or retirement began: long-lived client
 	// sessions end at their next idle point. Retirement alone keeps admission
@@ -220,6 +221,17 @@ func (p *Proxy) Respond(ctx context.Context, options ResponseOptions, body json.
 		affinity, err = lookupRequestAffinity(ctx, p.store, key.ID, options.identity(), options.ClientAffinity, request, settings)
 		if err != nil {
 			return ResponseResult{}, err
+		}
+	}
+	// After the affinity lookup, whose key may depend on the original input, and
+	// before the choice of an account, which old recordings must not affect.
+	recordings := options.identity().recordings(key.ID, request.Model)
+	if err := p.omitted.apply(recordings, &request, time.Now()); err != nil {
+		return ResponseResult{}, err
+	}
+	if len(request.Omitted) != 0 && owner != nil {
+		if stored, loadErr := storedHistory.get(); loadErr == nil {
+			request.includeHistoryAudio(stored)
 		}
 	}
 	var pinned domain.Account
@@ -553,8 +565,14 @@ func (p *Proxy) Respond(ctx context.Context, options ResponseOptions, body json.
 		audioRefused := audioInputRefused(callErr)
 		if audioRefused {
 			p.audio.remember(account, request.Model, time.Now())
-		} else if request.RequiresAudio && callErr == nil && !result.Failed {
-			p.audio.forget(account, request.Model)
+		} else if callErr == nil && !result.Failed {
+			p.omitted.remember(recordings, request.Omitted, time.Now())
+			if request.RequiresAudio {
+				p.audio.forget(account, request.Model)
+				if err := request.loadInput(); err == nil {
+					p.omitted.forget(recordings, request.Input, time.Now()) // Also its earlier copies.
+				}
+			}
 		}
 		safeZero := !output.visible && !result.OutputObserved && uncharged && (quota || audioRefused || imageLimitRefusal(result, callErr) || missingPreviousResponse(result, callErr))
 		plan, settleErr := p.settlement(id, options, account, request, price, result, callErr, safeZero, started, attemptAt, queueMS, output.firstEventMS, output.firstTokenMS)

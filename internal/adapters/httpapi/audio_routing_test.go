@@ -1103,3 +1103,152 @@ func TestSecurityWorkTurnContinuesWithoutOldAudio(t *testing.T) {
 	}
 	f.wantCalls(t, "wire-account", "wire-account", "wire-account")
 }
+
+const otherAudioPart = `{"type":"input_audio","audio_url":"data:audio/wav;base64,BBBB"}`
+
+var otherHeardMessage = strings.Replace(heardMessage, audioPart, otherAudioPart, 1)
+
+// accepts lets every account take audio and ends the hour in which
+// wire-account counts as refusing, through a chat of another session.
+func (f *audioFixture) accepts(t *testing.T) {
+	t.Helper()
+	f.set(func() { f.refuse = map[string]bool{} })
+	status, body := liteHTTPPost(t, f.server.URL+"/backend-api/codex/responses", audioRequest(otherHeardMessage), http.Header{"Session_id": {"other"}, "Thread-Id": {"other"}})
+	if calls := f.calls(); status != 200 || calls[len(calls)-1] != "wire-account" || !strings.Contains(f.lastInput(), otherAudioPart) {
+		t.Fatalf("accepted recording: %d %s %v", status, body, calls)
+	}
+}
+
+func (f *audioFixture) refuses() {
+	f.set(func() { f.refuse = map[string]bool{"wire-account": true, "backup-account": true} })
+}
+
+// once checks that the request was answered with a note by one attempt.
+func (f *audioFixture) once(t *testing.T, account string, send func() (int, string)) {
+	t.Helper()
+	before := len(f.calls())
+	status, body := send()
+	f.wantNote(t, status, body)
+	if calls := f.calls()[before:]; !slices.Equal(calls, []string{account}) {
+		t.Fatalf("attempts: %v, want one on %s", calls, account)
+	}
+}
+
+// Codex sends the raw recording in every request. A chat that went on without
+// it is not asked about it again, whatever the accounts take by then (R12).
+func TestChatIsNotAskedAgainAboutOmittedAudio(t *testing.T) {
+	const firstTurn = 3 // Both accounts refuse, then the note.
+	noted := func(t *testing.T) *audioFixture {
+		f := newAudioFixture(t)
+		f.refuses()
+		status, body := f.post(t, "one", audioRequest(heardMessage, goOnMessage))
+		f.wantNote(t, status, body)
+		if calls := f.calls(); len(calls) != firstTurn {
+			t.Fatalf("first turn: %v", calls)
+		}
+		return f
+	}
+	next := func(f *audioFixture, t *testing.T, items ...string) func() (int, string) {
+		return func() (int, string) {
+			return f.post(t, "one", audioRequest(append([]string{heardMessage, goOnMessage, answerMessage(firstTurn), goOnMessage}, items...)...))
+		}
+	}
+	t.Run("after the hour, still refused", func(t *testing.T) {
+		f := noted(t)
+		f.accepts(t)
+		f.refuses()
+		f.once(t, "wire-account", next(f, t))
+		f.once(t, "wire-account", next(f, t))
+	})
+	t.Run("after the hour, accepted again", func(t *testing.T) {
+		f := noted(t)
+		f.accepts(t)
+		f.once(t, "wire-account", next(f, t))
+	})
+	t.Run("a sub-agent of the chat", func(t *testing.T) {
+		f := noted(t)
+		f.accepts(t)
+		f.refuses()
+		f.once(t, "wire-account", func() (int, string) {
+			return f.post(t, "sub-agent", audioRequest(heardMessage, goOnMessage))
+		})
+	})
+	t.Run("compaction", func(t *testing.T) {
+		f := noted(t)
+		f.accepts(t)
+		f.refuses()
+		f.once(t, "wire-account", func() (int, string) {
+			return f.compaction(t, "one", "", heardMessage, goOnMessage, answerMessage(firstTurn), goOnMessage)
+		})
+	})
+	t.Run("learned by a compaction", func(t *testing.T) {
+		f := newAudioFixture(t)
+		f.refuses()
+		status, body := liteHTTPPost(t, f.server.URL+"/backend-api/codex/responses", audioRequest(plainMessage), http.Header{"Session_id": {"desktop"}, "Thread-Id": {"one"}})
+		if status != 200 {
+			t.Fatalf("first turn: %d %s", status, body)
+		}
+		status, body = f.compaction(t, "one", "", plainMessage, answerMessage(1), heardMessage)
+		f.wantNote(t, status, body)
+		f.accepts(t)
+		f.refuses()
+		f.once(t, "wire-account", func() (int, string) { return f.post(t, "one", audioRequest(plainMessage, heardMessage, goOnMessage)) })
+	})
+	t.Run("a new recording is offered", func(t *testing.T) {
+		f := noted(t)
+		f.accepts(t)
+		status, body := next(f, t, answerMessage(4), otherHeardMessage)()
+		if input := f.lastInput(); status != 200 || strings.Count(input, "Audio omitted") != 1 || strings.Contains(input, audioPart) || !strings.Contains(input, otherAudioPart) {
+			t.Fatalf("new recording: %d %s, upstream %s", status, body, input)
+		}
+		f.refuses()
+		if status, body := next(f, t, answerMessage(4), otherHeardMessage)(); status != 400 || !strings.Contains(body, audioRefusalText) {
+			t.Fatalf("new recording nobody takes: %d %s", status, body)
+		}
+	})
+	t.Run("the same recording sent again", func(t *testing.T) {
+		f := noted(t)
+		f.accepts(t)
+		again := []string{answerMessage(4), heardMessage}
+		if status, body := next(f, t, again...)(); status != 200 || strings.Count(f.lastInput(), audioPart) != 1 || strings.Count(f.lastInput(), "Audio omitted") != 1 {
+			t.Fatalf("repeated recording: %d %s, upstream %s", status, body, f.lastInput())
+		}
+		// The model heard it, so the chat keeps it from now on.
+		if status, body := next(f, t, append(again, answerMessage(5), goOnMessage)...)(); status != 200 || strings.Contains(f.lastInput(), "Audio omitted") || strings.Count(f.lastInput(), audioPart) != 2 {
+			t.Fatalf("heard recording: %d %s, upstream %s", status, body, f.lastInput())
+		}
+	})
+	t.Run("another session", func(t *testing.T) {
+		f := noted(t)
+		f.accepts(t)
+		status, body := liteHTTPPost(t, f.server.URL+"/backend-api/codex/responses", audioRequest(heardMessage, goOnMessage), http.Header{"Session_id": {"third"}, "Thread-Id": {"third"}})
+		if status != 200 || !strings.Contains(f.lastInput(), audioPart) {
+			t.Fatalf("a chat that heard nothing yet: %d %s, upstream %s", status, body, f.lastInput())
+		}
+	})
+}
+
+// The owner record of a chat can be evicted. The chat then stays with its
+// prompt cache: recordings it already lives without must not steer it away.
+func TestOmittedAudioDoesNotChangeTheAccount(t *testing.T) {
+	f := newAudioFixture(t)
+	bound := func(items ...string) string {
+		return strings.Replace(audioRequest(append([]string{`{"type":"compaction","encrypted_content":"opaque"}`, heardMessage, goOnMessage}, items...)...), `"stream":true`, `"stream":true,"prompt_cache_key":"one"`, 1)
+	}
+	status, body := f.post(t, "one", bound())
+	f.wantNote(t, status, body)
+	f.wantCalls(t, "wire-account", "wire-account")
+	ctx := context.Background()
+	owner, err := f.store.GetContinuation(ctx, "wire-key", "resp_2", time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	owner.ResponseID = "resp_unrelated"
+	if err := f.store.SaveContinuation(ctx, owner, domain.ContinuationBounds{MaxRecords: 1, MaxContextBytes: 1 << 20}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.store.GetContinuation(ctx, "wire-key", "resp_2", time.Now()); err == nil {
+		t.Fatal("the owner record is still there")
+	}
+	f.once(t, "wire-account", func() (int, string) { return f.post(t, "one", bound(answerMessage(2), goOnMessage)) })
+}
