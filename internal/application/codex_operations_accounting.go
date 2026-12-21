@@ -189,7 +189,7 @@ func (s *CodexOperations) billedAdmitted(
 			event.ErrorCode = "upstream_error"
 		}
 	}
-	safeZero := quotaRefused && !known && !result.UsageReported && !result.OutputObserved
+	safeZero := (quotaRefused || audioInputRefused(callErr)) && !known && !result.UsageReported && !result.OutputObserved
 	if !known && (result.UsageReported || result.OutputObserved) || operationUsageUncertain(result.Status, known, callErr) && !safeZero {
 		if err := retainUncertainUsage(ctx, s.store, id); err != nil {
 			return CodexOperationResult{}, err

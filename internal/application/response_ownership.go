@@ -28,7 +28,10 @@ func (p *Proxy) resolveOwner(ctx context.Context, options ResponseOptions, reque
 		return resolved, nil, err
 	}
 	owner := resolved.Owner
-	if owner == nil || len(owner.ContextEncrypted) == 0 {
+	// Without previous_response_id the request is the complete conversation,
+	// even when a thread alias names its owner; adding the stored history would
+	// double it (specs/audio-capable-routing.md R8).
+	if request.Previous == "" || owner == nil || len(owner.ContextEncrypted) == 0 {
 		return resolved, nil, nil
 	}
 	encrypted := owner.ContextEncrypted
@@ -245,6 +248,12 @@ func (p *Proxy) accountCandidates(ctx context.Context, keyID string, request *re
 		}
 		return nil, domain.ErrNoAccounts
 	}
+	if request.RequiresAudio {
+		choices = p.audio.accepting(choices, model, now, request.SkipAudioRefusers)
+		if len(choices) == 0 {
+			return nil, domain.ErrNoAccounts
+		}
+	}
 	return choices, nil
 }
 
@@ -285,8 +294,9 @@ func (p *Proxy) continuationPlan(options ResponseOptions, request responseReques
 	// A same-owner follow-up can still work in the provider's live session after
 	// local history was evicted. Its new tail must not become a supposedly full
 	// conversation for a later cross-account replay.
-	// An unreadable stored history makes the new tail just as incomplete.
-	valid = valid && historyComplete && (request.Previous == "" || previous != nil && len(previous.ContextEncrypted) != 0)
+	// An unreadable stored history makes the new tail just as incomplete, and so
+	// does a provider-side conversation, whose earlier turns only the provider has.
+	valid = valid && historyComplete && !providerConversationBound(request.Object["conversation"]) && (request.Previous == "" || previous != nil && len(previous.ContextEncrypted) != 0)
 	items := append(slices.Clone(history.Items), request.Input...)
 	items = append(items, response.Output...)
 	now := time.Now().UTC()

@@ -36,6 +36,8 @@ func TestPreludeEncryptedAnonymousReplayAndCleanup(t *testing.T) {
 	}
 	big, _ := json.Marshal(map[string]string{"context": string(bytes.Repeat([]byte("synthetic-private-context"), 8192))})
 	want := []application.ResponseEvent{
+		{Type: "codex.rate_limits", Data: json.RawMessage(`{"type":"codex.rate_limits"}`)},
+		{Type: "codex.response.metadata", Data: json.RawMessage(`{"type":"codex.response.metadata"}`)},
 		{Type: "response.created", Data: big},
 		{Type: "response.in_progress", Data: json.RawMessage(`{"type":"response.in_progress"}`)},
 	}

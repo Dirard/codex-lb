@@ -106,6 +106,10 @@ func compactNeutralContent(raw json.RawMessage, assistant bool) bool {
 			if !replayFields(part, "type", "detail", "image_url") || !compactNeutralURL(compactString(part["image_url"]), true) {
 				return false
 			}
+		case "input_audio": // Inline only: an uploaded file belongs to its account.
+			if !replayFields(part, "type", "audio_url") || !strings.HasPrefix(compactString(part["audio_url"]), "data:audio/") {
+				return false
+			}
 		case "input_file":
 			if !replayFields(part, "type", "filename", "file_data", "file_url") {
 				return false

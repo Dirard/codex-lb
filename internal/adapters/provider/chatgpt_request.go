@@ -49,6 +49,9 @@ func (a *Adapter) callChatGPT(ctx context.Context, target *upstream.Target, body
 		if err == nil && !result.Failed && !clientStream {
 			result.Response, err = output.fill(result.Response)
 		}
+		if err != nil || result.Failed {
+			err = chatGPTAudioRefusal(err, result.Response)
+		}
 		return result, err
 	}
 	result, callErr := send()
@@ -99,6 +102,29 @@ func chatGPTAudioLimit(err error, body json.RawMessage) error {
 		return errors.Join(err, &application.ProxyError{Status: 400, Code: failure.Code, Param: "input", Message: message})
 	}
 	return err
+}
+
+// chatGPTAudioRefusal recognizes the exact refusal of audio input by one
+// account (specs/audio-capable-routing.md R1). The catalog advertises audio for
+// such accounts too. Other errors are returned unchanged.
+func chatGPTAudioRefusal(err error, body json.RawMessage) error {
+	var failure *application.ProviderFailure
+	if err != nil && (!errors.As(err, &failure) || failure.Code != "invalid_value" ||
+		failure.Status != 0 && failure.Status != 400 && failure.Status != 422) {
+		return err
+	}
+	var envelope struct {
+		Error struct{ Type, Code, Param, Message string }
+	}
+	if json.Unmarshal(body, &envelope) != nil {
+		return err
+	}
+	detail := envelope.Error
+	if detail.Code != "invalid_value" || detail.Type != "" && detail.Type != "invalid_request_error" ||
+		detail.Param != "" && detail.Param != "input" || strings.TrimSpace(detail.Message) != application.AudioRefusalMessage {
+		return err
+	}
+	return application.AudioRefusal()
 }
 
 func (a *Adapter) chatGPTWireBody(target *upstream.Target, body json.RawMessage, trustedLite bool) (json.RawMessage, error) {

@@ -44,11 +44,7 @@ func (s *CodexOperations) compactReplay(ctx context.Context, prepared, original 
 			return nil, replayUnavailable() // Trim/image elision severed full-resend evidence.
 		}
 		if len(owner.ContextEncrypted) != 0 {
-			if s.cipher == nil {
-				return nil, replayUnavailable()
-			}
-			plain, err := s.cipher.Decrypt(owner.ContextEncrypted)
-			if err != nil || len(plain) > maxReplayBytes || json.Unmarshal(plain, &history) != nil {
+			if history, err = s.storedContext(owner); err != nil {
 				return nil, replayUnavailable()
 			}
 			if accountBoundItems(history.Items) || !compactNeutralItems(history.Items) {
@@ -85,6 +81,31 @@ func (s *CodexOperations) compactReplay(ctx context.Context, prepared, original 
 	}
 	object["input"], _ = json.Marshal(input)
 	return json.Marshal(object)
+}
+
+func (s *CodexOperations) storedContext(owner *domain.Continuation) (history responseContext, err error) {
+	if s.cipher == nil || len(owner.ContextEncrypted) == 0 {
+		return history, errInvalidStoredContinuation
+	}
+	plain, err := s.cipher.Decrypt(owner.ContextEncrypted)
+	if err != nil || len(plain) > maxReplayBytes || json.Unmarshal(plain, &history) != nil {
+		return history, errInvalidStoredContinuation
+	}
+	return history, nil
+}
+
+// ownConversation is the complete conversation of a compaction that names
+// previous_response_id, for the account that already holds it.
+func (s *CodexOperations) ownConversation(prepared json.RawMessage, owner *domain.Continuation) (json.RawMessage, error) {
+	history, err := s.storedContext(owner)
+	if err != nil {
+		return nil, err
+	}
+	request := responseRequest{DeferredInput: true}
+	if err := json.Unmarshal(prepared, &request.Object); err != nil {
+		return nil, err
+	}
+	return ownBody(request, history)
 }
 
 func compactReplayFields(object map[string]json.RawMessage) bool {
@@ -156,7 +177,16 @@ func compactItemsEqual(a, b []json.RawMessage) bool {
 			decoder.UseNumber()
 			return decoder.Decode(into) == nil
 		}
-		if !decode(a[i], &left) || !decode(b[i], &right) || !reflect.DeepEqual(left, right) {
+		if !decode(a[i], &left) || !decode(b[i], &right) {
+			return false
+		}
+		if reflect.DeepEqual(left, right) {
+			continue
+		}
+		// The client keeps its recording; the stored turn has the note (R11).
+		left, leftAudio := audioAsNote(left)
+		right, rightAudio := audioAsNote(right)
+		if leftAudio == rightAudio || !reflect.DeepEqual(left, right) {
 			return false
 		}
 	}
