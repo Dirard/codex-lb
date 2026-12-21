@@ -196,8 +196,8 @@ internal/adapters/httpapi/capability_proxy_test.go
 2. [x] `previous_response_not_found` for a missing history (R4) and complete compactions (R5) with route tests.
 3. [x] OpenSpec change `keep-chat-account`; migration 58 and eviction (R6, R7) with tests.
 4. [x] Gone owners, metered models and lapsed marks (R8 to R11) with route tests.
-5. [ ] New tests proven against the previous code; review; gates.
-6. [ ] AGENTS.md invariant, release notes, go-v1.25.3.
+5. [x] New tests proven against the previous code; two reviews; gates.
+6. [x] AGENTS.md invariant, release notes, go-v1.25.3.
 7. [ ] After the owner updates the server: check that records live for hours and that a quota refusal moves Codex chats.
 
 ## Open questions
@@ -213,3 +213,5 @@ None.
 - 2026-12-21: Unknown tools do not stop a move. The former allow list was outdated by a new Codex version without anyone noticing, and a provider refuses a tool that it does not know before anything runs.
 - 2026-12-21: The first review (4 reviewers, 4 skeptics) confirmed 32 of 38 findings, several of them twice. The fixes replaced single exceptions with R8 to R10 as they stand. Refuted or left as they are: a running turn whose account was deleted still fails once, one session ID for unrelated conversations keeps one account, and transcription in a chat of a model source is unchanged.
 - 2026-12-21: The second review (2 reviewers, 2 skeptics) confirmed all 7 findings on the reworked code, among them the catalog that forgets exhausted accounts. On origin/main the same gap refused every chat of an exhausted account with 409 `previous_response_owner_unavailable` after the next catalog refresh.
+- 2026-12-21: The installed Codex 0.177.3 ran a task with a tool call against a local stub whose first account ran out of quota in the middle of the turn. On origin/main it reconnected five times over WebSocket and five times over HTTP and ended with 409 `quota_failover_requires_context`, exactly as on production on 2026-12-17. With this change the task finished on the second account, both with the stored history and without it (`previous_response_not_found`, then a full resend).
+- 2026-12-21: Migration 58 took 0.18 s on 4096 records with 130 MB of histories read from disk.

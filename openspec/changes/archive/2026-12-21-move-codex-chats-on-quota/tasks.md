@@ -7,4 +7,4 @@
 ## 2. Verification
 
 - [x] 2.1 Route tests over HTTP, WebSocket and compaction, proven against the previous code.
-- [ ] 2.2 Review, gates and strict OpenSpec validation.
+- [x] 2.2 Review, gates and strict OpenSpec validation.

@@ -7,4 +7,4 @@
 ## 2. Verification
 
 - [x] 2.1 Storage, application and route tests, proven against the previous code.
-- [ ] 2.2 Review, gates and strict OpenSpec validation.
+- [x] 2.2 Review, gates and strict OpenSpec validation.

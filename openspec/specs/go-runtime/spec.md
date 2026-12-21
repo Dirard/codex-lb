@@ -420,7 +420,15 @@ New unowned requests SHALL apply key-scoped typed locality hints without weakeni
 
 ### Requirement: Preserve active owner continuity and distinguish quota errors
 
-A permitted established Codex continuation SHALL remain on its owner when quota telemetry reports zero remaining but upstream has not rejected it for quota. This exception MUST NOT make new sessions eligible or bypass authorization, revocation or account policy. Active cross-account continuation SHALL occur only after a classified upstream quota failure or a classified upstream refusal of audio input, and only with safe reconstructible context inside the allowed key/group/model scope. Local capacity errors, transport timeouts and arbitrary HTTP 429 responses MUST NOT be treated as quota proof. Account-scoped files, turn state and previous-response IDs MUST NOT be reused under a different owner.
+A permitted established Codex continuation SHALL remain on its owner when quota telemetry reports zero remaining but upstream has not rejected it for quota. This exception MUST NOT make new sessions eligible or bypass authorization, revocation or account policy. Active cross-account continuation SHALL occur only after a classified upstream quota failure or a classified upstream refusal of audio input, or when the key can no longer use the owner's account, and only with safe reconstructible context inside the allowed key/group/model scope. Local capacity errors, transport timeouts and arbitrary HTTP 429 responses MUST NOT be treated as quota proof. Account-scoped files, turn state and previous-response IDs MUST NOT be reused under a different owner.
+
+The key can no longer use an account that is outside the key's current scope, paused, deactivated, without credentials or replaced by another incarnation or route. A conversation of such an owner SHALL be treated as one without an owner in every Codex operation, except that a Responses turn or a compaction SHALL select only accounts of the same provider. The new account SHALL receive the complete request without the former account's turn state and encrypted reasoning, and otherwise as the client sent it. Records of such accounts SHALL be ignored before owners are compared. A request that names `previous_response_id` of such an owner SHALL receive 409 `previous_response_not_found`. A request that refers to files or other state of the former account, or that names a response bound to it, SHALL receive 409 `previous_response_owner_unavailable`; a file of another usable account SHALL decide the account. A storage error during this check SHALL reach the client as it is. A conversation that requires a capability SHALL stay with its owner, also in a direct compaction.
+
+The same SHALL apply to a request for a model or service tier that the owner's plan does not serve, and to a switch of the conversation to a separately metered model while the owner is blocked for that model, except that a sticky-only owner SHALL keep the conversation on such a switch. The conversation SHALL NOT be sent back to an owner that lacks the model or tier. An owner that the model catalog does not cover, for example because its quota is exhausted, SHALL NOT count as lacking them.
+
+A quota mark of a conversation SHALL count only while its account is blocked for the requested model, judged like the selection of new requests, purchased credits and separate quotas included.
+
+A turn state that the proxy made for a connection SHALL NOT conflict with the record of the thread, session or named response; that record SHALL win.
 
 #### Scenario: Shared process identity is not shared logical-thread ownership
 - **WHEN** separate logical Thread-Id values share a process Session_id
@@ -463,6 +471,31 @@ A permitted established Codex continuation SHALL remain on its owner when quota 
 - **WHEN** a failed reservation attempts to mark a logical session already saved by a newer reservation on the same account
 - **THEN** the older refusal SHALL NOT change that session's quota flag
 - **AND** the current generation's failed reservation can still mark quota refusal after settlement, but another key/account or an unsettled reservation cannot do so
+
+#### Scenario: The account of a chat is gone
+- **GIVEN** the account that owns a chat was paused, deactivated or removed from the key
+- **WHEN** the next complete turn or compaction of the chat arrives
+- **THEN** another permitted account of the same provider answers it without the former account's turn state and encrypted reasoning
+- **AND** the chat stays on that account, also after the former one returns
+
+#### Scenario: A WebSocket turn names a response of a gone account
+- **WHEN** a turn names a response whose account the key can no longer use
+- **THEN** the client receives `previous_response_not_found` before any dispatch and its complete conversation is answered by another account
+
+#### Scenario: The plan of the account does not include the model
+- **GIVEN** the plan of the account that owns a chat was downgraded, or the user picks a model or tier that it does not include
+- **WHEN** another permitted account of the same provider serves the request
+- **THEN** that account answers the next complete turn or compaction of the chat
+
+#### Scenario: The catalog forgets an exhausted account
+- **GIVEN** the account of a chat is out of quota and a catalog refresh read only the active accounts
+- **WHEN** the next turn of the chat arrives
+- **THEN** it is sent to that account, whose refusal moves the chat or, for a sticky-only account, reaches the client
+
+#### Scenario: The only account recovers from a quota refusal
+- **GIVEN** the only permitted account refused a chat for quota
+- **WHEN** the account becomes active again or gets usable credits
+- **THEN** the next turn of the chat is sent to it
 
 ### Requirement: Recover quota-blocked accounts after provider-side resets
 Fresh usage refresh SHALL recover quota-blocked ChatGPT accounts when the backend explicitly reports `rate_limit.allowed=true` and `limit_reached=false` and all governing quota windows are complete and available. Recovery SHALL NOT require a changed reset deadline, a prior exhausted sample or a legacy block timestamp. It SHALL preserve account incarnation, newer provider outcomes and administrator policy.
@@ -3581,3 +3614,53 @@ A recording that a chat went on without SHALL stay omitted in that chat: after a
 #### Scenario: A sticky-only owner refuses audio
 - **WHEN** the owner of the conversation is sticky-only and refuses a recording in the current message
 - **THEN** the client receives the refusal and no other account is asked
+
+### Requirement: A current Codex chat can move between ChatGPT accounts
+
+A conversation SHALL be portable between ChatGPT accounts when it holds only messages, answered tool calls with one or more outputs, tool bundles, `configuration_update`, `web_search_call`, `tool_search_call`, `tool_search_output`, `image_generation_call`, `function_call_output` with a name and without a call, `agent_message` and `compaction`, `compaction_summary` or `context_compaction` with encrypted content. The encrypted parts of agent messages and compaction items SHALL be sent to the new account; encrypted reasoning SHALL NOT. A tool declaration SHALL be treated as data unless it names a file store, a container, a file or an MCP connector.
+
+References to files, containers, vector stores and stored items, provider-side conversations, connector tools, unknown items and incomplete tool calls SHALL keep the conversation on its account after a quota refusal. A text, a name or a path that begins like a file ID SHALL NOT count as a reference. A conversation of a model source SHALL NOT move with encrypted items.
+
+A request without `previous_response_id`, and a compaction without it, SHALL be judged by its own content. A response that was bound to its account SHALL bind only a request that names it. A compaction SHALL move with its tools and other request settings. When an account lost only its upstream session, the turn SHALL be rebuilt for the same account with its own encrypted reasoning.
+
+When the owner refuses quota for a request that names `previous_response_id` and the conversation cannot be rebuilt from the stored history, the client SHALL receive 409 `previous_response_not_found`, unless the request or the named response is bound to the account; then it SHALL receive 409 `quota_failover_requires_context`. The message of the latter SHALL name the reason without quoting content.
+
+#### Scenario: The account of a Codex chat runs out of quota
+- **GIVEN** a chat with namespaced tools, a compacted past, an encrypted message of another agent and encrypted reasoning
+- **WHEN** its account refuses the next turn for quota before any output and another permitted account is available
+- **THEN** the other account answers the turn and receives the conversation once, with the compacted past and the agent message and without the reasoning
+- **AND** the next turn of the chat goes to that account
+
+#### Scenario: Codex compacts in the middle of a turn
+- **WHEN** a compaction without `previous_response_id` ends with tool results and its account refuses quota
+- **THEN** another permitted account compacts the same prepared input
+
+#### Scenario: The stored history is gone
+- **WHEN** a WebSocket turn names a response whose history is not stored and the account refuses quota
+- **THEN** the client receives `previous_response_not_found`
+- **AND** the resent complete conversation is answered by another permitted account
+
+#### Scenario: The chat refers to state of its account
+- **WHEN** the conversation contains an uploaded file or a stored item and the account refuses quota
+- **THEN** the client receives 409 `quota_failover_requires_context` with the reason and no other account is asked
+
+#### Scenario: An earlier answer was bound
+- **WHEN** an earlier turn referred to state of the account and a later complete request does not
+- **THEN** the later turn and its continuations can move
+
+#### Scenario: The account lost its session
+- **WHEN** a turn names a response that its account no longer knows and the complete history is stored
+- **THEN** the same account receives the whole conversation, including the encrypted reasoning it produced
+
+### Requirement: The record of a chat's account outlives its history
+
+The records that bind a thread, a session or a turn state to an account SHALL be kept for 24 hours after the last accounted turn. When stored histories exceed 128 MiB, only the oldest records that hold a history SHALL be removed. The runtime SHALL keep at most 32768 records and remove the oldest beyond that. A record MUST NOT be removed by the request that saves it, and neither the search for the oldest history nor the retention of reservations may read all records.
+
+#### Scenario: Other chats fill the space of histories
+- **WHEN** a chat pauses while other chats store more than 128 MiB of histories
+- **THEN** its next complete turn within 24 hours goes to the account that answered it before
+- **AND** a request that names a response whose history was removed receives `previous_response_not_found`
+
+#### Scenario: Upgrade from schema 57
+- **WHEN** a runtime with schema 58 opens a database of schema 57
+- **THEN** it adds two indexes while the previous version may still serve, and keeps every record
