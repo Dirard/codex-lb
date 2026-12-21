@@ -1,6 +1,7 @@
 package application
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
@@ -87,9 +88,14 @@ func (p *Proxy) accountCandidates(ctx context.Context, keyID string, request *re
 		if err != nil && !errors.Is(err, domain.ErrNoAccounts) {
 			return nil, err
 		}
-		if err != nil || scoped.Provider != owner.ProviderID || !heldBy(*owner, scoped) || switchesQuota(owner.Model, model) && !scoped.StickyOnly {
+		if err != nil || scoped.Provider != owner.ProviderID || !heldBy(*owner, scoped) {
 			p.retireRequiredSocket(route, owner.AccountID, keyID)
 			return nil, ownerUnavailable()
+		}
+		if switchesQuota(owner.Model, model) && !scoped.StickyOnly {
+			if blocked, err := p.quotaBlocked(ctx, scoped, model); err != nil || blocked {
+				return nil, cmp.Or(err, ownerUnavailable())
+			}
 		}
 		if request.CompactionTrigger && scoped.Kind != domain.AccountChatGPT {
 			return nil, compactionUnsupported()

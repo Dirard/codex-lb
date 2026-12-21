@@ -42,7 +42,7 @@ func (p *Proxy) quotaBlocked(ctx context.Context, account domain.Account, model 
 	if definition, metered := domain.AdditionalQuotaForModel(model); metered && account.Kind == domain.AccountChatGPT {
 		applies, eligibility, primary, secondary := additionalQuotaEligibility(account, definition, state.Additional, false, now)
 		if applies {
-			return eligibility != "eligible" || state.RefusalAt != nil && !additionalQuotaBlockRecovered(state.RefusalAt, primary, secondary, now), nil
+			return eligibility != "eligible" || account.Status == domain.AccountQuotaExceeded && !additionalQuotaBlockRecovered(state.RefusalAt, primary, secondary, now), nil
 		}
 	}
 	return account.Status != domain.AccountActive && EffectiveAccountQuotaStatus(account, state.Quotas, state.Credits, state.RefusalAt, now) != domain.AccountActive, nil

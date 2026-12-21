@@ -84,7 +84,9 @@ func filterCatalogAccounts(policy ModelCatalogRoutingPolicy, request *responseRe
 
 // FilterAccounts is the integration hook for response account selection. It
 // never re-balances an established owner: when EstablishedOwnerID is set, that
-// one account is either authorized by current catalog evidence or removed.
+// one account is either authorized by current catalog evidence or removed. The
+// catalog is read only from active accounts, so an exhausted or just recovered
+// owner may be missing from it; that is no evidence against the owner.
 func (s *ModelCatalogService) FilterAccounts(selection ModelCatalogSelection) ModelCatalogSelectionResult {
 	result := ModelCatalogSelectionResult{EffectiveTier: selection.ServiceTier}
 	snapshot := s.Snapshot()
@@ -92,6 +94,9 @@ func (s *ModelCatalogService) FilterAccounts(selection ModelCatalogSelection) Mo
 	if selection.RequireResponsesLite && catalogRejectsResponsesLite(snapshot, selection.Model) {
 		result.ResponsesLiteMismatch = true
 		return result
+	}
+	if owner := selection.EstablishedOwnerID; owner != "" && snapshot != nil && snapshot.AccountPlans[owner] == "" {
+		snapshot = nil // It says nothing about this account.
 	}
 	result.Authoritative = snapshot != nil && snapshot.AccountCatalogsComplete
 	if result.Authoritative {

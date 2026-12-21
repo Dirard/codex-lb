@@ -21,10 +21,13 @@ var codexChat = []string{
 	`{"type":"function_call_output","id":"fco_1","call_id":"c1","output":[{"type":"input_text","text":"spawned"}]}`,
 	`{"type":"agent_message","id":"amsg_1","author":"/root/helper","recipient":"/root","content":[{"type":"input_text","text":"Payload:"},{"type":"encrypted_content","encrypted_content":"encrypted-report"}]}`,
 	`{"type":"web_search_call","id":"ws_1","status":"completed","action":{"type":"search","query":"weather"}}`,
+	`{"type":"custom_tool_call","call_id":"x1","name":"exec","input":"notify('half way')"}`,
+	`{"type":"custom_tool_call_output","call_id":"x1","output":"done"}`,
+	`{"type":"custom_tool_call_output","call_id":"x1","name":"exec","output":"half way"}`,
 	`{"type":"function_call_output","name":"file_search","output":"file_upload.go is broken"}`,
 }
 
-var portableParts = []string{"defer_loading", "compacted-past", "configuration_update", "ask an agent", "encrypted-task", "encrypted_function_args", "spawned", "/root/helper", "encrypted-report", "weather", "file_upload.go"}
+var portableParts = []string{"defer_loading", "compacted-past", "configuration_update", "ask an agent", "encrypted-task", "encrypted_function_args", "spawned", "/root/helper", "encrypted-report", "weather", "file_upload.go", "\"half way\""}
 
 func (f *audioFixture) wantPortable(t *testing.T, status int, body string) {
 	t.Helper()

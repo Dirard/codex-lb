@@ -60,6 +60,7 @@ A conversation SHALL be portable between ChatGPT accounts when it contains only 
 - `compaction`, `compaction_summary` and `context_compaction` with their encrypted content.
 - `configuration_update`, `web_search_call`, `tool_search_call`, `tool_search_output` and `image_generation_call`.
 - `function_call_output` with a name and without a call, which Codex uses for untrusted context.
+- Several outputs of one answered call, which a Codex script adds with `notify`.
 
 The encrypted parts of agent messages and compaction items SHALL be kept. Encrypted reasoning SHALL be dropped as before. Conversations of a model source SHALL NOT move with encrypted items, because the check covered only ChatGPT accounts.
 
@@ -145,13 +146,13 @@ When the key can no longer use the owner's account, or the account was replaced,
 - The next record SHALL bind the chat to the new account.
 - When only another provider serves the requested model, the client SHALL receive 400 `model_not_available` as for a live owner.
 
-This applies to turns, compaction and the other Codex operations. A storage error, a busy account or an exhausted quota SHALL NOT count as gone. A request that refers to files or other state of the former account SHALL get 409 `previous_response_owner_unavailable` as before; a file of another usable account SHALL decide the account. A conversation that requires a capability SHALL stay with its owner.
+This applies to turns, compaction and the other Codex operations. A storage error, a busy account or an exhausted quota SHALL NOT count as gone. A request that refers to files or other state of the former account SHALL get 409 `previous_response_owner_unavailable` as before; a file of another usable account SHALL decide the account. A conversation that requires a capability SHALL stay with its owner, in a direct compaction as well. When the new account refuses quota or audio, the search SHALL go on with the same request.
 
   R9:
 A request that names `previous_response_id` of such an owner SHALL get 409 `previous_response_not_found`, so that the client resends the conversation, unless that response is bound to the account.
 
   R10:
-R8 and R9 SHALL also apply when the owner's plan does not serve the requested model or tier, and when a chat switches to a separately metered model. In the second case the former account SHALL be preferred while its quota for that model allows, and a sticky-only account SHALL keep the chat.
+R8 and R9 SHALL also apply when the owner's plan does not serve the requested model or tier; the chat SHALL NOT be sent back to that account. They SHALL apply to a switch to a separately metered model when the owner is blocked for that model; a sticky-only account SHALL keep the chat. An owner that is missing from the model catalog SHALL be kept, because the catalog is read from active accounts only and says nothing about an exhausted one.
 
   R11:
 A quota mark SHALL hold only while the account is blocked for the requested model, judged by the evidence that selection uses, credits and separate quotas included. After that the chat SHALL return to its account.
@@ -163,6 +164,7 @@ Files And Functions:
  - existing: internal/application/conversation_identity.go#resolveConversation - R8, R9, R13
  - existing: internal/application/sticky_accounts.go#Proxy.currentOwner - R11
  - existing: internal/application/response_request.go#newBody - R8
+ - existing: internal/application/model_catalog_policy.go#ModelCatalogService.FilterAccounts - owners that the catalog does not cover (R10)
  - existing: internal/application/proxy.go#Proxy.Respond, codex_compact.go#CodexOperations.CompactWithOptions - selection and rebuild
 
 Tests:
@@ -180,18 +182,20 @@ internal/adapters/httpapi/chat_account_test.go
 internal/application/chat_account_test.go
  - description: no turn state and no reasoning travel along, a failed check releases nothing, the provider stays the same
    requirements: R8
- - description: a switch to the metered model follows its quota, except on a sticky-only account; the mark of the metered model ends with its quota
+ - description: a switch to the metered model stays on the account while its quota allows, and always on a sticky-only account; the mark of the metered model ends with its quota
    requirements: R10, R11
+ - description: an exhausted owner that is missing from the catalog keeps its chat; a chat does not return to an account that lacks its model
+   requirements: R10
 internal/adapters/httpapi/capability_proxy_test.go
- - description: a conversation that requires a capability stays with its gone owner
+ - description: a conversation that requires a capability stays with its gone owner, in turns and in a direct compaction
    requirements: R8
 
 ## Implementation checklist
 
-1. [ ] OpenSpec change `move-codex-chats-on-quota`; replay rules (R1, R2, R3) with tests.
-2. [ ] `previous_response_not_found` for a missing history (R4) and complete compactions (R5) with route tests.
-3. [ ] OpenSpec change `keep-chat-account`; migration 58 and eviction (R6, R7) with tests.
-4. [ ] Gone owners, metered models and lapsed marks (R8 to R11) with route tests.
+1. [x] OpenSpec change `move-codex-chats-on-quota`; replay rules (R1, R2, R3) with tests.
+2. [x] `previous_response_not_found` for a missing history (R4) and complete compactions (R5) with route tests.
+3. [x] OpenSpec change `keep-chat-account`; migration 58 and eviction (R6, R7) with tests.
+4. [x] Gone owners, metered models and lapsed marks (R8 to R11) with route tests.
 5. [ ] New tests proven against the previous code; review; gates.
 6. [ ] AGENTS.md invariant, release notes, go-v1.25.3.
 7. [ ] After the owner updates the server: check that records live for hours and that a quota refusal moves Codex chats.
@@ -207,4 +211,5 @@ None.
 - 2026-12-21: A sticky-only account also releases its chats when it is gone. The option forbids a move at the end of a quota; a removed account cannot serve the chat at all.
 - 2026-12-21: Unknown item types still stop a move after a quota refusal. A silent loss of context is worse than an explicit refusal, the refusal now names the item, and the chat returns to its account when the quota does. A chat of a gone account has no such way back, so its items go along unchanged.
 - 2026-12-21: Unknown tools do not stop a move. The former allow list was outdated by a new Codex version without anyone noticing, and a provider refuses a tool that it does not know before anything runs.
-- 2026-12-21: The first review (4 reviewers, 4 skeptics) confirmed 30 findings, several of them twice. The fixes replaced single exceptions with R8 to R10 as they stand. Refuted or left as they are: a running turn whose account was deleted still fails once, one session ID for unrelated conversations keeps one account, and transcription in a chat of a model source is unchanged.
+- 2026-12-21: The first review (4 reviewers, 4 skeptics) confirmed 32 of 38 findings, several of them twice. The fixes replaced single exceptions with R8 to R10 as they stand. Refuted or left as they are: a running turn whose account was deleted still fails once, one session ID for unrelated conversations keeps one account, and transcription in a chat of a model source is unchanged.
+- 2026-12-21: The second review (2 reviewers, 2 skeptics) confirmed all 7 findings on the reworked code, among them the catalog that forgets exhausted accounts. On origin/main the same gap refused every chat of an exhausted account with 409 `previous_response_owner_unavailable` after the next catalog refresh.

@@ -211,6 +211,28 @@ func TestChatOfAGoneAccountMovesWithUnknownItems(t *testing.T) {
 	}
 }
 
+// The new account may refuse as well. The chat has no owner to return to, so
+// its unknown items do not stop the search for a third account either.
+func TestChatOfAGoneAccountTriesTheNextOne(t *testing.T) {
+	for name, send := range map[string]func(*audioFixture, ...string) (int, string){
+		"turn":       func(f *audioFixture, items ...string) (int, string) { return f.post(t, "one", audioRequest(items...)) },
+		"compaction": func(f *audioFixture, items ...string) (int, string) { return f.compaction(t, "one", "", items...) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newAudioFixture(t)
+			f.add(t, "third-account")
+			if status, body := f.post(t, "one", codexChatTurn(0)); status != 200 {
+				t.Fatalf("first turn: %d %s", status, body)
+			}
+			f.change(t, "wire-account", func(account *domain.Account) { account.Status = domain.AccountPaused })
+			f.exhaust("backup-account")
+			status, body := send(f, append([]string{`{"type":"future_item","payload":"kept"}`}, codexChat...)...)
+			f.wantPortable(t, status, body)
+			f.wantCalls(t, "wire-account", "backup-account", "third-account")
+		})
+	}
+}
+
 // A file that the user adds after the move belongs to the new account.
 func TestChatOfAGoneAccountTakesNewFiles(t *testing.T) {
 	file := `{"type":"message","role":"user","content":[{"type":"input_file","file_id":"file-%s"}]}`

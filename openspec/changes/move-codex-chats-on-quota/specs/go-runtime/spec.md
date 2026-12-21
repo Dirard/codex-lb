@@ -2,7 +2,7 @@
 
 ### Requirement: A current Codex chat can move between ChatGPT accounts
 
-A conversation SHALL be portable between ChatGPT accounts when it holds only messages, answered tool calls, tool bundles, `configuration_update`, `web_search_call`, `tool_search_call`, `tool_search_output`, `image_generation_call`, `function_call_output` with a name and without a call, `agent_message` and `compaction`, `compaction_summary` or `context_compaction` with encrypted content. The encrypted parts of agent messages and compaction items SHALL be sent to the new account; encrypted reasoning SHALL NOT. A tool declaration SHALL be treated as data unless it names a file store, a container, a file or an MCP connector.
+A conversation SHALL be portable between ChatGPT accounts when it holds only messages, answered tool calls with one or more outputs, tool bundles, `configuration_update`, `web_search_call`, `tool_search_call`, `tool_search_output`, `image_generation_call`, `function_call_output` with a name and without a call, `agent_message` and `compaction`, `compaction_summary` or `context_compaction` with encrypted content. The encrypted parts of agent messages and compaction items SHALL be sent to the new account; encrypted reasoning SHALL NOT. A tool declaration SHALL be treated as data unless it names a file store, a container, a file or an MCP connector.
 
 References to files, containers, vector stores and stored items, provider-side conversations, connector tools, unknown items and incomplete tool calls SHALL keep the conversation on its account after a quota refusal. A text, a name or a path that begins like a file ID SHALL NOT count as a reference. A conversation of a model source SHALL NOT move with encrypted items.
 

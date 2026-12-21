@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -162,6 +163,124 @@ func sparkFixture(t *testing.T) (*application.Proxy, *sqlite.Store, *responseStu
 }
 
 var sparkTurn = json.RawMessage(strings.Replace(chatTurn, "gpt-6-sol", "gpt-5.3-codex-spark", 1))
+
+// The former account keeps the chat while its separate quota allows, although
+// new chats would go to the account that used less of it.
+func TestChatStaysWhileItsAccountHasTheSeparateQuota(t *testing.T) {
+	proxy, store, stub := sparkFixture(t)
+	ctx := context.Background()
+	chat := application.ResponseOptions{KeyID: "key-test", SessionID: "session", ThreadID: "thread"}
+	sparkQuota(t, store, map[string]float64{"account-a": 10, "account-b": 0}, time.Now().UTC())
+	for _, turn := range []json.RawMessage{json.RawMessage(chatTurn), sparkTurn, json.RawMessage(chatTurn)} {
+		if _, err := proxy.Respond(ctx, chat, turn, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if !slices.Equal(stub.accounts, []string{"account-a", "account-a", "account-a"}) || !strings.Contains(string(stub.bodies[1]), "former-thought") {
+		t.Fatalf("accounts: %v, body %s", stub.accounts, stub.bodies[1])
+	}
+}
+
+// catalogOf loads a catalog that was read from the given accounts only; just
+// the served ones list the model.
+func catalogOf(t *testing.T, proxy *application.Proxy, store *sqlite.Store, read, served []string) {
+	t.Helper()
+	const model = "gpt-6-sol"
+	snapshot := &domain.CatalogSnapshot{
+		Models:                  map[string]domain.CatalogModel{model: {Slug: model, SupportedInAPI: true, SourceKind: domain.ModelCatalogSourceSubscription, AvailableInPlans: []string{"plus"}}},
+		ModelPlans:              map[string][]string{model: {"plus"}},
+		ModelAccounts:           map[string][]string{model: served},
+		AccountPlans:            map[string]string{},
+		AccountCatalogsComplete: true,
+	}
+	for _, id := range read {
+		snapshot.AccountPlans[id] = "plus"
+	}
+	if len(served) == 0 {
+		snapshot.Models, snapshot.ModelPlans, snapshot.ModelAccounts, snapshot.SuppressedModels = nil, nil, nil, []string{model}
+	}
+	if err := store.SaveModelCatalogSnapshot(t.Context(), domain.ModelCatalogRecord{SchemaVersion: application.ModelCatalogSchemaVersion,
+		RefreshedAt: time.Now().UTC(), ContentHash: strings.Join(append(read, served...), ","), Snapshot: snapshot}); err != nil {
+		t.Fatal(err)
+	}
+	catalog := application.NewModelCatalogService(store, nil, nil, application.ModelCatalogConfig{})
+	if err := catalog.Load(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	proxy.Catalog = catalog
+}
+
+// The catalog is read from active accounts only. An account that is missing
+// there for its quota has not lost the model.
+func TestExhaustedAccountMissingFromTheCatalogKeepsItsChat(t *testing.T) {
+	for name, test := range map[string]struct {
+		sticky bool
+		served []string // by the accounts that the catalog was read from
+	}{
+		"sticky-only": {true, []string{"account-b"}}, "ordinary": {false, []string{"account-b"}},
+		"sticky-only, the model is served nowhere else": {true, nil},
+	} {
+		t.Run(name, func(t *testing.T) {
+			proxy, store, stub := sparkFixture(t)
+			ctx := context.Background()
+			chat := application.ResponseOptions{KeyID: "key-test", SessionID: "session", ThreadID: "thread"}
+			if _, err := proxy.Respond(ctx, chat, json.RawMessage(chatTurn), nil); err != nil {
+				t.Fatal(err)
+			}
+			account, err := store.GetAccount(ctx, "account-a")
+			if err != nil {
+				t.Fatal(err)
+			}
+			account.Status, account.StickyOnly = domain.AccountQuotaExceeded, test.sticky
+			if err := store.SaveAccount(ctx, account); err != nil {
+				t.Fatal(err)
+			}
+			if err := store.UpdateAccountStickyOnly(ctx, "account-a", test.sticky); err != nil {
+				t.Fatal(err)
+			}
+			catalogOf(t, proxy, store, []string{"account-b"}, test.served)
+			if _, err := proxy.Respond(ctx, chat, json.RawMessage(chatTurn), nil); err != nil || stub.accounts[1] != "account-a" {
+				t.Fatalf("exhausted owner: %v %v", err, stub.accounts)
+			}
+		})
+	}
+}
+
+// A third account without a catalog entry makes the catalog no authority for
+// new work. The chat must not return to the account that lacks the model.
+func TestChatDoesNotReturnToAnAccountWithoutItsModel(t *testing.T) {
+	proxy, store, stub := sparkFixture(t)
+	ctx := context.Background()
+	chat := application.ResponseOptions{KeyID: "key-test", SessionID: "session", ThreadID: "thread"}
+	if _, err := proxy.Respond(ctx, chat, json.RawMessage(chatTurn), nil); err != nil {
+		t.Fatal(err)
+	}
+	third, err := store.GetAccount(ctx, "account-b")
+	if err != nil {
+		t.Fatal(err)
+	}
+	credential, err := store.GetAccountCredential(ctx, third.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	third.ID, third.Email, third.Status = "account-c", "account-c@example.invalid", domain.AccountQuotaExceeded
+	credential.AccountID = third.ID
+	if err := store.SaveAccount(ctx, third); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SaveAccountCredential(ctx, credential); err != nil {
+		t.Fatal(err)
+	}
+	catalogOf(t, proxy, store, []string{"account-a", "account-b"}, []string{"account-b"})
+	for range 2 {
+		if _, err := proxy.Respond(ctx, chat, json.RawMessage(chatTurn), nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if !slices.Equal(stub.accounts, []string{"account-a", "account-b", "account-b"}) {
+		t.Fatalf("accounts: %v", stub.accounts)
+	}
+}
 
 // The refusal was about the separate quota. A usage poll that finds the
 // standard quota in order does not end it, else every retry would block the

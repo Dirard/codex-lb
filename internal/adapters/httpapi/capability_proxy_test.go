@@ -376,6 +376,30 @@ func TestCapabilityConversationStaysWhenItsAccountIsGone(t *testing.T) {
 	}
 }
 
+// A direct compaction must not take such a conversation to an account without
+// the authorization either.
+func TestCapabilityConversationIsNotCompactedElsewhere(t *testing.T) {
+	f := newAudioFixture(t)
+	f.change(t, "wire-account", func(account *domain.Account) { account.SecurityWorkAuthorized = true })
+	connection := capabilitySocket(t, f.server.URL, http.Header{"Authorization": {"Bearer synthetic-key"}, "Session_id": {"one"}, "Thread-Id": {"one"}, domain.RequiredCapabilityHeader: {domain.TrustedCyberCapability}})
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	turn := wsTurn(t, ctx, connection)
+	create := `{"type":"response.create","model":"gpt-6-luna","input":[` + plainMessage + `]}`
+	if got := turn(create); !strings.Contains(got, "response.completed") {
+		t.Fatalf("required turn: %s", got)
+	}
+	f.change(t, "wire-account", func(account *domain.Account) { account.Status = domain.AccountPaused })
+	if status, body := f.compaction(t, "one", "", plainMessage, answerMessage(1), goOnMessage); status != 409 || !strings.Contains(body, "previous_response_owner_unavailable") {
+		t.Fatalf("compaction: %d %s", status, body)
+	}
+	f.change(t, "wire-account", func(account *domain.Account) { account.Status = domain.AccountActive })
+	if got := turn(create); !strings.Contains(got, "response.completed") {
+		t.Fatalf("the conversation lost its account: %s", got)
+	}
+	f.wantCalls(t, "wire-account", "wire-account")
+}
+
 func TestCapabilityWebSocketRejectedFramesNeverReachUpstream(t *testing.T) {
 	var calls atomic.Int64
 	server, _ := wireFixture(t, wireProvider(func(_ context.Context, _ application.ResponseTarget, _ json.RawMessage, emit func(application.ResponseEvent) error) (application.ResponseResult, error) {

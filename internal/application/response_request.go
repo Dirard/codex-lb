@@ -440,7 +440,7 @@ func replayBody(request responseRequest, history responseContext) (json.RawMessa
 		return nil, errAccountBound
 	}
 	prepared := make([]json.RawMessage, 0, len(items))
-	pending := map[[2]string]bool{}
+	pending, answered := map[[2]string]bool{}, map[[2]string]bool{}
 	for index, item := range items {
 		var object map[string]json.RawMessage
 		if json.Unmarshal(item, &object) != nil {
@@ -479,10 +479,12 @@ func replayBody(request responseRequest, history responseContext) (json.RawMessa
 			if replayCodexItem(kind, object) {
 				break
 			}
-			if !isOutput || !pending[pair] {
+			// A script of Codex may add outputs to its call after the first one.
+			if !isOutput || !pending[pair] && !answered[pair] {
 				return nil, errors.New("tool output without retained call")
 			}
 			delete(pending, pair)
+			answered[pair] = true
 		case "compaction_trigger":
 			if index != len(items)-1 {
 				return nil, errors.New("a finished compaction cannot be replayed")

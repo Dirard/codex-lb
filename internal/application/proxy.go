@@ -303,7 +303,11 @@ func (p *Proxy) Respond(ctx context.Context, options ResponseOptions, body json.
 			if request.Previous == "" {
 				// The account lost the model or never had it. The chat goes on elsewhere.
 				owner, former = nil, owner
-				account, price, accountLease, err = p.selectAccountAdmitted(ctx, key.ID, &request, settings, route, nil, pinned, nil, false, true, pinned.ID)
+				account, price, accountLease, err = p.selectAccountAdmitted(ctx, key.ID, &request, settings, route, nil, pinned, nil, false, true)
+				if err == nil && heldBy(*former, account) { // For new work an incomplete catalog rules nobody out.
+					accountLease.release()
+					account, price, accountLease, err = p.selectAccountAdmitted(ctx, key.ID, &request, settings, route, nil, pinned, map[string]bool{pinned.ID: true}, false, true)
+				}
 			}
 		}
 	}
@@ -311,9 +315,6 @@ func (p *Proxy) Respond(ctx context.Context, options ResponseOptions, body json.
 		return ResponseResult{}, err
 	}
 	defer func() { accountLease.release() }()
-	if former != nil && heldBy(*former, account) {
-		owner, former = former, nil // The new choice fell on the same account.
-	}
 	if request.CompactionTrigger && account.Kind != domain.AccountChatGPT {
 		return ResponseResult{}, compactionUnsupported()
 	}
@@ -340,8 +341,15 @@ func (p *Proxy) Respond(ctx context.Context, options ResponseOptions, body json.
 			return ResponseResult{}, request.replayRefusal(err)
 		}
 	}
+	// rebuilt is the conversation for an account that does not hold it.
+	rebuilt := func() (json.RawMessage, error) {
+		if former != nil {
+			return newBody(request) // There is no owner to return to.
+		}
+		return replayBody(request, history)
+	}
 	if former != nil {
-		if wire, err = newBody(request); err != nil {
+		if wire, err = rebuilt(); err != nil {
 			return ResponseResult{}, err
 		}
 	}
@@ -440,7 +448,7 @@ func (p *Proxy) Respond(ctx context.Context, options ResponseOptions, body json.
 		// Built after selection, which may change the service tier.
 		moved := request.Wire
 		if owner != nil || hydrated {
-			moved, err = replayBody(request, history)
+			moved, err = rebuilt()
 		} else if !request.WireClean {
 			moved, err = json.Marshal(request.Object)
 		}
@@ -771,7 +779,7 @@ func (p *Proxy) Respond(ctx context.Context, options ResponseOptions, body json.
 		if err := request.loadInput(); err != nil {
 			return result, err
 		}
-		wire, err = replayBody(request, history)
+		wire, err = rebuilt()
 		if err != nil {
 			if firstRefused == nil || audioReplaced {
 				return result, request.replayRefusal(err)
