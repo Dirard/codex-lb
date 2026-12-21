@@ -2,6 +2,7 @@ package application
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"slices"
@@ -128,24 +129,33 @@ func noOtherAccount(err error) bool {
 // hasNewAudio is the step "find the audio the model has not been asked about
 // yet" (R9): audio in the last user message while no model output follows it.
 // Messages that Codex records behind the prompt are not the user's.
-func hasNewAudio(items []json.RawMessage) bool {
-	for _, raw := range slices.Backward(items) {
+func hasNewAudio(items []json.RawMessage) bool { return newAudioItem(items) >= 0 }
+
+func newAudioItem(items []json.RawMessage) int {
+	for i, raw := range slices.Backward(items) {
 		var item struct{ Type, Role string }
 		_ = json.Unmarshal(raw, &item)
 		switch {
 		case item.Role == "user":
 			if jsonContainsType(raw, "input_audio") {
-				return true
+				return i
 			}
 			if !codexContextMessage(raw) {
-				return false
+				return -1
 			}
-		case item.Role == "assistant", item.Type == "reasoning", strings.HasSuffix(item.Type, "_call"),
-			item.Type == "compaction", item.Type == "compaction_summary", item.Type == "context_compaction":
-			return false
+		case modelOutput(item.Type, item.Role):
+			return -1
 		}
 	}
-	return false
+	return -1
+}
+
+func modelOutput(kind, role string) bool {
+	switch kind {
+	case "reasoning", "compaction", "compaction_summary", "context_compaction":
+		return true
+	}
+	return role == "assistant" || strings.HasSuffix(kind, "_call")
 }
 
 // codexContextTags open the user-role messages that Codex itself can record
@@ -168,42 +178,37 @@ func codexContextMessage(raw json.RawMessage) bool {
 	return true
 }
 
-// audioAsNote replaces every input_audio part of a decoded JSON value and
-// reports whether there was one.
-func audioAsNote(value any) (any, bool) {
+// audioAsNote replaces the input_audio parts of a decoded JSON value that omit
+// selects, all without omit, and reports whether it replaced one.
+func audioAsNote(value any, omit func(part map[string]any) bool) (any, bool) {
 	replaced := false
 	switch value := value.(type) {
 	case map[string]any:
 		if value["type"] == "input_audio" {
+			if omit != nil && !omit(value) {
+				return value, false
+			}
 			return map[string]any{"type": "input_text", "text": audioOmittedNote}, true
 		}
 		for key, child := range value {
-			child, changed := audioAsNote(child)
+			child, changed := audioAsNote(child, omit)
 			value[key], replaced = child, replaced || changed
 		}
 	case []any:
 		for i, child := range value {
-			child, changed := audioAsNote(child)
+			child, changed := audioAsNote(child, omit)
 			value[i], replaced = child, replaced || changed
 		}
 	}
 	return value, replaced
 }
 
-// replaceAudio replaces every input_audio part of a complete request body with
-// a note and returns the body with its decoded object and input. It reports
-// false when the body has no audio.
-func replaceAudio(body json.RawMessage) (json.RawMessage, map[string]json.RawMessage, []json.RawMessage, bool) {
-	var object map[string]json.RawMessage
-	if json.Unmarshal(body, &object) != nil {
-		return nil, nil, nil, false
-	}
-	items, err := responseInput(object["input"])
-	if err != nil {
-		return nil, nil, nil, false
-	}
+// noteAudio returns the items with notes instead of the recordings that omit
+// selects, all without omit, and the replaced recordings. Other items keep
+// their exact bytes.
+func noteAudio(items []json.RawMessage, omit func(recordingSum) bool) ([]json.RawMessage, []recordingSum, error) {
 	items = slices.Clone(items)
-	replaced := false
+	var omitted []recordingSum
 	for i, raw := range items {
 		if !jsonContainsType(raw, "input_audio") {
 			continue
@@ -211,32 +216,67 @@ func replaceAudio(body json.RawMessage) (json.RawMessage, map[string]json.RawMes
 		decoder := json.NewDecoder(bytes.NewReader(raw))
 		decoder.UseNumber()
 		var value any
-		if decoder.Decode(&value) != nil {
-			return nil, nil, nil, false
+		if err := decoder.Decode(&value); err != nil {
+			return nil, nil, err
 		}
-		value, changed := audioAsNote(value)
-		replaced = replaced || changed
-		if items[i], err = json.Marshal(value); err != nil {
-			return nil, nil, nil, false
+		value, changed := audioAsNote(value, func(part map[string]any) bool {
+			encoded, err := json.Marshal(part)
+			sum := recordingSum(sha256.Sum256(encoded))
+			if err != nil || omit != nil && !omit(sum) {
+				return false
+			}
+			omitted = append(omitted, sum)
+			return true
+		})
+		if !changed {
+			continue
 		}
+		encoded, err := json.Marshal(value)
+		if err != nil {
+			return nil, nil, err
+		}
+		items[i] = encoded
 	}
-	if !replaced {
-		return nil, nil, nil, false
+	return items, omitted, nil
+}
+
+// notedBody is a complete request body with notes instead of its recordings.
+type notedBody struct {
+	Wire    json.RawMessage
+	Object  map[string]json.RawMessage
+	Input   []json.RawMessage
+	Omitted []recordingSum
+}
+
+// replaceAudio replaces every input_audio part of a complete request body with
+// a note. It reports false when the body has no audio.
+func replaceAudio(body json.RawMessage) (notedBody, bool) {
+	var noted notedBody
+	if json.Unmarshal(body, &noted.Object) != nil {
+		return notedBody{}, false
 	}
-	object["input"], _ = json.Marshal(items)
-	encoded, err := json.Marshal(object)
-	return encoded, object, items, err == nil
+	items, err := responseInput(noted.Object["input"])
+	if err != nil {
+		return notedBody{}, false
+	}
+	if noted.Input, noted.Omitted, err = noteAudio(items, nil); err != nil || len(noted.Omitted) == 0 {
+		return notedBody{}, false
+	}
+	noted.Object["input"], _ = json.Marshal(noted.Input)
+	noted.Wire, err = json.Marshal(noted.Object)
+	return noted, err == nil
 }
 
 // withoutAudio is the complete conversation of body with notes instead of
 // audio (R9). It is also what the next stored context is built from (R11).
 func (request responseRequest) withoutAudio(body json.RawMessage) (responseRequest, bool) {
-	wire, object, items, ok := replaceAudio(body)
+	noted, ok := replaceAudio(body)
 	if !ok {
 		return request, false
 	}
-	request.Wire, request.WireClean, request.Object = wire, true, object
-	request.Input, request.DeferredInput, request.Previous, request.RequiresAudio = items, false, "", false
-	request.ResponsesLite = request.ResponsesLite || inputUsesResponsesLite(items)
+	request.Wire, request.WireClean, request.Object = noted.Wire, true, noted.Object
+	request.Input, request.DeferredInput, request.Previous, request.RequiresAudio = noted.Input, false, "", false
+	request.Omitted = slices.Concat(request.Omitted, noted.Omitted)
+	request.ResponsesLite = request.ResponsesLite || inputUsesResponsesLite(noted.Input)
 	return request, true
 }

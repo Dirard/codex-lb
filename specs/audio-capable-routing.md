@@ -136,8 +136,13 @@ While every permitted account has a current refusal entry, a turn with only old 
   R11:
 The stored conversation SHALL be the one that was sent, so that later turns and replays of the chat carry the note instead of the audio, and a moved chat does not keep the encrypted reasoning of its former account. A client that still sends its recording SHALL be recognized as the same conversation. A turn bound to a provider-side `conversation` SHALL NOT be stored as a complete conversation, because only the provider holds the earlier turns.
 
+  R12:
+A recording that a chat went on without SHALL stay omitted in that chat. After a successful turn or compaction with its note, the worker SHALL remember it for the key, session and model for 7 days after its last use and put the note in its place before it chooses an account, so that it neither asks an account about audio nor affects the choice of account or transport. What a main chat went on without SHALL hold for its sub-agents; what a sub-agent went on without SHALL hold only for that sub-agent. The same recording in the current message or in a tool result without a model answer SHALL be offered again, and SHALL be forgotten when an account accepts it, also when the answer then breaks off. An omitted recording SHALL NOT count toward the size limits of a compaction or of the transport. A request without a session or thread identity SHALL NOT be remembered. The memory SHALL be bounded and hold hashes only.
+
 Tests:
 internal/adapters/httpapi/audio_routing_test.go
+ - description: after the hour of the refusal the chat and its compaction are sent once with the note, and without an owner record the chat stays with its prompt cache; a new recording and a repeated one are offered to the accounts
+   requirements: R12
  - description: with no accepting account a text turn after an audio message is answered, upstream gets the note and no audio, and the next turn asks nobody about audio
    requirements: R9, R10, R11
  - description: audio returned by a tool is replaced, new audio in the last user message is refused
@@ -195,4 +200,5 @@ None blocking.
 - 2026-12-21 (second review): the list of Codex messages behind the prompt is explicit. Skipping every text message would turn old audio into new audio and bring the error back.
 - 2026-12-21 (recheck): the stored history of a moved chat still held the former account's encrypted reasoning. Nothing sent it before, because every replay drops reasoning; a turn with notes keeps it. The fix is in what is stored, not in what is sent.
 - 2026-12-21 (last review): holding `response.created` until the first output delayed steering in ordinary chats by the time to first output. The provider refuses audio before `response.created`, so a started response is no longer held after telemetry.
+- 2026-12-21 (measured on production): asking every hour cost a chat of 720 thousand tokens 13 to 24 seconds each time and could cost its prompt cache. The owner chose to keep old recordings omitted, although a chat does not get them back when audio is accepted again.
 - 2026-12-21: `server_is_overloaded` refusals are out of scope. Their failover awaits the owner's decision.

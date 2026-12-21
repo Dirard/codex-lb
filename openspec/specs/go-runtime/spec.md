@@ -3542,6 +3542,8 @@ When the turn has new audio and cannot move, the client SHALL receive status 400
 
 A refusal SHALL be remembered per account, account generation and model for 1 hour in the worker's memory. While another candidate remains, a request whose input or stored history contains `input_audio` SHALL NOT select an account with a current entry; when every candidate has one, all SHALL stay eligible. An accepted audio request SHALL remove the entry. Requests without audio SHALL be selected as before.
 
+A recording that a chat went on without SHALL stay omitted in that chat: after a successful turn or compaction with a note in its place, the worker SHALL remember it for the key, session and model for 7 days after its last use, and later requests that still carry it as old audio SHALL be sent with the note from the start. Such a recording alone SHALL NOT make the request an audio request: it neither asks an account about audio nor affects the choice of account or transport. What a main chat went on without SHALL hold for its sub-agents; what a sub-agent went on without SHALL hold only for that sub-agent. The same recording in the current message or in a tool result without a model answer SHALL be offered again, and SHALL be forgotten when an account accepts it, also when the answer then breaks off. An omitted recording SHALL NOT count toward the size limits of a compaction or of the transport. A request without a session or thread identity SHALL NOT be remembered. The memory SHALL be bounded and SHALL hold no audio content.
+
 `codex.rate_limits` and `codex.response.metadata` that arrive before any other output SHALL be buffered with the response prelude, delivered in order with the first later event, and discarded with an attempt that is sent elsewhere. Once both telemetry and `response.created` have arrived, the buffered events SHALL be delivered at once, so that a client can interrupt the response before its first output. When telemetry exceeds the prelude limit, the buffered events SHALL be delivered at once instead of failing the turn.
 
 #### Scenario: One account of the group accepts audio
@@ -3570,6 +3572,11 @@ A refusal SHALL be remembered per account, account generation and model for 1 ho
 #### Scenario: Codex adds a skill to a recording
 - **WHEN** a recording in the current message is followed by a user-role message with a Codex skill, and no permitted account accepts audio
 - **THEN** the client receives the refusal and the recording is not silently replaced
+
+#### Scenario: A chat that went on without its recording is not asked again
+- **WHEN** a chat was answered with a note in place of a recording and its next requests still carry that recording, also after the hour of the refusal has passed or after its owner record is gone
+- **THEN** every one of them is sent once, with the note, to the account that a text request would use
+- **AND** a new recording in the same chat is offered to the accounts as before
 
 #### Scenario: A sticky-only owner refuses audio
 - **WHEN** the owner of the conversation is sticky-only and refuses a recording in the current message

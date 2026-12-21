@@ -41,6 +41,8 @@ type responseRequest struct {
 	Input           []json.RawMessage
 	DeferredInput   bool
 	RequiresAudio   bool
+	// Omitted are the recordings this turn replaced by a note (R12).
+	Omitted []recordingSum
 	// SkipAudioRefusers leaves no account rather than one known to refuse audio.
 	SkipAudioRefusers bool
 	FilePinned        bool

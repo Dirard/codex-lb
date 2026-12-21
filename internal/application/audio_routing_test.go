@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -87,7 +88,8 @@ func TestNewAudioIsOnlyInTheUnansweredLastUserMessage(t *testing.T) {
 
 func TestReplaceAudioChangesOnlyAudioParts(t *testing.T) {
 	body := json.RawMessage(`{"model":"m","n":12345678901234567890,"input":[{"role":"user","content":[{"type":"input_audio","audio_url":"data:audio/wav;base64,AA=="},{"type":"input_text","text":"a <b> input_audio"}]},{"type":"function_call_output","call_id":"c","output":[{"type":"input_audio","file_id":"file_1"}]}]}`)
-	wire, _, items, ok := replaceAudio(body)
+	noted, ok := replaceAudio(body)
+	wire, items := noted.Wire, noted.Input
 	if !ok || len(items) != 2 || containsAudioInput(items) || strings.Count(string(wire), audioOmittedNote) != 2 || !strings.Contains(string(wire), "12345678901234567890") {
 		t.Fatalf("%v %s", ok, wire)
 	}
@@ -97,7 +99,7 @@ func TestReplaceAudioChangesOnlyAudioParts(t *testing.T) {
 	if json.Unmarshal(wire, &decoded) != nil || decoded.Input[0].Content[1].Text != "a <b> input_audio" {
 		t.Fatalf("text changed: %s", wire)
 	}
-	if _, _, _, ok := replaceAudio(json.RawMessage(`{"input":"input_audio"}`)); ok {
+	if _, ok := replaceAudio(json.RawMessage(`{"input":"input_audio"}`)); ok {
 		t.Fatal("a text was taken for audio")
 	}
 }
@@ -185,5 +187,65 @@ func TestStoredNotesMatchTheClientsRecording(t *testing.T) {
 	}
 	if compactItemsEqual(one, two) || compactItemsEqual(one, item(`{"type":"input_text","text":"other"}`)) {
 		t.Fatal("different items match")
+	}
+}
+
+func TestOmittedRecordingsAreBoundedAndExpire(t *testing.T) {
+	now := time.Now()
+	chatOf := func(session, thread, model string) recordingChat {
+		return conversationIdentity{SessionID: session, ThreadID: thread}.recordings("key", model)
+	}
+	chat, other := chatOf("session", "session", "model"), chatOf("session", "session", "other")
+	items := []json.RawMessage{json.RawMessage(`{"role":"user","content":[{"type":"input_audio","audio_url":"data:audio/wav;base64,AA=="}]}`)}
+	_, sums, err := noteAudio(items, nil)
+	if err != nil || len(sums) != 1 {
+		t.Fatalf("%v %v", sums, err)
+	}
+	var memory omittedRecordings
+	notes := func(chat recordingChat, now time.Time) bool {
+		request := responseRequest{Object: map[string]json.RawMessage{}, Input: items, RequiresAudio: true, CompactionTrigger: true}
+		noted, err := memory.apply(chat, &request, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(request.Omitted) != 0 {
+			t.Fatal("an applied note would be remembered again, also when the chat got the recording accepted meanwhile")
+		}
+		if request.RequiresAudio == noted {
+			t.Fatalf("audio %v noted %v", request.RequiresAudio, noted)
+		}
+		return !request.RequiresAudio
+	}
+	if notes(chat, now) {
+		t.Fatal("an empty memory omits audio")
+	}
+	memory.remember(chat, sums, now)
+	if !notes(chat, now) || notes(other, now) || notes(chatOf("fork", "fork", "model"), now) || !notes(chatOf("session", "", "model"), now) {
+		t.Fatal("the memory is not limited to its chat")
+	}
+	if !notes(chatOf("session", "sub-agent", "model"), now) {
+		t.Fatal("a sub-agent is asked about what its main chat went on without")
+	}
+	memory.remember(chatOf("main", "sub-agent", "model"), sums, now)
+	if notes(chatOf("main", "main", "model"), now) || notes(chatOf("main", "another", "model"), now) || !notes(chatOf("main", "sub-agent", "model"), now) {
+		t.Fatal("what a sub-agent went on without is not its own")
+	}
+	later := now.Add(omittedRecordingTTL - time.Hour)
+	if !notes(chat, later) || !notes(chat, later.Add(omittedRecordingTTL-time.Hour)) { // Each use starts the time again.
+		t.Fatal("a used chat was forgotten")
+	}
+	memory.remember(chat, sums, later)
+	if notes(chat, later.Add(omittedRecordingTTL+time.Second)) {
+		t.Fatal("wrong lifetime")
+	}
+	memory.forget(chat, items, later)
+	if notes(chat, later) {
+		t.Fatal("a heard recording is still omitted")
+	}
+	for i := range maxOmittedChats + 10 {
+		memory.remember(chatOf(fmt.Sprint(i), "", "model"), sums, later.Add(time.Duration(i)*time.Second))
+	}
+	if len(memory.chats) > maxOmittedChats || notes(chatOf("0", "", "model"), later) || !notes(chatOf(fmt.Sprint(maxOmittedChats+9), "", "model"), later) {
+		t.Fatalf("%d chats, or the wrong one was dropped", len(memory.chats))
 	}
 }

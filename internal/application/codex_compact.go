@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"slices"
 	"time"
 
 	"codex-lb/internal/domain"
@@ -22,7 +23,12 @@ func (s *CodexOperations) CompactWithOptions(ctx context.Context, options CodexO
 	if err != nil {
 		return CodexOperationResult{}, err
 	}
-	prepared, previous, err := prepareCompact(ctx, body, key, settings, options.CodexResponsesTrigger)
+	prepared, previous, err := prepareCompact(ctx, body, key, settings, options.CodexResponsesTrigger, func(model string, input []json.RawMessage) []json.RawMessage {
+		if s.accountAdmissionProxy == nil {
+			return input
+		}
+		return s.accountAdmissionProxy.omitted.noteInline(options.identity().recordings(key.ID, model), input, time.Now())
+	})
 	if err != nil {
 		return CodexOperationResult{}, err
 	}
@@ -53,6 +59,11 @@ func (s *CodexOperations) CompactWithOptions(ctx context.Context, options CodexO
 	}
 	if err := resolved.validateFileOwner(fileOwnerID, fileOwnerGeneration, fileOwnerRevision); err != nil {
 		return CodexOperationResult{}, err
+	}
+	recordings := options.identity().recordings(key.ID, modelFromCompact(prepared))
+	var omitted []recordingSum
+	if s.accountAdmissionProxy != nil {
+		prepared = s.accountAdmissionProxy.omitted.applyCompaction(recordings, prepared, time.Now())
 	}
 	modelEnforced := key.EnforcedModel != nil && (!options.CodexResponsesTrigger || key.ApplyToCodexModel)
 	account, prepared, lease, affinity, err := s.compactAccount(ctx, options, key, owner, fileOwner, prepared, modelEnforced, settings)
@@ -91,13 +102,13 @@ func (s *CodexOperations) CompactWithOptions(ctx context.Context, options CodexO
 				complete = whole // The audio may be in the stored history only.
 			}
 		}
-		text, _, _, ok := replaceAudio(complete)
+		noted, ok := replaceAudio(complete)
 		if !ok {
 			return false
 		}
-		prepared = text
-		if noted, _, _, ok := replaceAudio(replay); ok {
-			replay = noted // Proven complete already; a later quota refusal can move it.
+		prepared, omitted = noted.Wire, slices.Concat(omitted, noted.Omitted)
+		if noted, ok := replaceAudio(replay); ok {
+			replay = noted.Wire // Proven complete already; a later quota refusal can move it.
 		}
 		for _, id := range audioRefusers {
 			delete(excluded, id) // These accounts can answer the text.
@@ -153,8 +164,11 @@ func (s *CodexOperations) CompactWithOptions(ctx context.Context, options CodexO
 			lease = nil // billedAdmitted released this attempt before any replay.
 			audioRefused = audioInputRefused(callErr)
 			if audioRefused && audioReplaced || !audioRefused && !compactQuotaRefusal(result, callErr) {
-				if callErr == nil && !result.Failed && s.accountAdmissionProxy != nil && jsonContainsType(prepared, "input_audio") {
-					s.accountAdmissionProxy.audio.forget(account, modelFromCompact(prepared))
+				if callErr == nil && !result.Failed && s.accountAdmissionProxy != nil {
+					if jsonContainsType(prepared, "input_audio") {
+						s.accountAdmissionProxy.audio.forget(account, modelFromCompact(prepared))
+					}
+					s.accountAdmissionProxy.omitted.remember(recordings, omitted, time.Now())
 				}
 				return result, callErr
 			}
