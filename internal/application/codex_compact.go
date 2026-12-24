@@ -219,7 +219,7 @@ func (s *CodexOperations) CompactWithOptions(ctx context.Context, options CodexO
 				return result, callErr
 			}
 			if audioRefused && s.accountAdmissionProxy != nil {
-				s.accountAdmissionProxy.audio.remember(account, modelFromCompact(prepared), time.Now())
+				s.accountAdmissionProxy.audio.remember(account, modelFromCompact(prepared), time.Now(), audioRefusalTTL)
 			}
 			if !replayed && keepsStickyConversation(owner, account) && !audioRefused {
 				return result, stickyQuotaError(callErr)

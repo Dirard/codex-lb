@@ -22,6 +22,7 @@ const (
 type modelRecheckStore interface {
 	ListAccounts(context.Context) ([]domain.Account, error)
 	LoadSettings(context.Context) (domain.RuntimeSettings, error)
+	AccountSelectionSnapshots
 	ModelChecks
 }
 
@@ -64,6 +65,14 @@ func (s *ModelRecheckService) recheck(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	ids := make([]string, 0, len(accounts))
+	for _, account := range accounts {
+		ids = append(ids, account.ID)
+	}
+	usage, err := s.store.AccountSelectionSnapshot(ctx, ids)
+	if err != nil {
+		return err
+	}
 	now := s.now()
 	for target, at := range s.asked {
 		if now.Sub(at) >= modelRecheckRetry {
@@ -75,6 +84,10 @@ func (s *ModelRecheckService) recheck(ctx context.Context) error {
 	for _, account := range accounts {
 		if account.Status != domain.AccountActive || !warmupEligible(account) {
 			continue
+		}
+		state := usage[account.ID]
+		if EffectiveAccountQuotaStatus(account, state.Quotas, state.Credits, state.RefusalAt, now) != domain.AccountActive {
+			continue // Usage already shows that ChatGPT would refuse.
 		}
 		for _, check := range checks.Substituted(account.ID, account.Generation, now) {
 			target := [2]string{account.ID, check.Model}

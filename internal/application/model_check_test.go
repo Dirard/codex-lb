@@ -41,30 +41,11 @@ func TestSelectionPrefersAccountsWithoutASubstitute(t *testing.T) {
 	lease.release()
 }
 
-// The owner of a chat keeps the rights of a confirmed owner among candidates:
-// neither the recovery reserve nor the fair share of its key holds it back.
-func TestOwnerAmongCandidatesIsAdmittedLikeAnOwner(t *testing.T) {
-	p := admissionTestProxy()
-	settings := domain.RuntimeSettings{RoutingStrategy: "round_robin", ProxyAccountStreamLimit: 3, ProxyAccountStreamRecoveryReserve: 1, ProxyApiKeyFairShareCongestionThresholdPct: 1}
-	for range 2 {
-		for _, id := range []string{"owner", "other"} {
-			if _, _, err := p.admittedAccount(t.Context(), admissionTestChoices(id), settings, "key", true, true); err != nil {
-				t.Fatal(err)
-			}
-		}
-	}
-	choices := admissionTestChoices("other", "owner")
-	choices[0].identity, choices[1].identity, choices[1].owned = domain.ModelGenuine, domain.ModelSubstituted, true
-	selected, _, err := p.admittedAccount(t.Context(), choices, settings, "key", false, true)
-	if err != nil || !selected.owned {
-		t.Fatalf("%+v %v", selected.account, err)
-	}
-}
-
 type recheckStub struct {
 	settings domain.RuntimeSettings
 	accounts []domain.Account
 	checks   domain.ModelChecks
+	usage    map[string]domain.AccountSelectionState
 	asked    []string
 	err      error
 }
@@ -75,6 +56,9 @@ func (s *recheckStub) LoadSettings(context.Context) (domain.RuntimeSettings, err
 }
 func (s *recheckStub) ModelChecks(context.Context, string) (domain.ModelChecks, error) {
 	return s.checks, nil
+}
+func (s *recheckStub) AccountSelectionSnapshot(context.Context, []string) (map[string]domain.AccountSelectionState, error) {
+	return s.usage, nil
 }
 func (s *recheckStub) ExecuteWarmupForGeneration(_ context.Context, account string, generation int64, model string, effort *string, prompt string) error {
 	if generation != 4 || effort == nil || *effort != "low" || prompt == "" {
@@ -110,6 +94,10 @@ func TestAvoidedAccountsAreAskedAgain(t *testing.T) {
 	add("recent", domain.AccountActive, "gpt-6.3-astra", 0.98, 2*time.Hour)
 	add("paused", domain.AccountPaused, "gpt-6.3-astra", 0.98, 5*time.Hour)
 	add("exhausted", domain.AccountQuotaExceeded, "gpt-6.3-astra", 0.98, 5*time.Hour)
+	// ChatGPT has refused nothing yet, but the week is used up.
+	add("used up", domain.AccountActive, "gpt-6.3-astra", 0.98, 5*time.Hour)
+	reset, week := now.Add(24*time.Hour), 7*24*60
+	stub.usage = map[string]domain.AccountSelectionState{"used up": {Quotas: []domain.AccountQuota{{AccountID: "used up", Window: "secondary", UsedPercent: 100, WindowMinutes: &week, ResetAt: &reset, ObservedAt: now}}}}
 	service := NewModelRecheckService(stub, stub, func() time.Time { return now })
 	run := func(wantErr bool, want ...string) {
 		t.Helper()

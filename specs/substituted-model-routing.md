@@ -55,13 +55,13 @@ successful text answer of a ChatGPT account --read `top_p` of its response objec
 Requirements:
 
   R1:
-The runtime SHALL take `top_p` from the response object of the first startup event that has it, else from the terminal response. Only a successful answer of a ChatGPT account with output tokens counts. A request with audio, also in its history, and a request that sets `top_p` itself SHALL NOT count.
+The runtime SHALL take `top_p` from the response object of the first startup event that has it, else from the terminal response. Only a successful answer of a ChatGPT account with output tokens counts. A request with audio, also in its history, a request whose earlier turns only the provider knows, and a request that sets `top_p` itself SHALL NOT count.
 
   R2:
 The store SHALL keep one record per account and model with the account generation, the latest value, when its request was sent, and since when the value has been full (1 or more) or reduced (below 1). An answer to a request that was sent earlier than the recorded one, or by a former generation of the account, SHALL NOT change the record. A record with an unchanged value SHALL be rewritten at most every 10 minutes. A failure to store it SHALL NOT affect the answer, its accounting or its ownership.
 
   R3:
-An account gets the genuine model when its latest value is full, and a substituted one when it is reduced and some account has answered the same model with a full value within the last 30 days. Values older than 24 hours or of a former generation say nothing. Without a full value from any account nothing SHALL be reported.
+An account gets the genuine model when its latest value is full, and a substituted one when it is reduced and some account, itself included, has answered the same model with a full value within the last 30 days. Values older than 24 hours or of a former generation say nothing. Without a full value from any account nothing SHALL be reported.
 
 Tables:
 account_model_checks
@@ -92,7 +92,7 @@ internal/adapters/sqlite/model_checks_test.go
  - description: migration 59 on a database of schema 58 keeps the settings and turns the option on
    requirements: R2
 internal/adapters/httpapi/model_check_test.go
- - description: through the real provider adapter the value comes from the startup event and from the terminal response, over SSE, WebSocket and without streaming; audio, a client's `top_p` and a failed answer do not count
+ - description: through the real provider adapter the value comes from the startup event and from the terminal response, over SSE, WebSocket and without streaming; audio, audio in a history that only the provider knows, a client's `top_p` and a failed answer do not count
    requirements: R1
 
 ### 2. Prefer accounts with the real model for new work
@@ -119,16 +119,18 @@ Astra turn whose owner gets a substitute --look for a genuine account with free 
 Requirements:
 
   R5:
-The turn SHALL be rebuilt by the rules of a quota replay and sent to an account whose latest value is full and whose usage is within the reallocation thresholds of sticky sessions. It SHALL be decided before anything is sent; a request that was sent SHALL NOT be repeated because of a substitution.
+The turn SHALL be rebuilt by the rules of a quota replay and sent to an account that is not sticky-only, gets the genuine model and whose usage is within the reallocation thresholds of sticky sessions. It SHALL be decided before anything is sent; a request that was sent SHALL NOT be repeated because of a substitution.
 
   R6:
-The chat SHALL stay with its owner when the owner is sticky-only, when the request or the response it names is bound to the account, when the conversation requires a capability, when the turn is a compaction, when the conversation cannot be rebuilt, or when no such account is free at once. None of these SHALL fail or delay the turn.
+The chat SHALL stay with its owner when the owner is sticky-only, when the request or the response it names is bound to the account, when the conversation requires a capability, when the turn is a compaction, when the conversation cannot be rebuilt, or when no such account is free at once. It SHALL also stay when the owner is not a candidate for new work itself: a turn that the other account refuses must be able to return to it. None of these SHALL fail or delay the turn. After a moved turn that failed without a refusal of quota or audio, no chat SHALL be moved to that account for 5 minutes, so that the client's retry is answered by the owner.
 
 Tests:
 internal/adapters/httpapi/model_check_test.go
  - description: a chat over HTTP and one over WebSocket with `previous_response_id` continue on the genuine account with their whole history once and without encrypted reasoning, and stay there
    requirements: R5
- - description: a sticky-only owner, a bound conversation, a missing history, a full genuine account and one near its limit keep the chat where it is
+ - description: a sticky-only owner or target, a bound conversation, a missing history, an owner that seems used up, a full genuine account and one near its limit keep the chat where it is
+   requirements: R5, R6
+ - description: after a failed move the retry is answered by the owner; an account that refuses audio gets a chat with audio once
    requirements: R5, R6
 
 ### 4. Ask accounts that get no Astra traffic
@@ -138,11 +140,11 @@ internal/adapters/httpapi/model_check_test.go
 Requirements:
 
   R7:
-While the option is on, the runtime SHALL send an active ChatGPT account one short text request with effort `low` for each `-astra` model that it got a substitute for and that it has not answered for 3 hours. The requests SHALL be sent one after another and accounted like warm-ups. After a failed request the same account and model SHALL be left alone for 30 minutes. An account with traffic, with the genuine model or without a verdict SHALL NOT be asked.
+While the option is on, the runtime SHALL send an active ChatGPT account with quota left one short text request with effort `low` for each `-astra` model that it got a substitute for and that it has not answered for 3 hours. The requests SHALL be sent one after another and accounted like warm-ups. After a failed request the same account and model SHALL be left alone for 30 minutes. An account with traffic, with the genuine model or without a verdict SHALL NOT be asked.
 
 Tests:
 internal/application/model_check_test.go
- - description: only due, active and substituted accounts are asked; a failure is not repeated at once; nothing is sent with the option off
+ - description: only due, active and substituted accounts with quota left are asked; a failure is not repeated at once; nothing is sent with the option off
    requirements: R7
 
 ### 5. Show it in the dashboard
@@ -152,7 +154,7 @@ account list --compute the verdicts--> `substitutedModels` per account --render-
 Requirements:
 
   R8:
-`GET /api/accounts` SHALL list per account the models it gets a substitute for, any model and not only Astra, with the time since when and the time of the last check. The read SHALL stay at a fixed number of statements. The dashboard SHALL mark such an account in the table and explain it in the detail sheet. The option SHALL be a switch in the routing settings, on by default.
+`GET /api/accounts` SHALL list per account the models it gets a substitute for, any model and not only Astra, with the time since when and the time of the last check. The read SHALL stay at a fixed number of statements. The dashboard SHALL, whatever the option is, mark such an account in the table and explain it in the detail sheet. The option SHALL be a switch in the routing settings, on by default.
 
 Tests:
 internal/adapters/httpapi/accounts_list_test.go
@@ -185,3 +187,6 @@ web/src/features/accounts/components/accounts-page.test.tsx, substituted-models.
 - 2026-12-24: a chat moves only to an account seen with a full value, because a move costs the prompt cache.
 - 2026-12-24: the compaction of an existing chat stays with its owner; the next turn moves the chat.
 - 2026-12-24: the record is stored, unlike the memory of audio refusals, because the dashboard shows since when, and because an account without traffic would otherwise be forgotten after an update.
+- 2026-12-24, review: a chat moves only while its owner is a candidate itself. This keeps a way back after a refusal and lets the audio rule judge both accounts together.
+- 2026-12-24, review: a failed moved turn is not repeated on the owner within the same request, because it may have run. The account is left alone for five minutes instead, and the client's retry goes to the owner.
+- 2026-12-24, review: accounts whose subscription quota is used up but that have purchased credits stay eligible, as for every other request.

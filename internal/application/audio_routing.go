@@ -32,21 +32,22 @@ func audioInputRefused(err error) bool {
 	return errors.As(err, &failure) && failure.AudioRefused
 }
 
-// audioRefusals remembers which accounts refused audio for a model (R7). The
-// catalog advertises audio for accounts that refuse it, so a refusal is the
-// only evidence. The memory belongs to one worker; a new one learns again.
-type audioRefusals struct {
+// accountRefusals remembers for a while which accounts did not serve a model,
+// such as the ones that refused audio (R7): the catalog advertises audio for
+// accounts that refuse it, so a refusal is the only evidence. The memory
+// belongs to one worker; a new one learns again.
+type accountRefusals struct {
 	mu    sync.Mutex
-	until map[audioRefusalKey]time.Time
+	until map[accountRefusalKey]time.Time
 }
 
-type audioRefusalKey struct {
+type accountRefusalKey struct {
 	accountID  string
 	generation int64
 	model      string
 }
 
-func (a *audioRefusals) remember(account domain.Account, model string, now time.Time) {
+func (a *accountRefusals) remember(account domain.Account, model string, now time.Time, ttl time.Duration) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	for key, until := range a.until {
@@ -55,27 +56,27 @@ func (a *audioRefusals) remember(account domain.Account, model string, now time.
 		}
 	}
 	if a.until == nil {
-		a.until = map[audioRefusalKey]time.Time{}
+		a.until = map[accountRefusalKey]time.Time{}
 	}
-	a.until[audioRefusalKey{account.ID, account.Generation, model}] = now.Add(audioRefusalTTL)
+	a.until[accountRefusalKey{account.ID, account.Generation, model}] = now.Add(ttl)
 }
 
-func (a *audioRefusals) forget(account domain.Account, model string) {
+func (a *accountRefusals) forget(account domain.Account, model string) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	delete(a.until, audioRefusalKey{account.ID, account.Generation, model})
+	delete(a.until, accountRefusalKey{account.ID, account.Generation, model})
 }
 
-func (a *audioRefusals) refused(account domain.Account, model string, now time.Time) bool {
+func (a *accountRefusals) refused(account domain.Account, model string, now time.Time) bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	return a.until[audioRefusalKey{account.ID, account.Generation, model}].After(now)
+	return a.until[accountRefusalKey{account.ID, account.Generation, model}].After(now)
 }
 
 // accepting is the step "drop the accounts known to refuse audio for the
 // model" (R7). When every candidate refused, all stay eligible and are asked
 // again, unless strict: then the turn can go on without its audio (R10).
-func (a *audioRefusals) accepting(choices []accountCandidate, model string, now time.Time, strict bool) []accountCandidate {
+func (a *accountRefusals) accepting(choices []accountCandidate, model string, now time.Time, strict bool) []accountCandidate {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if len(a.until) == 0 {
@@ -83,7 +84,7 @@ func (a *audioRefusals) accepting(choices []accountCandidate, model string, now 
 	}
 	kept := make([]accountCandidate, 0, len(choices))
 	for _, choice := range choices {
-		if !a.until[audioRefusalKey{choice.account.ID, choice.account.Generation, model}].After(now) {
+		if !a.until[accountRefusalKey{choice.account.ID, choice.account.Generation, model}].After(now) {
 			kept = append(kept, choice)
 		}
 	}

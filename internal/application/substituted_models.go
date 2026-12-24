@@ -64,6 +64,23 @@ func withoutSubstitutes(available []accountCandidate) []accountCandidate {
 	return available
 }
 
+// hiddenHistory reports whether earlier turns are known only to the provider:
+// they may have audio (R1).
+func hiddenHistory(request responseRequest, owner *domain.Continuation, stored *lazyHistory) bool {
+	if request.Previous == "" {
+		return providerConversationBound(request.Object["conversation"])
+	}
+	if owner == nil || len(owner.ContextEncrypted) == 0 {
+		return true
+	}
+	_, err := stored.get()
+	return err != nil
+}
+
+// failedMoveTTL is how long no further chat is moved to an account that failed
+// a moved turn, so that the client's retry is answered by the chat's owner.
+const failedMoveTTL = 5 * time.Minute
+
 // departure is a chat that leaves an account with a substituted model: its
 // request, prepared for the chosen account, and that account.
 type departure struct {
@@ -81,8 +98,9 @@ func (p *Proxy) leaveSubstitute(ctx context.Context, keyID string, request respo
 		request.CompactionTrigger || request.FilePinned || request.Previous != "" && (owner.FilePinned || len(owner.ContextEncrypted) == 0) {
 		return nil
 	}
+	now := time.Now()
 	checks, err := p.steeredChecks(ctx, settings, request.Model)
-	if err != nil || checks.Identity(account.ID, account.Generation, canonicalModel(request.Model), time.Now()) != domain.ModelSubstituted {
+	if err != nil || checks.Identity(account.ID, account.Generation, canonicalModel(request.Model), now) != domain.ModelSubstituted {
 		return nil
 	}
 	history, err := stored.get()
@@ -91,14 +109,15 @@ func (p *Proxy) leaveSubstitute(ctx context.Context, keyID string, request respo
 	}
 	request.Object = maps.Clone(request.Object) // Selection may change the service tier.
 	request.ResponsesLite = request.ResponsesLite || inputUsesResponsesLite(history.Items)
-	left := owner
-	left.QuotaRefused = true
-	choices, err := p.accountCandidates(ctx, keyID, &request, settings, route, &left, account, nil)
-	if err != nil {
+	choices, err := p.accountCandidates(ctx, keyID, &request, settings, route, nil, account, nil)
+	// The owner must be a candidate itself: a turn that the other account
+	// refuses can then return to it.
+	if err != nil || !slices.ContainsFunc(choices, func(choice accountCandidate) bool { return choice.account.ID == account.ID }) {
 		return nil
 	}
 	choices = slices.DeleteFunc(choices, func(choice accountCandidate) bool {
-		return choice.identity != domain.ModelGenuine || !withinReallocationThresholds(choice, settings)
+		return choice.identity != domain.ModelGenuine || choice.account.StickyOnly ||
+			!withinReallocationThresholds(choice, settings) || p.failedMoves.refused(choice.account, request.Model, now)
 	})
 	if len(choices) == 0 {
 		return nil
@@ -106,11 +125,10 @@ func (p *Proxy) leaveSubstitute(ctx context.Context, keyID string, request respo
 	if _, err := replayBody(request, history); err != nil {
 		return nil
 	}
-	// The owner stays among the candidates, so the chat never waits for another account.
-	choices = append(choices, accountCandidate{account: account, identity: domain.ModelSubstituted, owned: true})
-	chosen, lease, err := p.admittedAccount(ctx, choices, settings, keyID, false, true)
-	if err != nil || chosen.owned {
-		lease.release()
+	atOnce, cancel := context.WithCancel(ctx) // Admission tries once before it waits.
+	cancel()
+	chosen, lease, err := p.admittedAccount(atOnce, choices, settings, keyID, false, true)
+	if err != nil {
 		return nil
 	}
 	return &departure{request: request, account: chosen.account, price: chosen.price, lease: lease}

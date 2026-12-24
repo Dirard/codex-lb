@@ -2,6 +2,7 @@ package httpapi_test
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"slices"
 	"strings"
@@ -50,6 +51,45 @@ func (f *audioFixture) identity(t *testing.T, account, model string) domain.Mode
 		t.Fatal(err)
 	}
 	return checks.Identity(account, 0, model, time.Now())
+}
+
+func (f *audioFixture) limitStreams(t *testing.T, limit int) {
+	t.Helper()
+	settings, err := f.store.LoadSettings(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	settings.ProxyAccountStreamLimitOverride = &limit
+	if err := f.store.SaveSettings(t.Context(), settings); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// holdChats keeps new Astra chats running until the test ends.
+func (f *audioFixture) holdChats(t *testing.T, chats int) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	t.Cleanup(cancel)
+	t.Cleanup(func() { close(f.hold) })
+	for range chats {
+		before := len(f.calls())
+		interruptWrite(t, ctx, interruptConnection(t, ctx, f.server, "/backend-api/codex/responses"),
+			`{"type":"response.create","model":"gpt-6.3-astra","input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"HOLD ANYWHERE"}]}]}`)
+		for deadline := time.Now().Add(5 * time.Second); len(f.calls()) == before; time.Sleep(5 * time.Millisecond) {
+			if time.Now().After(deadline) {
+				t.Fatal("the chat did not start")
+			}
+		}
+	}
+}
+
+// use records how much of the account's 5-hour window is used.
+func (f *audioFixture) use(t *testing.T, account string, percent float64) {
+	t.Helper()
+	reset, minutes := time.Now().Add(time.Hour), 300
+	if err := f.store.SaveAccountQuota(t.Context(), domain.AccountQuota{AccountID: account, Window: "primary", UsedPercent: percent, ResetAt: &reset, WindowMinutes: &minutes, ObservedAt: time.Now()}); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func (f *audioFixture) turn(t *testing.T, thread, body string) string {
@@ -182,6 +222,41 @@ func TestAnswersShowWhichModelTheyCameFrom(t *testing.T) {
 	}
 }
 
+// ChatGPT serves audio by the real model, so a chat with audio in its history
+// says nothing, not even when only the provider knows that history (R1).
+func TestAudioInTheHistoryIsNoEvidence(t *testing.T) {
+	for name, hidden := range map[string]bool{"stored history": false, "history only at the provider": true} {
+		t.Run(name, func(t *testing.T) {
+			f := newSubstituteFixture(t)
+			f.observe(t, "backup-account", "gpt-6.3-astra", 1)
+			f.observe(t, "wire-account", "gpt-6.3-astra", 0.98)
+			if err := f.store.UpdateAccountStickyOnly(t.Context(), "wire-account", true); err != nil {
+				t.Fatal(err) // Keeps the chat there.
+			}
+			f.set(func() { f.topP["wire-account"] = 1; f.refuse["backup-account"] = true })
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			turn := wsTurn(t, ctx, interruptConnection(t, ctx, f.server, "/backend-api/codex/responses"))
+			turn(`{"type":"response.create","model":"gpt-6.3-astra","input":[` + heardMessage + `]}`)
+			calls := f.calls()
+			response := fmt.Sprintf("resp_%d", len(calls))
+			if calls[len(calls)-1] != "wire-account" {
+				t.Fatalf("the recording went to %v", calls)
+			}
+			if hidden {
+				f.evict(t, response)
+			}
+			next := turn(`{"type":"response.create","model":"gpt-6.3-astra","previous_response_id":"` + response + `","input":[` + goOnMessage + `]}`)
+			if calls = f.calls(); calls[len(calls)-1] != "wire-account" || !strings.Contains(next, "response.completed") {
+				t.Fatalf("the next turn went to %v: %s", calls, next)
+			}
+			if f.identity(t, "wire-account", "gpt-6.3-astra") != domain.ModelSubstituted {
+				t.Fatal("an answer to a chat with audio cleared the verdict")
+			}
+		})
+	}
+}
+
 // A chat on an account with a substitute goes on where the real model is, with
 // its whole history and without the former reasoning, and stays there (R5).
 func TestAstraChatLeavesASubstitutedModel(t *testing.T) {
@@ -231,6 +306,47 @@ func TestAstraChatLeavesASubstitutedModel(t *testing.T) {
 		}
 		f.wantCalls(t, "wire-account", "backup-account", "wire-account")
 	})
+	// A better model is no reason for an outage: after a failed move the owner answers.
+	t.Run("the other account fails", func(t *testing.T) {
+		f := newSubstituteFixture(t)
+		f.turn(t, "one", astra(audioRequest(plainMessage)))
+		f.turn(t, "two", astra(audioRequest(plainMessage)))
+		f.observe(t, "backup-account", "gpt-6.3-astra", 1)
+		f.set(func() { f.overloaded = "backup-account" })
+		next := astra(audioRequest(plainMessage, answerMessage(1), goOnMessage))
+		if status, body := f.post(t, "one", next); status == 200 {
+			t.Fatalf("the overloaded account answered: %s", body)
+		}
+		for _, thread := range []string{"one", "two"} {
+			if account := f.turn(t, thread, next); account != "wire-account" {
+				t.Fatalf("%s was answered by %s", thread, account)
+			}
+		}
+		f.wantCalls(t, "wire-account", "wire-account", "backup-account", "wire-account", "wire-account")
+	})
+	// The owner accepts audio, the other account does not: the chat goes back
+	// once and then continues as before.
+	t.Run("the other account refuses audio", func(t *testing.T) {
+		f := newSubstituteFixture(t)
+		f.set(func() { f.refuse["backup-account"] = true })
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		defer cancel()
+		turn := wsTurn(t, ctx, interruptConnection(t, ctx, f.server, "/backend-api/codex/responses"))
+		turn(`{"type":"response.create","model":"gpt-6.3-astra","input":[` + heardMessage + `]}`)
+		f.observe(t, "backup-account", "gpt-6.3-astra", 1)
+		f.observe(t, "wire-account", "gpt-6.3-astra", 0.98)
+		previous := "resp_1"
+		for range 3 {
+			turn(`{"type":"response.create","model":"gpt-6.3-astra","previous_response_id":"` + previous + `","input":[` + goOnMessage + `]}`)
+			previous = fmt.Sprintf("resp_%d", len(f.calls()))
+		}
+		f.wantCalls(t, "wire-account", "backup-account", "wire-account", "wire-account", "wire-account")
+		for i, body := range f.bodies[3:] {
+			if !strings.Contains(body, "previous_response_id") || strings.Contains(body, "input_audio") {
+				t.Fatalf("turn %d repeats the conversation: %s", i+3, body)
+			}
+		}
+	})
 }
 
 // Whatever keeps a chat on its account, the turn is answered there at once (R6).
@@ -257,17 +373,19 @@ func TestAstraChatThatCannotMoveStays(t *testing.T) {
 				t.Fatal(err)
 			}
 		}},
-		"stored item": {astra(audioRequest(plainMessage, `{"type":"item_reference","id":"msg_1"}`, goOnMessage)), nil},
-		"no history":  {named, func(t *testing.T, f *audioFixture) { f.evict(t, "resp_1") }},
-		"unknown account": {next, func(t *testing.T, f *audioFixture) {
-			saveAccount(t, f, "backup-account", func(a *domain.Account) { a.Status = domain.AccountPaused })
-		}},
-		"almost no quota": {next, func(t *testing.T, f *audioFixture) {
-			reset, minutes := time.Now().Add(time.Hour), 300
-			if err := f.store.SaveAccountQuota(t.Context(), domain.AccountQuota{AccountID: "backup-account", Window: "primary", UsedPercent: 97, ResetAt: &reset, WindowMinutes: &minutes, ObservedAt: time.Now()}); err != nil {
+		"the other account is sticky-only": {next, func(t *testing.T, f *audioFixture) {
+			if err := f.store.UpdateAccountStickyOnly(t.Context(), "backup-account", true); err != nil {
 				t.Fatal(err)
 			}
 		}},
+		// It would not get the chat back after a refusal of the other account.
+		"the owner's quota seems used up": {next, func(t *testing.T, f *audioFixture) { f.use(t, "wire-account", 100) }},
+		"stored item":                     {astra(audioRequest(plainMessage, `{"type":"item_reference","id":"msg_1"}`, goOnMessage)), nil},
+		"no history":                      {named, func(t *testing.T, f *audioFixture) { f.evict(t, "resp_1") }},
+		"unknown account": {next, func(t *testing.T, f *audioFixture) {
+			saveAccount(t, f, "backup-account", func(a *domain.Account) { a.Status = domain.AccountPaused })
+		}},
+		"almost no quota": {next, func(t *testing.T, f *audioFixture) { f.use(t, "backup-account", 97) }},
 	} {
 		t.Run(name, func(t *testing.T) {
 			f := newSubstituteFixture(t)
@@ -297,25 +415,10 @@ func TestAstraChatThatCannotMoveStays(t *testing.T) {
 	})
 	t.Run("busy account", func(t *testing.T) {
 		f := newSubstituteFixture(t)
-		settings, err := f.store.LoadSettings(t.Context())
-		if err != nil {
-			t.Fatal(err)
-		}
-		one := 1
-		settings.ProxyAccountStreamLimitOverride = &one
-		if err := f.store.SaveSettings(t.Context(), settings); err != nil {
-			t.Fatal(err)
-		}
+		f.limitStreams(t, 1)
 		f.turn(t, "one", astra(audioRequest(plainMessage)))
 		f.observe(t, "backup-account", "gpt-6.3-astra", 1)
-		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
-		defer cancel()
-		held := interruptConnection(t, ctx, f.server, "/backend-api/codex/responses")
-		interruptWrite(t, ctx, held, `{"type":"response.create","model":"gpt-6.3-astra","input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"HOLD"}]}]}`)
-		for deadline := time.Now().Add(5 * time.Second); len(f.calls()) < 2 && time.Now().Before(deadline); {
-			time.Sleep(5 * time.Millisecond)
-		}
-		defer close(f.hold)
+		f.holdChats(t, 1)
 		started := time.Now()
 		if account := f.turn(t, "one", next); account != "wire-account" {
 			t.Fatalf("the chat went to %s", account)
@@ -325,6 +428,18 @@ func TestAstraChatThatCannotMoveStays(t *testing.T) {
 		}
 		if calls := f.calls(); !slices.Equal(calls, []string{"wire-account", "backup-account", "wire-account"}) {
 			t.Fatalf("calls %v", calls)
+		}
+	})
+	t.Run("every account is busy", func(t *testing.T) {
+		f := newSubstituteFixture(t)
+		f.limitStreams(t, 1)
+		f.turn(t, "one", astra(audioRequest(plainMessage)))
+		f.observe(t, "backup-account", "gpt-6.3-astra", 1)
+		f.holdChats(t, 2)
+		started := time.Now()
+		status, body := f.post(t, "one", next)
+		if waited := time.Since(started); status != 429 || waited >= 2*fixtureQueueTimeout {
+			t.Fatalf("%d after %s: %s", status, waited, body)
 		}
 	})
 	t.Run("compaction", func(t *testing.T) {

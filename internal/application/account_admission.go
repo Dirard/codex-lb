@@ -219,21 +219,20 @@ func (p *Proxy) admittedAccount(ctx context.Context, choices []accountCandidate,
 				available = append(available, choice)
 				continue
 			}
-			confirmed := confirmedOwner || choice.owned
 			creates, streams := a.pressureLocked(choice.account.ID)
 			if settings.ProxyAccountResponseCreateLimit > 0 && creates >= settings.ProxyAccountResponseCreateLimit {
 				reason = "account_response_create_cap"
 				continue
 			}
 			streamLimit := settings.ProxyAccountStreamLimit
-			if streamWork && streamLimit > 0 && !confirmed {
+			if streamWork && streamLimit > 0 && !confirmedOwner {
 				streamLimit = max(1, streamLimit-settings.ProxyAccountStreamRecoveryReserve)
 			}
 			if streamWork && streamLimit > 0 && streams >= streamLimit {
 				reason = "account_stream_cap"
 				continue
 			}
-			if fairDenied && !choice.owned {
+			if fairDenied {
 				reason = "api_key_stream_fair_share"
 				continue
 			}

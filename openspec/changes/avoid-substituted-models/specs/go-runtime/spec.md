@@ -2,18 +2,21 @@
 
 ### Requirement: An account that gets a substituted model is recognized and avoided
 
-ChatGPT can answer a model name with a weaker model on some accounts. The runtime SHALL recognize this by `top_p` in the response object of successful answers: a value of 1 or more is full, a lower one is reduced. Only answers of ChatGPT accounts with output tokens SHALL count. Requests with audio, also in their history, and requests that set `top_p` SHALL NOT count.
+ChatGPT can answer a model name with a weaker model on some accounts. The runtime SHALL recognize this by `top_p` in the response object of successful answers: a value of 1 or more is full, a lower one is reduced. Only answers of ChatGPT accounts with output tokens SHALL count. Requests with audio, also in their history, requests whose earlier turns only the provider knows, and requests that set `top_p` SHALL NOT count.
 
-The runtime SHALL store the latest value per account, account generation and model, judged by when the request was sent, and since when it has been full or reduced. A failure to store it SHALL NOT affect the answer, its accounting or its ownership. An account gets a substitute for a model when its latest value is reduced, not older than 24 hours and of its current generation, and some account answered the same model with a full value within the last 30 days. Without such an answer from any account nothing SHALL be reported.
+The runtime SHALL store the latest value per account, account generation and model, judged by when the request was sent, and since when it has been full or reduced. A failure to store it SHALL NOT affect the answer, its accounting or its ownership. An account gets a substitute for a model when its latest value is reduced, not older than 24 hours and of its current generation, and some account, itself included, answered the same model with a full value within the last 30 days. An older value or one of a former generation says nothing about the account. Without such an answer from any account nothing SHALL be reported.
 
 The setting `avoidSubstitutedModels` SHALL be on by default. While it is on, the following SHALL hold for models whose name ends in `-astra`:
 
 - New work SHALL NOT select an account that gets a substitute while another eligible account with free capacity remains. This SHALL come before manual priorities, resets, affinity and the routing strategy, and SHALL NOT refuse or delay a request.
-- A turn of a chat whose account gets a substitute SHALL be sent to an account whose latest value is full, when one within the reallocation thresholds of sticky sessions is free at once. The conversation SHALL be rebuilt by the rules of a quota replay before anything is sent. A request that was sent SHALL NOT be repeated because of a substitution.
-- The chat SHALL stay on its account when that account is sticky-only, when the request or the response it names is bound to the account, when the conversation requires a capability, when the turn is a compaction, or when the conversation cannot be rebuilt.
-- An active account that got a substitute and has not answered the model for three hours SHALL get one short text request, accounted like a warm-up. A failed one SHALL NOT be repeated for 30 minutes. Other accounts SHALL NOT be asked.
+- A turn of a chat whose account gets a substitute SHALL be sent to an account whose latest value is full, not older than 24 hours and of its current generation, when one within the reallocation thresholds of sticky sessions is free at once. The conversation SHALL be rebuilt by the rules of a quota replay before anything is sent. A request that was sent SHALL NOT be repeated because of a substitution.
+- The chat SHALL stay on its account when that account is sticky-only, when the request or the response it names is bound to the account, when the conversation requires a capability, when the turn is a compaction, or when the conversation cannot be rebuilt. It SHALL also stay when its account is not eligible for new work itself, so that a turn refused by the other account can return, and SHALL NOT move to a sticky-only account or, with audio, to one known to refuse audio.
+- When a moved turn fails without a refusal of quota or audio, no chat SHALL be moved to that account for five minutes, so that the client's retry is answered by the account that holds the chat.
+- An active account that got a substitute, has subscription quota or purchased credits left, and has not answered the model for three hours SHALL get one short text request, accounted like a warm-up. A failed one SHALL NOT be repeated for 30 minutes. Other accounts SHALL NOT be asked.
 
 Models with other names SHALL only be reported.
+
+The dashboard SHALL mark an account that gets a substitute in the accounts table with the names of the models, whatever the setting is. The detail sheet SHALL show since when and when each was last seen. The routing settings SHALL offer the setting as a switch.
 
 #### Scenario: A new chat
 - **GIVEN** two accounts, one of which answered `gpt-6.3-astra` with a reduced value and the other with a full one
@@ -28,6 +31,15 @@ Models with other names SHALL only be reported.
 #### Scenario: Nobody else can answer
 - **WHEN** every permitted account gets a substitute, or the others are exhausted or busy
 - **THEN** the affected account answers without an error and without waiting for the others
+
+#### Scenario: The other account fails
+- **GIVEN** a chat on the affected account
+- **WHEN** its next turn is sent to the account with the full value and fails there with 503
+- **THEN** the client's retry is answered by the affected account
+
+#### Scenario: The mark in the dashboard
+- **WHEN** an account answers `gpt-6.2-sol` with a reduced value after a full one of the same or another account
+- **THEN** the accounts table marks it with `gpt-6.2-sol`, although requests for that model are not steered
 
 #### Scenario: The model never answers with a full value
 - **WHEN** every account answers a model with a reduced value

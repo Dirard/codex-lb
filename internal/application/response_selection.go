@@ -22,8 +22,6 @@ type accountCandidate struct {
 	last                         uint64
 	// identity is the model the account gets for the requested name.
 	identity domain.ModelIdentity
-	// owned marks the account that already holds the conversation.
-	owned bool
 }
 
 func (c accountCandidate) weeklyUsed() float64 {
