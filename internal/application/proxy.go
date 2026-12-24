@@ -91,7 +91,8 @@ type Proxy struct {
 	compact             *CodexOperations
 	stateless           statelessResponses
 	audio               accountRefusals
-	failedMoves         accountRefusals   // Accounts that failed a chat moved to them.
+	failedMoves         accountRefusals   // Accounts and chats whose move failed.
+	leftAccounts        accountRefusals   // Accounts that chats left for a better model.
 	omitted             omittedRecordings // Recordings that chats went on without.
 
 	// sessions closes when drain or retirement began: long-lived client
@@ -652,8 +653,8 @@ func (p *Proxy) Respond(ctx context.Context, options ResponseOptions, body json.
 		safeZero := !output.visible && !result.OutputObserved && uncharged && (quota || audioRefused || imageLimitRefusal(result, callErr) || missingPreviousResponse(result, callErr))
 		plan, settleErr := p.settlement(id, options, account, request, price, result, callErr, safeZero, started, attemptAt, queueMS, output.firstEventMS, output.firstTokenMS)
 		settled := !plan.RetainUncertain
-		if moved != nil && account.ID == moved.account.ID && (callErr != nil || result.Failed) && !quota && !audioRefused && deliveryErr == nil && ctx.Err() == nil {
-			p.failedMoves.remember(account, request.Model, time.Now(), failedMoveTTL) // The client's retry stays with the owner.
+		if moved != nil && account.ID != owner.AccountID && (callErr != nil || result.Failed) && !quota && !audioRefused && deliveryErr == nil && !errors.Is(ctx.Err(), context.Canceled) {
+			p.moveFailed(*owner, account, request.Model)
 		}
 		if settleErr == nil && callErr == nil && !result.Failed && (hydrated || !hiddenHistory(request, owner, storedHistory)) {
 			plan.Observation = observedModel(account, request, result, attemptAt)

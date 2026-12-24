@@ -122,7 +122,7 @@ Requirements:
 The turn SHALL be rebuilt by the rules of a quota replay and sent to an account that is not sticky-only, gets the genuine model and whose usage is within the reallocation thresholds of sticky sessions. It SHALL be decided before anything is sent; a request that was sent SHALL NOT be repeated because of a substitution.
 
   R6:
-The chat SHALL stay with its owner when the owner is sticky-only, when the request or the response it names is bound to the account, when the conversation requires a capability, when the turn is a compaction, when the conversation cannot be rebuilt, or when no such account is free at once. It SHALL also stay when the owner is not a candidate for new work itself: a turn that the other account refuses must be able to return to it. None of these SHALL fail or delay the turn. After a moved turn that failed without a refusal of quota or audio, no chat SHALL be moved to that account for 5 minutes, so that the client's retry is answered by the owner.
+The chat SHALL stay with its owner when the owner is sticky-only, when the request or the response it names is bound to the account, when the conversation requires a capability, when the turn is a compaction, when the conversation cannot be rebuilt, or when no such account is free at once. It SHALL also stay when the owner is not a candidate for new work itself: a turn that the other account refuses must be able to return to it. None of these SHALL fail or delay the turn. A refused turn SHALL return to the owner with the owner's admission rights. After a moved turn that failed without a refusal of quota or audio, the chat SHALL stay with its owner for 5 minutes, so that the client's retry is answered there, and no other chat SHALL be moved to the account that failed. No chat SHALL be moved to an account that a chat left because of a substitute within the last 3 hours.
 
 Tests:
 internal/adapters/httpapi/model_check_test.go
@@ -130,7 +130,7 @@ internal/adapters/httpapi/model_check_test.go
    requirements: R5
  - description: a sticky-only owner or target, a bound conversation, a missing history, an owner that seems used up, a full genuine account and one near its limit keep the chat where it is
    requirements: R5, R6
- - description: after a failed move the retry is answered by the owner; an account that refuses audio gets a chat with audio once
+ - description: after a failed move, a timeout included, the retry is answered by the owner, also with several genuine accounts; a busy owner takes a refused turn back at once; values that change back and forth move a chat once; an account that refuses audio gets a chat with audio once
    requirements: R5, R6
 
 ### 4. Ask accounts that get no Astra traffic
@@ -171,7 +171,7 @@ web/src/features/accounts/components/accounts-page.test.tsx, substituted-models.
 3. [x] Selection of new work (R4) and the move of existing chats (R5, R6).
 4. [x] Recheck job and the option (R7).
 5. [x] Accounts API and dashboard (R8).
-6. [ ] Review, gates, release notes `go-v1.26.0`, archive the OpenSpec change, merge and publish. The owner updates the server.
+6. [x] Review, gates, release notes `go-v1.26.0`, archive the OpenSpec change, merge and publish. The owner updates the server.
 
 ## Open questions
 
@@ -180,7 +180,7 @@ web/src/features/accounts/components/accounts-page.test.tsx, substituted-models.
 ## Decision log
 
 - 2026-12-24: `top_p` instead of audio. It is in every answer, costs no request, and agrees with the second sign in all 104 records.
-- 2026-12-24: accounts are compared with each other instead of with a constant, because some models never answer with 1.0. If OpenAI drops the difference, no account is reported and routing is as before.
+- 2026-12-24: accounts are compared with each other instead of with a constant, because some models never answer with 1.0. If every account answers with 1.0, the marks disappear at once. If every account answers with 0.98, routing is as before once each has answered, but the marks can stay for up to 30 days after the last full value.
 - 2026-12-24: only `-astra` models are steered, as agreed with the owner. Concentrating Sol as well would exhaust the two Pro Lite accounts sooner.
 - 2026-12-24: a preference, not a filter. A weaker answer is better than none, and the only accounts with the real model may be exhausted.
 - 2026-12-24: unknown accounts are treated like genuine ones for new chats; their first answer gives the verdict, and a wrong start is corrected by the move of the chat.
@@ -190,3 +190,4 @@ web/src/features/accounts/components/accounts-page.test.tsx, substituted-models.
 - 2026-12-24, review: a chat moves only while its owner is a candidate itself. This keeps a way back after a refusal and lets the audio rule judge both accounts together.
 - 2026-12-24, review: a failed moved turn is not repeated on the owner within the same request, because it may have run. The account is left alone for five minutes instead, and the client's retry goes to the owner.
 - 2026-12-24, review: accounts whose subscription quota is used up but that have purchased credits stay eligible, as for every other request.
+- 2026-12-24, second review: the memory of failed moves and of accounts that chats left belongs to one process, like the memory of audio refusals. An update forgets it, which costs at most one more move per chat.

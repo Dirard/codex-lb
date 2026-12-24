@@ -17,7 +17,12 @@ import (
 // policy prefers, gets a weaker model, and "backup-account" the real one.
 func newSubstituteFixture(t *testing.T) *audioFixture {
 	t.Helper()
-	f := newAudioFixture(t)
+	return newTimedSubstituteFixture(t, 0)
+}
+
+func newTimedSubstituteFixture(t *testing.T, timeout time.Duration) *audioFixture {
+	t.Helper()
+	f := newTimedAudioFixture(t, timeout)
 	f.set(func() {
 		f.refuse = map[string]bool{}
 		f.topP = map[string]float64{"wire-account": 0.98, "backup-account": 1}
@@ -324,6 +329,93 @@ func TestAstraChatLeavesASubstitutedModel(t *testing.T) {
 		}
 		f.wantCalls(t, "wire-account", "wire-account", "backup-account", "wire-account", "wire-account")
 	})
+	t.Run("the other account stays silent", func(t *testing.T) {
+		f := newTimedSubstituteFixture(t, time.Second)
+		t.Cleanup(func() { close(f.hold) })
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		defer cancel()
+		turn := wsTurn(t, ctx, interruptConnection(t, ctx, f.server, "/backend-api/codex/responses"))
+		turn(`{"type":"response.create","model":"gpt-6.3-astra","input":[` + plainMessage + `]}`)
+		f.observe(t, "backup-account", "gpt-6.3-astra", 1)
+		next := `{"type":"response.create","model":"gpt-6.3-astra","previous_response_id":"resp_1","input":[` + strings.Replace(goOnMessage, "go on", "HOLD", 1) + `]}`
+		if got := turn(next); !strings.Contains(got, `"type":"error"`) {
+			t.Fatalf("the silent account answered: %s", got)
+		}
+		if got := turn(next); !strings.Contains(got, "resp_3") {
+			t.Fatalf("the retry: %s", got)
+		}
+		f.wantCalls(t, "wire-account", "backup-account", "wire-account")
+	})
+	t.Run("both other accounts fail", func(t *testing.T) {
+		f := newSubstituteFixture(t)
+		f.add(t, "third-account")
+		f.turn(t, "one", astra(audioRequest(plainMessage)))
+		f.observe(t, "backup-account", "gpt-6.3-astra", 1)
+		f.observe(t, "third-account", "gpt-6.3-astra", 1)
+		f.exhaust("backup-account")
+		f.set(func() { f.overloaded = "third-account" })
+		next := astra(audioRequest(plainMessage, answerMessage(1), goOnMessage))
+		if status, body := f.post(t, "one", next); status == 200 {
+			t.Fatalf("the overloaded account answered: %s", body)
+		}
+		if account := f.turn(t, "one", next); account != "wire-account" {
+			t.Fatalf("the retry was answered by %s", account)
+		}
+		f.wantCalls(t, "wire-account", "backup-account", "third-account", "wire-account")
+	})
+	t.Run("the retry does not try the next account", func(t *testing.T) {
+		f := newSubstituteFixture(t)
+		f.add(t, "third-account")
+		f.turn(t, "one", astra(audioRequest(plainMessage)))
+		f.observe(t, "backup-account", "gpt-6.3-astra", 1)
+		f.observe(t, "third-account", "gpt-6.3-astra", 1)
+		f.set(func() { f.overloaded = "backup-account" })
+		next := astra(audioRequest(plainMessage, answerMessage(1), goOnMessage))
+		if status, body := f.post(t, "one", next); status == 200 {
+			t.Fatalf("the overloaded account answered: %s", body)
+		}
+		if account := f.turn(t, "one", next); account != "wire-account" {
+			t.Fatalf("the retry was answered by %s", account)
+		}
+	})
+	t.Run("the value changes back and forth", func(t *testing.T) {
+		f := newSubstituteFixture(t)
+		current := f.turn(t, "one", astra(audioRequest(plainMessage)))
+		moves := 0
+		for range 5 {
+			other := map[string]string{"wire-account": "backup-account", "backup-account": "wire-account"}[current]
+			f.set(func() { f.topP[current], f.topP[other] = 0.98, 1 })
+			f.observe(t, current, "gpt-6.3-astra", 0.98)
+			f.observe(t, other, "gpt-6.3-astra", 1)
+			account := f.turn(t, "one", astra(audioRequest(plainMessage, answerMessage(1), goOnMessage)))
+			if account != current {
+				current, moves = account, moves+1
+			}
+		}
+		if moves != 1 {
+			t.Fatalf("the chat moved %d times: %v", moves, f.calls())
+		}
+	})
+	// The owner has only its recovery reserve free, which new work may not use.
+	for _, refused := range []string{"quota", "audio"} {
+		t.Run("a busy owner takes the turn back after a refusal of "+refused, func(t *testing.T) {
+			f := newSubstituteFixture(t)
+			f.limitStreams(t, 2)
+			f.turn(t, "one", astra(audioRequest(heardMessage)))
+			f.holdChats(t, 1)
+			f.observe(t, "wire-account", "gpt-6.3-astra", 0.98)
+			f.observe(t, "backup-account", "gpt-6.3-astra", 1)
+			if refused == "quota" {
+				f.exhaust("backup-account")
+			} else {
+				f.set(func() { f.refuse["backup-account"] = true })
+			}
+			if account := f.turn(t, "one", astra(audioRequest(heardMessage, answerMessage(1), goOnMessage))); account != "wire-account" {
+				t.Fatalf("answered by %s", account)
+			}
+			f.wantCalls(t, "wire-account", "wire-account", "backup-account", "wire-account")
+		})
+	}
 	// The owner accepts audio, the other account does not: the chat goes back
 	// once and then continues as before.
 	t.Run("the other account refuses audio", func(t *testing.T) {

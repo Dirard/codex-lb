@@ -200,7 +200,7 @@ func (p *Proxy) accountCandidates(ctx context.Context, keyID string, request *re
 		if err != nil {
 			return nil, err
 		}
-		entry := accountCandidate{account: account, price: price}
+		entry := accountCandidate{account: account, price: price, holder: account.ID == request.Holder}
 		if quotaMapped && account.Kind == domain.AccountChatGPT {
 			policy := settings.AdditionalQuotaRoutingPolicies[quotaDefinition.QuotaKey]
 			if policy == "" {

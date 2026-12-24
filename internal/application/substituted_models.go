@@ -77,9 +77,26 @@ func hiddenHistory(request responseRequest, owner *domain.Continuation, stored *
 	return err != nil
 }
 
-// failedMoveTTL is how long no further chat is moved to an account that failed
-// a moved turn, so that the client's retry is answered by the chat's owner.
-const failedMoveTTL = 5 * time.Minute
+const (
+	// failedMoveTTL is how long a chat stays with its owner after a move that
+	// failed, and how long no other chat is moved to the account that failed it.
+	failedMoveTTL = 5 * time.Minute
+	// leftAccountTTL is how long no chat is moved to an account that a chat
+	// left: a value that changes back and forth must not move chats each time.
+	leftAccountTTL = modelRecheckAge
+)
+
+// movedChat stands for a chat in the memory of failed moves.
+func movedChat(owner domain.Continuation) domain.Account {
+	return domain.Account{ID: "chat " + owner.KeyID + " " + owner.ResponseID}
+}
+
+// moveFailed leaves the client's retry to the owner of the chat.
+func (p *Proxy) moveFailed(owner domain.Continuation, account domain.Account, model string) {
+	now := time.Now()
+	p.failedMoves.remember(account, model, now, failedMoveTTL)
+	p.failedMoves.remember(movedChat(owner), model, now, failedMoveTTL)
+}
 
 // departure is a chat that leaves an account with a substituted model: its
 // request, prepared for the chosen account, and that account.
@@ -100,7 +117,8 @@ func (p *Proxy) leaveSubstitute(ctx context.Context, keyID string, request respo
 	}
 	now := time.Now()
 	checks, err := p.steeredChecks(ctx, settings, request.Model)
-	if err != nil || checks.Identity(account.ID, account.Generation, canonicalModel(request.Model), now) != domain.ModelSubstituted {
+	if err != nil || checks.Identity(account.ID, account.Generation, canonicalModel(request.Model), now) != domain.ModelSubstituted ||
+		p.failedMoves.refused(movedChat(owner), request.Model, now) {
 		return nil
 	}
 	history, err := stored.get()
@@ -117,7 +135,7 @@ func (p *Proxy) leaveSubstitute(ctx context.Context, keyID string, request respo
 	}
 	choices = slices.DeleteFunc(choices, func(choice accountCandidate) bool {
 		return choice.identity != domain.ModelGenuine || choice.account.StickyOnly ||
-			!withinReallocationThresholds(choice, settings) || p.failedMoves.refused(choice.account, request.Model, now)
+			!withinReallocationThresholds(choice, settings) || p.failedMoves.refused(choice.account, request.Model, now) || p.leftAccounts.refused(choice.account, request.Model, now)
 	})
 	if len(choices) == 0 {
 		return nil
@@ -131,5 +149,7 @@ func (p *Proxy) leaveSubstitute(ctx context.Context, keyID string, request respo
 	if err != nil {
 		return nil
 	}
+	p.leftAccounts.remember(account, request.Model, now, leftAccountTTL)
+	request.Holder = account.ID
 	return &departure{request: request, account: chosen.account, price: chosen.price, lease: lease}
 }

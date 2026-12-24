@@ -54,7 +54,10 @@ type audioFixture struct {
 
 const fixtureQueueTimeout = 300 * time.Millisecond
 
-func newAudioFixture(t *testing.T) *audioFixture {
+func newAudioFixture(t *testing.T) *audioFixture { t.Helper(); return newTimedAudioFixture(t, 0) }
+
+// newTimedAudioFixture ends every answer after timeout, 0 for the default.
+func newTimedAudioFixture(t *testing.T, timeout time.Duration) *audioFixture {
 	t.Helper()
 	f := &audioFixture{refuse: map[string]bool{"wire-account": true}, exhausted: map[string]bool{}, message: audioRefusalText, heard: map[string]bool{}, hold: make(chan struct{})}
 	upstream := httptest.NewServer(http.HandlerFunc(f.upstream))
@@ -63,7 +66,7 @@ func newAudioFixture(t *testing.T) *audioFixture {
 	var proxy *application.Proxy
 	f.server, f.store, proxy = wireFixtureWithProxyConfig(t, wireProvider(func(ctx context.Context, target application.ResponseTarget, body json.RawMessage, emit func(application.ResponseEvent) error) (application.ResponseResult, error) {
 		return adapter.Respond(ctx, target, body, emit)
-	}), application.ProxyConfig{MaxStreams: 4, MaxQueued: 4, QueueTimeout: fixtureQueueTimeout})
+	}), application.ProxyConfig{MaxStreams: 4, MaxQueued: 4, QueueTimeout: fixtureQueueTimeout, ResponseTimeout: timeout})
 	f.proxy = proxy
 	adapter = provider.New(f.store, fixedTokenSource{}, nil, provider.Config{HTTPClient: upstream.Client(), ChatGPTBaseURL: upstream.URL})
 	t.Cleanup(func() { adapter.Close() })

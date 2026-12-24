@@ -11,7 +11,9 @@ The setting `avoidSubstitutedModels` SHALL be on by default. While it is on, the
 - New work SHALL NOT select an account that gets a substitute while another eligible account with free capacity remains. This SHALL come before manual priorities, resets, affinity and the routing strategy, and SHALL NOT refuse or delay a request.
 - A turn of a chat whose account gets a substitute SHALL be sent to an account whose latest value is full, not older than 24 hours and of its current generation, when one within the reallocation thresholds of sticky sessions is free at once. The conversation SHALL be rebuilt by the rules of a quota replay before anything is sent. A request that was sent SHALL NOT be repeated because of a substitution.
 - The chat SHALL stay on its account when that account is sticky-only, when the request or the response it names is bound to the account, when the conversation requires a capability, when the turn is a compaction, or when the conversation cannot be rebuilt. It SHALL also stay when its account is not eligible for new work itself, so that a turn refused by the other account can return, and SHALL NOT move to a sticky-only account or, with audio, to one known to refuse audio.
-- When a moved turn fails without a refusal of quota or audio, no chat SHALL be moved to that account for five minutes, so that the client's retry is answered by the account that holds the chat.
+- A moved turn that the other account refuses SHALL be able to return to the account that holds the chat with that account's admission rights, recovery reserve included.
+- When a moved turn fails without a refusal of quota or audio, the chat SHALL stay on its account for five minutes, so that the client's retry is answered there, and no other chat SHALL be moved to the account that failed.
+- No chat SHALL be moved to an account that a chat left because of a substitute within the last three hours, so that values that change back and forth do not move chats each time.
 - An active account that got a substitute, has subscription quota or purchased credits left, and has not answered the model for three hours SHALL get one short text request, accounted like a warm-up. A failed one SHALL NOT be repeated for 30 minutes. Other accounts SHALL NOT be asked.
 
 Models with other names SHALL only be reported.
@@ -36,6 +38,10 @@ The dashboard SHALL mark an account that gets a substitute in the accounts table
 - **GIVEN** a chat on the affected account
 - **WHEN** its next turn is sent to the account with the full value and fails there with 503
 - **THEN** the client's retry is answered by the affected account
+
+#### Scenario: The value changes back and forth
+- **WHEN** two accounts answer in turn with a full and a reduced value every few minutes
+- **THEN** a chat moves once and then stays on the second account
 
 #### Scenario: The mark in the dashboard
 - **WHEN** an account answers `gpt-6.2-sol` with a reduced value after a full one of the same or another account

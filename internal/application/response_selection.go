@@ -22,6 +22,8 @@ type accountCandidate struct {
 	last                         uint64
 	// identity is the model the account gets for the requested name.
 	identity domain.ModelIdentity
+	// holder marks the account that a moved turn would return to.
+	holder bool
 }
 
 func (c accountCandidate) weeklyUsed() float64 {
