@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"io"
+	"log/slog"
 	"net/http"
 	"slices"
 	"sync"
@@ -46,6 +47,9 @@ type websocketSession struct {
 	dead           bool
 	retireWhenIdle bool
 	last           time.Time
+	opened         time.Time
+	messageBytes   int   // limit announced for this connection
+	lost           error // why the provider's side of the connection ended
 	timer          *time.Timer
 
 	// Reader state shared with the leased response without p.mu.
@@ -96,6 +100,8 @@ type websocketSessions struct {
 	lanes     int
 	maxLanes  int // live session bound; 0 uses defaultWebSocketSessions
 	closed    bool
+	limits    map[string]messageLimit // by provider
+	logger    *slog.Logger
 	readers   sync.WaitGroup
 	pings     sync.WaitGroup
 }
@@ -293,8 +299,13 @@ func (p *websocketSessions) acquire(ctx context.Context, target Target, previous
 			return nil, Result{}, errTransportClosed
 		}
 		entry.connection, entry.cancel = connection, cancel
+		entry.opened, entry.messageBytes = time.Now(), announcedLimit(response.Header)
+		changed := p.announceLocked(scope.ProviderID, entry.messageBytes)
 		p.readers.Add(1)
 		p.mu.Unlock()
+		if changed {
+			p.log().Info("provider announced its WebSocket message size", "provider", scope.ProviderID, "bytes", entry.messageBytes)
+		}
 		go p.read(readCtx, entry, connection)
 		return entry, Result{}, nil
 	}
@@ -337,6 +348,11 @@ func (p *websocketSessions) read(ctx context.Context, entry *websocketSession, c
 		kind, data, err := connection.Read(ctx)
 		if err == nil {
 			entry.lastFrame.Store(time.Now().UnixNano())
+		} else {
+			p.noteLoss(ctx, entry, err)
+			// Without a reader nobody answers a ping. End an upload in progress
+			// while its message is provably incomplete.
+			_ = connection.CloseNow()
 		}
 		lease := entry.lease.Load()
 		if lease == nil {
@@ -364,8 +380,37 @@ func (p *websocketSessions) read(ctx context.Context, entry *websocketSession, c
 	}
 }
 
+// noteLoss records why a conversation has to send its history again. An answer
+// that is still on its way to release is reported there.
+func (p *websocketSessions) noteLoss(ctx context.Context, entry *websocketSession, err error) {
+	if ctx.Err() != nil && websocket.CloseStatus(err) == -1 {
+		return // This side closed the connection.
+	}
+	p.mu.Lock()
+	entry.lost = err
+	anchored := entry.latest != ""
+	p.mu.Unlock()
+	if anchored {
+		p.logLoss(entry, err)
+	}
+}
+
+func (p *websocketSessions) isLost(entry *websocketSession) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return entry.lost != nil
+}
+
+func (p *websocketSessions) logLoss(entry *websocketSession, err error) {
+	p.log().Info("provider closed a connection that held a conversation", "provider", entry.key.ProviderID,
+		"close_code", int(websocket.CloseStatus(err)), "idle_ms", time.Since(time.Unix(0, entry.lastFrame.Load())).Milliseconds(), "age_ms", time.Since(entry.opened).Milliseconds())
+}
+
 func (p *websocketSessions) release(entry *websocketSession, keep bool, responseID string, acquired bool) {
 	p.mu.Lock()
+	if responseID != "" && entry.latest == "" && entry.lost != nil {
+		defer p.logLoss(entry, entry.lost) // Closed together with its first answer.
+	}
 	entry.refs--
 	if !keep && acquired {
 		p.discardLocked(entry)

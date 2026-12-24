@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"math"
 	"net/http"
 	"net/http/httptrace"
@@ -53,6 +54,8 @@ type Config struct {
 	ChatGPTReasoningFallback func(string) string
 	// UpstreamWebSocketSessions bounds live ChatGPT WebSocket sessions; 0 keeps the default.
 	UpstreamWebSocketSessions int
+	// Logger receives events of provider connections; nil discards them.
+	Logger *slog.Logger
 	// GrokTokens serves Grok subscription sources; without it they fail
 	// before dispatch.
 	GrokTokens GrokTokenSource
@@ -73,6 +76,9 @@ type Adapter struct {
 }
 
 func (a *Adapter) Close() error { return a.client.Close() }
+
+// WebSocketMessageLimit is the largest message worth sending to ChatGPT over a WebSocket now.
+func (a *Adapter) WebSocketMessageLimit() int { return a.client.WebSocketMessageLimit("chatgpt") }
 
 func (a *Adapter) RetireRequiredCapability(accountID, keyID string) {
 	a.client.RetireRequiredCapability(upstream.Owner{ProviderID: "chatgpt", AccountID: accountID, KeyID: keyID})
@@ -96,6 +102,7 @@ func New(store SourceStore, tokens ChatGPTTokenSource, cipher application.Secret
 	}
 	client := upstream.New(config.HTTPClient, config.Continuations)
 	client.SetWebSocketSessionLimit(config.UpstreamWebSocketSessions)
+	client.SetLogger(config.Logger)
 	return &Adapter{
 		store: store, cipher: cipher, chatgpt: tokens, client: client,
 		config: config, realtime: defaultRealtimeBounds,

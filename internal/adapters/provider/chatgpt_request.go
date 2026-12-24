@@ -64,6 +64,7 @@ func (a *Adapter) callChatGPT(ctx context.Context, target *upstream.Target, body
 		target.Capabilities.StreamTransport = upstream.TransportHTTP
 		beforeHTTP := time.Since(started).Milliseconds()
 		httpResult, httpErr := send()
+		httpResult.OverHTTP = true
 		httpResult.ConnectLatencyMS += result.ConnectLatencyMS
 		if httpResult.FirstEventMS > 0 {
 			httpResult.FirstEventMS += beforeHTTP
@@ -151,7 +152,7 @@ func (a *Adapter) chatGPTWireBody(target *upstream.Target, body json.RawMessage,
 		}{{"user", text}})
 	}
 	websocket := target.Capabilities.StreamTransport == upstream.TransportWebSocket
-	if target.SSEToWebSocket && string(object["generate"]) == "true" {
+	if target.SSEToWebSocket && !websocket && string(object["generate"]) == "true" {
 		delete(object, "generate")
 	}
 	lite, err := application.NormalizeCodexResponsesLite(object, websocket, trustedLite)
