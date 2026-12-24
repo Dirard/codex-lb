@@ -448,11 +448,14 @@ func TestLostConversationConnectionIsLogged(t *testing.T) {
 	for _, test := range []struct {
 		name string
 		wait time.Duration
-		turn string // the connection ends during this continuation
+		turn int // the connection ends during a continuation of this size
+		drop bool
 	}{
 		{name: "idle", wait: 50 * time.Millisecond},
 		{name: "together with the answer"},
-		{name: "during the next turn", turn: "resp_1"},
+		{name: "during the next turn", turn: 10},
+		{name: "during an upload", turn: 8 << 20},
+		{name: "dropped during an upload", turn: 8 << 20, drop: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			for range 10 {
@@ -461,8 +464,11 @@ func TestLostConversationConnectionIsLogged(t *testing.T) {
 						return
 					}
 					socket.write(opText, completedFrame("resp_1"))
-					if test.turn != "" {
-						_, _, _ = socket.message()
+					if test.turn != 0 {
+						_, _, _, _ = socket.read()
+					}
+					if test.drop {
+						return
 					}
 					time.Sleep(test.wait)
 					socket.close(1001)
@@ -476,12 +482,16 @@ func TestLostConversationConnectionIsLogged(t *testing.T) {
 				if _, err := adapter.OpenStream(t.Context(), target, Request{Body: uploadBody(10, "")}, drop); err != nil {
 					t.Fatal(err)
 				}
-				if test.turn != "" {
-					if _, err := adapter.OpenStream(t.Context(), target, Request{Body: uploadBody(10, test.turn)}, drop); err == nil {
+				if test.turn != 0 {
+					if _, err := adapter.OpenStream(t.Context(), target, Request{Body: uploadBody(test.turn, "resp_1")}, drop); err == nil {
 						t.Fatal("a closed connection answered")
 					}
 				}
-				for _, want := range []string{"announced", "close_code=1001"} {
+				code := "close_code=1001"
+				if test.drop {
+					code = "close_code=-1"
+				}
+				for _, want := range []string{"announced", code} {
 					select {
 					case line := <-log:
 						if !strings.Contains(line, want) || strings.Contains(line, "resp_1") || strings.Contains(line, target.AccountID) || strings.Contains(line, target.KeyID) || strings.Contains(line, target.SessionID) {
@@ -498,6 +508,40 @@ func TestLostConversationConnectionIsLogged(t *testing.T) {
 				}
 				if len(log) != 0 {
 					t.Fatalf("logged twice: %s", <-log)
+				}
+			}
+		})
+	}
+}
+
+func TestOwnCloseIsNotLoggedAsALoss(t *testing.T) {
+	for _, name := range []string{"cancelled", "stalled"} {
+		t.Run(name, func(t *testing.T) {
+			for range 10 {
+				ctx, cancel := context.WithCancel(t.Context())
+				server, _ := frameServer(t, func(_ int, socket *frameSocket) {
+					_, _, _ = socket.message()
+					socket.write(opText, completedFrame("resp_1"))
+					_, _, _, _ = socket.read()
+					if name == "cancelled" {
+						cancel()
+					}
+					time.Sleep(300 * time.Millisecond)
+				}, "134217728")
+				var log bytes.Buffer
+				adapter := New(server.Client(), nil)
+				adapter.SetLogger(slog.New(slog.NewTextHandler(&log, nil)))
+				adapter.websocketWriteTimeout = 100 * time.Millisecond
+				if _, err := adapter.OpenStream(t.Context(), uploadTarget(server), Request{Body: uploadBody(10, "")}, drop); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := adapter.OpenStream(ctx, uploadTarget(server), Request{Body: uploadBody(12<<20, "resp_1")}, drop); err == nil {
+					t.Fatal("an upload that nobody read succeeded")
+				}
+				cancel()
+				adapter.Close() // Ends the reader.
+				if strings.Contains(log.String(), "provider closed") {
+					t.Fatalf("log: %s", log.String())
 				}
 			}
 		})

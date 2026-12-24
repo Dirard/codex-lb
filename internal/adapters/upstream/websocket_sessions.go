@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"slices"
 	"sync"
@@ -67,6 +68,23 @@ type websocketSession struct {
 type websocketLease struct {
 	frames chan websocketFrame
 	done   chan struct{}
+}
+
+// awaitLoss gives the reader a moment to record why a write failed; release
+// ends the reader.
+func (l *websocketLease) awaitLoss() {
+	timeout := time.NewTimer(time.Second)
+	defer timeout.Stop()
+	for {
+		select {
+		case frame := <-l.frames:
+			if frame.err != nil {
+				return
+			}
+		case <-timeout.C:
+			return
+		}
+	}
 }
 
 // arm routes upstream frames to a new response; call it before response.create.
@@ -349,7 +367,7 @@ func (p *websocketSessions) read(ctx context.Context, entry *websocketSession, c
 		if err == nil {
 			entry.lastFrame.Store(time.Now().UnixNano())
 		} else {
-			p.noteLoss(ctx, entry, err)
+			p.noteLoss(entry, err)
 			// Without a reader nobody answers a ping. End an upload in progress
 			// while its message is provably incomplete.
 			_ = connection.CloseNow()
@@ -382,10 +400,7 @@ func (p *websocketSessions) read(ctx context.Context, entry *websocketSession, c
 
 // noteLoss records why a conversation has to send its history again. An answer
 // that is still on its way to release is reported there.
-func (p *websocketSessions) noteLoss(ctx context.Context, entry *websocketSession, err error) {
-	if ctx.Err() != nil && websocket.CloseStatus(err) == -1 {
-		return // This side closed the connection.
-	}
+func (p *websocketSessions) noteLoss(entry *websocketSession, err error) {
 	p.mu.Lock()
 	entry.lost = err
 	anchored := entry.latest != ""
@@ -401,7 +416,16 @@ func (p *websocketSessions) isLost(entry *websocketSession) bool {
 	return entry.lost != nil
 }
 
+// closedHere reports a connection that this side ended: the library returns
+// these errors after a local close, a cancellation or a write that timed out.
+func closedHere(err error) bool {
+	return websocket.CloseStatus(err) == -1 && (errors.Is(err, net.ErrClosed) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded))
+}
+
 func (p *websocketSessions) logLoss(entry *websocketSession, err error) {
+	if closedHere(err) {
+		return
+	}
 	p.log().Info("provider closed a connection that held a conversation", "provider", entry.key.ProviderID,
 		"close_code", int(websocket.CloseStatus(err)), "idle_ms", time.Since(time.Unix(0, entry.lastFrame.Load())).Milliseconds(), "age_ms", time.Since(entry.opened).Milliseconds())
 }

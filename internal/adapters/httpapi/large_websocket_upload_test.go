@@ -33,6 +33,8 @@ type largeChats struct {
 	// interrupt ends a WebSocket turn instead of an answer.
 	interrupt func(connection *websocket.Conn, message io.Reader) bool
 	refuse    func(w http.ResponseWriter) // answers a WebSocket handshake
+	unsigned  atomic.Int32                // HTTP requests to answer with 401
+	deaf      atomic.Bool                 // the account does not accept audio
 
 	mu    sync.Mutex
 	turns []largeTurn
@@ -80,6 +82,9 @@ func (f *largeChats) answer(transport string, connection int, body []byte) strin
 		Previous string `json:"previous_response_id"`
 	}
 	_ = json.Unmarshal(body, &request)
+	if f.deaf.Load() && bytes.Contains(body, []byte("input_audio")) {
+		return fmt.Sprintf(`{"type":"error","status":400,"error":{"type":"invalid_request_error","code":"invalid_value","param":"input","message":%q}}`, audioRefusalText)
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.turns = append(f.turns, largeTurn{transport, request.Previous, len(body), connection})
@@ -94,6 +99,10 @@ var largeConnections struct {
 func (f *largeChats) serve(w http.ResponseWriter, r *http.Request) {
 	if r.Header.Get("Upgrade") == "" {
 		body, _ := io.ReadAll(r.Body)
+		if f.unsigned.Add(-1) >= 0 {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
 		w.Header().Set("Content-Type", "text/event-stream")
 		_, _ = fmt.Fprintf(w, "data: %s\n\n", f.answer("http", 0, body))
 		return
@@ -397,6 +406,59 @@ func TestLargeHistoryAfterAWarmupSurvivesAFailedUpload(t *testing.T) {
 	}
 	if _, tokens, uncertain := f.usage(t); tokens != 20 || uncertain != 0 {
 		t.Fatalf("tokens=%d uncertain=%d", tokens, uncertain)
+	}
+}
+
+// The size counts without a recording that a note replaces, but it counts.
+func TestLargeContinuationWithAnOmittedRecordingIsNotUploadedDuringThePause(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
+	defer cancel()
+	f := newLargeChats(t)
+	f.deaf.Store(true)
+	var uploads atomic.Int32
+	var broken atomic.Bool
+	f.interrupt = func(connection *websocket.Conn, message io.Reader) bool {
+		uploads.Add(1)
+		if broken.Load() {
+			_, _ = io.CopyN(io.Discard, message, 1<<20)
+			connection.CloseNow()
+		}
+		return broken.Load()
+	}
+	create := func(previous, last string) string {
+		return fmt.Sprintf(`{"type":"response.create","model":"gpt-6-sol"%s,"input":[{"type":"message","role":"user","content":[{"type":"input_audio","input_audio":{"data":"QUJD","format":"wav"}}]},{"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok"}]},{"type":"message","role":"user","content":[{"type":"input_text","text":%q}]}]}`, previous, last)
+	}
+	client, _ := f.dial(t, ctx)
+	interruptWrite(t, ctx, client, create("", "next"))
+	interruptExpect(t, ctx, client, "response.completed")
+	broken.Store(true)
+	interruptWrite(t, ctx, client, largeCreate(largeHistory, ""))
+	interruptExpect(t, ctx, client, "response.completed")
+	broken.Store(false)
+	interruptWrite(t, ctx, client, `{"type":"response.create","model":"gpt-6-sol","input":"warm","generate":false}`)
+	interruptExpect(t, ctx, client, "response.completed")
+	before := uploads.Load()
+	interruptWrite(t, ctx, client, create(`,"previous_response_id":"resp_3"`, strings.Repeat("d", 15<<20)))
+	if failure := interruptExpect(t, ctx, client, "error"); !bytes.Contains(failure, []byte("previous_response_not_found")) || uploads.Load() != before {
+		t.Fatalf("messages to the provider: %d, before %d: %s", uploads.Load(), before, failure)
+	}
+}
+
+func TestLargeHistoryOverHTTPAfterATokenRefreshIsNotContinued(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
+	defer cancel()
+	f := newLargeChats(t)
+	f.refuse = func(w http.ResponseWriter) { w.WriteHeader(http.StatusServiceUnavailable) }
+	f.unsigned.Store(1)
+	client, _ := f.dial(t, ctx)
+	interruptWrite(t, ctx, client, largeCreate(largeHistory, ""))
+	interruptExpect(t, ctx, client, "response.completed")
+	interruptWrite(t, ctx, client, largeCreate(10, "resp_1"))
+	if failure := interruptExpect(t, ctx, client, "error"); !bytes.Contains(failure, []byte("previous_response_not_found")) {
+		t.Fatalf("continued an HTTP answer: %s", failure)
+	}
+	if requests, tokens, uncertain := f.usage(t); requests != 1 || tokens != 5 || uncertain != 0 {
+		t.Fatalf("requests=%d tokens=%d uncertain=%d", requests, tokens, uncertain)
 	}
 }
 

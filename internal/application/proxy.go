@@ -321,18 +321,18 @@ func (p *Proxy) Respond(ctx context.Context, options ResponseOptions, body json.
 	if err := request.resolveReasoningEffort(account.Kind); err != nil {
 		return ResponseResult{}, err
 	}
-	if options.Transport == CapabilityTransportWebSocket && request.Previous != "" && owner != nil && !owner.QuotaRefused {
-		// An HTTP answer has no connection, and this one cannot carry the message.
-		tooLarge := account.Kind == domain.AccountChatGPT && !owner.FilePinned && httpCanServe(options, request, settings) &&
-			options.WebSocketMessageBytes > p.webSocketMessageLimit()
-		if tooLarge || p.stateless.contains(*owner) {
-			return ResponseResult{}, resendConversation()
-		}
-	}
 	request.PreserveReasoning = account.Kind == domain.AccountExternal
 	wire := request.Wire
 	if !request.WireClean {
 		wire, _ = json.Marshal(request.Object)
+	}
+	if options.Transport == CapabilityTransportWebSocket && request.Previous != "" && owner != nil && !owner.QuotaRefused {
+		// An HTTP answer has no connection, and this one cannot carry the message.
+		tooLarge := account.Kind == domain.AccountChatGPT && !owner.FilePinned && httpCanServe(options, request, settings) &&
+			max(options.WebSocketMessageBytes, len(wire)) > p.webSocketMessageLimit()
+		if tooLarge || p.stateless.contains(*owner) {
+			return ResponseResult{}, resendConversation()
+		}
 	}
 	if owner != nil && owner.QuotaRefused {
 		if err := request.loadInput(); err != nil {

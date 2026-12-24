@@ -59,6 +59,9 @@ func (a *HTTPAdapter) streamResponsesWebSocket(ctx context.Context, target Targe
 		if partial && ctx.Err() != nil {
 			return Result{}, cancelledBeforeCreate(ctx)
 		}
+		if !closedHere(err) {
+			lease.awaitLoss()
+		}
 		if partial {
 			return Result{}, notAccepted(err.Error(), previousID, httpFallback)
 		}

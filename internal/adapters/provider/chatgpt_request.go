@@ -43,6 +43,7 @@ func (a *Adapter) callChatGPT(ctx context.Context, target *upstream.Target, body
 			}
 		}
 		result, err := a.call(ctx, *target, normalized, true, consume, firstUpstreamEvent)
+		result.OverHTTP = target.Capabilities.StreamTransport != upstream.TransportWebSocket
 		if result.Failed && result.ErrorCode == "audio_too_large" {
 			return result, chatGPTAudioLimit(err, result.Response)
 		}
@@ -64,7 +65,6 @@ func (a *Adapter) callChatGPT(ctx context.Context, target *upstream.Target, body
 		target.Capabilities.StreamTransport = upstream.TransportHTTP
 		beforeHTTP := time.Since(started).Milliseconds()
 		httpResult, httpErr := send()
-		httpResult.OverHTTP = true
 		httpResult.ConnectLatencyMS += result.ConnectLatencyMS
 		if httpResult.FirstEventMS > 0 {
 			httpResult.FirstEventMS += beforeHTTP
