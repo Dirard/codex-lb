@@ -321,14 +321,18 @@ func (p *Proxy) Respond(ctx context.Context, options ResponseOptions, body json.
 	if err := request.resolveReasoningEffort(account.Kind); err != nil {
 		return ResponseResult{}, err
 	}
-	if options.Transport == CapabilityTransportWebSocket && request.Previous != "" && owner != nil &&
-		!owner.QuotaRefused && p.stateless.contains(*owner) {
-		return ResponseResult{}, resendConversation()
-	}
 	request.PreserveReasoning = account.Kind == domain.AccountExternal
 	wire := request.Wire
 	if !request.WireClean {
 		wire, _ = json.Marshal(request.Object)
+	}
+	if options.Transport == CapabilityTransportWebSocket && request.Previous != "" && owner != nil && !owner.QuotaRefused {
+		// An HTTP answer has no connection, and this one cannot carry the message.
+		tooLarge := account.Kind == domain.AccountChatGPT && !owner.FilePinned && httpCanServe(options, request, settings) &&
+			max(options.WebSocketMessageBytes, len(wire)) > p.webSocketMessageLimit()
+		if tooLarge || p.stateless.contains(*owner) {
+			return ResponseResult{}, resendConversation()
+		}
 	}
 	if owner != nil && owner.QuotaRefused {
 		if err := request.loadInput(); err != nil {
@@ -484,16 +488,19 @@ func (p *Proxy) Respond(ctx context.Context, options ResponseOptions, body json.
 		}
 		id := "req_" + rand.Text()
 		attemptAt := time.Now()
-		useWebSocket, allowHTTPFallback := responseTransport(options, request, settings, key, account, wire, hydrated)
+		useWebSocket, allowHTTPFallback := responseTransport(options, request, settings, key, account, wire, hydrated, p.webSocketMessageLimit())
 		// A queued frame may have acquired a WebSocket-only requirement since ingress.
-		bridge := !useWebSocket && options.Transport == CapabilityTransportWebSocket && account.Kind == domain.AccountChatGPT
+		bridge := (!useWebSocket || allowHTTPFallback) && options.Transport == CapabilityTransportWebSocket && account.Kind == domain.AccountChatGPT
 		if bridge {
 			required, err := p.store.IsCapabilityRequired(ctx, domain.TrustedCyberCapability, key.ID, route.Aliases)
 			if err != nil {
 				return ResponseResult{}, capabilityUnavailable()
 			}
-			if required {
+			if required && !useWebSocket {
 				return ResponseResult{}, capabilityTransportUnsupported()
+			}
+			if required {
+				bridge, allowHTTPFallback = false, false
 			}
 		}
 		// Select a supported transport before reserving budget: Codex retries
@@ -736,10 +743,13 @@ func (p *Proxy) Respond(ctx context.Context, options ResponseOptions, body json.
 			continue
 		}
 		if !quota {
+			if options.Transport == CapabilityTransportWebSocket && operationErrorCode(callErr) == "continuation_not_found" {
+				return result, resendConversation() // Only the connection is gone; the client has the whole chat.
+			}
 			if finalized.ContinuationErr != nil {
 				return result, finalized.ContinuationErr
 			}
-			if !useWebSocket && account.Kind == domain.AccountChatGPT && plan.Continuation != nil &&
+			if (!useWebSocket || result.OverHTTP) && account.Kind == domain.AccountChatGPT && plan.Continuation != nil &&
 				max(options.WebSocketMessageBytes, len(wire)) > webSocketHistoryThreshold {
 				p.stateless.remember(*plan.Continuation, p.config.ContinuationBounds.MaxRecords)
 			}

@@ -156,7 +156,7 @@ func openRuntime(ctx context.Context, cfg config, logger *slog.Logger) (*runtime
 	// The Grok pool exists before the provider: Grok subscription sources
 	// borrow its account tokens.
 	videos := application.NewVideoService(data.store, data.vault, xai.New(xai.Config{HTTPClient: client}))
-	adapter := provider.New(data.store, tokens, data.vault, provider.Config{HTTPClient: client, UpstreamWebSocketSessions: capacity.UpstreamWebSockets, GrokTokens: videos,
+	adapter := provider.New(data.store, tokens, data.vault, provider.Config{HTTPClient: client, UpstreamWebSocketSessions: capacity.UpstreamWebSockets, Logger: logger, GrokTokens: videos,
 		ResolveClientVersion: data.store.LoadCodexClientVersion, ChatGPTReasoningFallback: catalog.SubscriptionReasoningFallback})
 	if err := catalog.Load(ctx); err != nil {
 		_ = accounts.Close()

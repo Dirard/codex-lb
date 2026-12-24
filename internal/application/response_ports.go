@@ -72,6 +72,8 @@ type ResponseResult struct {
 	FirstEventMS         int64
 	TimingsKnown         bool
 	DoneMarker           bool
+	// OverHTTP: ChatGPT answered over stateless HTTP, perhaps after a WebSocket attempt.
+	OverHTTP bool
 }
 
 type ResponseProvider interface {

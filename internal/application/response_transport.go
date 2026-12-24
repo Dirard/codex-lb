@@ -11,8 +11,18 @@ import (
 	"codex-lb/internal/domain"
 )
 
-// Leave 2 MiB for the envelope below the 16 MiB WebSocket frame budget.
+// webSocketHistoryThreshold is the size from which a complete generation may
+// move to HTTP. Every ChatGPT server takes a WebSocket message up to it.
 const webSocketHistoryThreshold = 14 << 20
+
+// webSocketMessageLimit is the largest message that ChatGPT takes over a
+// WebSocket now, as far as the provider knows.
+func (p *Proxy) webSocketMessageLimit() int {
+	if provider, ok := p.provider.(interface{ WebSocketMessageLimit() int }); ok {
+		return provider.WebSocketMessageLimit()
+	}
+	return webSocketHistoryThreshold
+}
 
 // Bound the process-local index by the continuation store's record limit.
 // Only hashes of already authorized owners are retained, never request bodies.
@@ -73,7 +83,7 @@ func (p *Proxy) WebSocketUploadHint(ctx context.Context, options ResponseOptions
 	if err != nil || required {
 		return 0
 	}
-	return webSocketHistoryThreshold
+	return p.webSocketMessageLimit()
 }
 
 // requiresCapability reports a conversation that only accounts with a special
@@ -102,22 +112,34 @@ func NativeCodexClient(userAgent, originator string) bool {
 	return false
 }
 
+// httpCanServe reports a generation that stateless HTTP can run as well, once
+// it carries its complete conversation.
+func httpCanServe(options ResponseOptions, request responseRequest, settings domain.RuntimeSettings) bool {
+	generate := request.Object["generate"]
+	return settings.UpstreamStreamTransport != "websocket" && !request.FilePinned && (generate == nil || string(generate) == "true") &&
+		(options.CapabilityRoute == nil || !options.CapabilityRoute.RequireSecurityWorkAuthorized)
+}
+
+// webSocketUnlessTooLarge sends only large self-contained generations over
+// HTTP. A response over HTTP cannot be continued: a WebSocket client sends its
+// history every turn.
+func webSocketUnlessTooLarge(options ResponseOptions, request responseRequest, settings domain.RuntimeSettings, wire json.RawMessage, hydrated bool, limit int) (websocket, allowHTTPFallback bool) {
+	size := max(options.WebSocketMessageBytes, len(wire))
+	if size > min(limit, webSocketHistoryThreshold) && (request.Previous == "" || hydrated) && httpCanServe(options, request, settings) {
+		return size <= limit, size <= limit
+	}
+	return true, false
+}
+
 // responseTransport resolves explicit/client/catalog intent before dispatch.
-// The second result permits only a proven pre-create handshake HTTP fallback.
-func responseTransport(options ResponseOptions, request responseRequest, settings domain.RuntimeSettings, key domain.APIKey, account domain.Account, wire json.RawMessage, hydrated bool) (websocket, allowHTTPFallback bool) {
+// The second result permits one HTTP attempt after proof that the provider did
+// not receive the generation over WebSocket. limit is webSocketMessageLimit.
+func responseTransport(options ResponseOptions, request responseRequest, settings domain.RuntimeSettings, key domain.APIKey, account domain.Account, wire json.RawMessage, hydrated bool, limit int) (websocket, allowHTTPFallback bool) {
 	if options.Transport == CapabilityTransportWebSocket {
 		if account.Kind != domain.AccountChatGPT {
 			return settings.UpstreamStreamTransport == "websocket", false
 		}
-		// Only self-contained generations can move to stateless HTTP.
-		if max(options.WebSocketMessageBytes, len(wire)) > webSocketHistoryThreshold && settings.UpstreamStreamTransport != "websocket" &&
-			(options.CapabilityRoute == nil || !options.CapabilityRoute.RequireSecurityWorkAuthorized) &&
-			(request.Previous == "" || hydrated) && !request.FilePinned {
-			if generate := request.Object["generate"]; generate == nil || string(generate) == "true" {
-				return false, false
-			}
-		}
-		return true, false
+		return webSocketUnlessTooLarge(options, request, settings, wire, hydrated, limit)
 	}
 	switch settings.UpstreamStreamTransport {
 	case "http":
@@ -136,7 +158,7 @@ func responseTransport(options ResponseOptions, request responseRequest, setting
 	// Codex even when a stale model catalog has no websocket preference yet.
 	// Explicit HTTP and pinned policies remain authoritative.
 	if request.RequiresAudio && policy != "always_http" && policy != "pinned" {
-		return true, false
+		return webSocketUnlessTooLarge(options, request, settings, wire, hydrated, limit)
 	}
 	if options.NativeCodexClient || !(request.PreferWebsockets || options.NativeTransportHint) {
 		return false, false

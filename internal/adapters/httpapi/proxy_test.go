@@ -37,7 +37,7 @@ func wireFixtureWithProxy(t *testing.T, provider wireProvider) (*httptest.Server
 	return wireFixtureWithProxyConfig(t, provider, application.ProxyConfig{MaxStreams: 1, MaxQueued: 1, QueueTimeout: time.Second})
 }
 
-func wireFixtureWithProxyConfig(t *testing.T, provider wireProvider, config application.ProxyConfig) (*httptest.Server, *sqlite.Store, *application.Proxy) {
+func wireFixtureWithProxyConfig(t *testing.T, provider application.ResponseProvider, config application.ProxyConfig) (*httptest.Server, *sqlite.Store, *application.Proxy) {
 	t.Helper()
 	dir := t.TempDir()
 	store, err := sqlite.Open(filepath.Join(dir, "wire.sqlite"))

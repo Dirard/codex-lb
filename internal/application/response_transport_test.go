@@ -35,7 +35,7 @@ func TestLargeSubscriptionWebSocketTransport(t *testing.T) {
 				req.Object["generate"] = json.RawMessage(tc.generate)
 			}
 			settings := domain.RuntimeSettings{UpstreamStreamTransport: tc.mode}
-			ws, fallback := responseTransport(opts, req, settings, domain.APIKey{}, domain.Account{Kind: domain.AccountChatGPT}, wire, tc.hydrated)
+			ws, fallback := responseTransport(opts, req, settings, domain.APIKey{}, domain.Account{Kind: domain.AccountChatGPT}, wire, tc.hydrated, webSocketHistoryThreshold)
 			if ws != tc.wantWS || fallback {
 				t.Fatalf("ws=%v fallback=%v, want ws=%v with no retry", ws, fallback, tc.wantWS)
 			}
@@ -47,11 +47,11 @@ func TestNativeWebSocketKeepsExternalProtocolDefaults(t *testing.T) {
 	options := ResponseOptions{Transport: CapabilityTransportWebSocket}
 	settings := domain.RuntimeSettings{HTTPTransportPolicy: "always_websocket"}
 	account := domain.Account{Kind: domain.AccountExternal}
-	if ws, fallback := responseTransport(options, responseRequest{}, settings, domain.APIKey{}, account, nil, false); ws || fallback {
+	if ws, fallback := responseTransport(options, responseRequest{}, settings, domain.APIKey{}, account, nil, false, webSocketHistoryThreshold); ws || fallback {
 		t.Fatal("HTTP policy forced an external Responses source to support WebSocket")
 	}
 	settings.UpstreamStreamTransport = "websocket"
-	if ws, fallback := responseTransport(options, responseRequest{}, settings, domain.APIKey{}, account, nil, false); !ws || fallback {
+	if ws, fallback := responseTransport(options, responseRequest{}, settings, domain.APIKey{}, account, nil, false, webSocketHistoryThreshold); !ws || fallback {
 		t.Fatal("explicit source WS configuration was lost or made auto")
 	}
 }
@@ -67,7 +67,7 @@ func TestAudioContinuationPrefersWebSocketAfterHistoryHydration(t *testing.T) {
 	}
 	request.PreferWebsockets = true
 	settings := domain.RuntimeSettings{HTTPTransportPolicy: "smart"}
-	ws, fallback := responseTransport(ResponseOptions{}, request, settings, domain.APIKey{}, domain.Account{Kind: domain.AccountChatGPT}, body, true)
+	ws, fallback := responseTransport(ResponseOptions{}, request, settings, domain.APIKey{}, domain.Account{Kind: domain.AccountChatGPT}, body, true, webSocketHistoryThreshold)
 	if !ws || fallback {
 		t.Fatalf("audio continuation transport ws=%v fallback=%v", ws, fallback)
 	}
@@ -81,7 +81,7 @@ func TestExplicitHTTPRemainsAuthoritativeForAudio(t *testing.T) {
 	}
 	request.PreferWebsockets = true
 	settings := domain.RuntimeSettings{UpstreamStreamTransport: "http", HTTPTransportPolicy: "smart"}
-	ws, fallback := responseTransport(ResponseOptions{}, request, settings, domain.APIKey{}, domain.Account{Kind: domain.AccountChatGPT}, body, false)
+	ws, fallback := responseTransport(ResponseOptions{}, request, settings, domain.APIKey{}, domain.Account{Kind: domain.AccountChatGPT}, body, false, webSocketHistoryThreshold)
 	if ws || fallback {
 		t.Fatalf("explicit HTTP was overridden ws=%v fallback=%v", ws, fallback)
 	}
@@ -95,7 +95,7 @@ func TestNativeAudioContinuationUsesWebSocket(t *testing.T) {
 	}
 	request.PreferWebsockets = true
 	options := ResponseOptions{NativeCodexClient: true}
-	ws, fallback := responseTransport(options, request, domain.RuntimeSettings{HTTPTransportPolicy: "smart"}, domain.APIKey{}, domain.Account{Kind: domain.AccountChatGPT}, body, true)
+	ws, fallback := responseTransport(options, request, domain.RuntimeSettings{HTTPTransportPolicy: "smart"}, domain.APIKey{}, domain.Account{Kind: domain.AccountChatGPT}, body, true, webSocketHistoryThreshold)
 	if !ws || fallback {
 		t.Fatalf("native audio transport ws=%v fallback=%v", ws, fallback)
 	}
@@ -113,7 +113,7 @@ func TestAudioInStoredContinuationHistoryPrefersWebSocket(t *testing.T) {
 	if !request.RequiresAudio {
 		t.Fatal("stored history audio was not detected")
 	}
-	ws, fallback := responseTransport(ResponseOptions{NativeCodexClient: true}, request, domain.RuntimeSettings{HTTPTransportPolicy: "smart"}, domain.APIKey{}, domain.Account{Kind: domain.AccountChatGPT}, request.Wire, true)
+	ws, fallback := responseTransport(ResponseOptions{NativeCodexClient: true}, request, domain.RuntimeSettings{HTTPTransportPolicy: "smart"}, domain.APIKey{}, domain.Account{Kind: domain.AccountChatGPT}, request.Wire, true, webSocketHistoryThreshold)
 	if !ws || fallback {
 		t.Fatalf("stored audio continuation transport ws=%v fallback=%v", ws, fallback)
 	}
@@ -125,7 +125,7 @@ func TestAudioPrefersWebSocketWithoutCatalogTransportHint(t *testing.T) {
 		t.Fatal(err)
 	}
 	settings := domain.RuntimeSettings{HTTPTransportPolicy: "smart"}
-	ws, fallback := responseTransport(ResponseOptions{}, request, settings, domain.APIKey{}, domain.Account{Kind: domain.AccountChatGPT}, request.Wire, false)
+	ws, fallback := responseTransport(ResponseOptions{}, request, settings, domain.APIKey{}, domain.Account{Kind: domain.AccountChatGPT}, request.Wire, false, webSocketHistoryThreshold)
 	if !ws || fallback {
 		t.Fatalf("audio transport ignored stale catalog hint ws=%v fallback=%v", ws, fallback)
 	}
@@ -142,7 +142,7 @@ func TestLargeWebSocketKeepsProviderReferences(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if ws, fallback := responseTransport(opt, req, domain.RuntimeSettings{}, domain.APIKey{}, domain.Account{Kind: domain.AccountChatGPT}, body, false); !ws || fallback {
+		if ws, fallback := responseTransport(opt, req, domain.RuntimeSettings{}, domain.APIKey{}, domain.Account{Kind: domain.AccountChatGPT}, body, false, webSocketHistoryThreshold); !ws || fallback {
 			t.Fatal("state-bound input sent to stateless HTTP")
 		}
 	}

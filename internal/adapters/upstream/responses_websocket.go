@@ -17,7 +17,14 @@ func (a *HTTPAdapter) streamResponsesWebSocket(ctx context.Context, target Targe
 	}
 
 	session, rejected, err := a.sessions.acquire(ctx, target, req.PreviousResponseID, a.client, websocketReuseFence{a.websocketReuseProbeAfter, a.websocketReuseProbeTimeout})
+	// Scalars only below: the message must not stay in memory during the answer.
+	size, previousID := len(create), req.PreviousResponseID
+	mayUseHTTP := target.AllowHTTPFallback && !target.RequiredCapability && previousID == ""
 	if err != nil {
+		if failure := handshakeFailure(err); failure != nil && mayUseHTTP && size > SafeWebSocketMessageBytes && ctx.Err() == nil {
+			failure.RejectedBeforeExecution, failure.WebSocketHTTPFallback = true, true
+			a.sessions.pauseLargeUploads(target.ProviderID)
+		}
 		return rejected, err
 	}
 	keep, responseID := false, ""
@@ -25,14 +32,39 @@ func (a *HTTPAdapter) streamResponsesWebSocket(ctx context.Context, target Targe
 	a.sessions.mu.Lock()
 	priorID := session.latest
 	a.sessions.mu.Unlock()
+	limit := a.sessions.limitFor(session)
+	large := size > min(limit, SafeWebSocketMessageBytes)
+	httpFallback := large && mayUseHTTP
+	if httpFallback && size > limit {
+		// Nothing was written. Keep the connection unless a new one takes more.
+		keep = size > a.WebSocketMessageLimit(target.ProviderID)
+		return Result{}, notAccepted("The message exceeds the WebSocket message size of the provider", "", true)
+	}
 	connection := session.connection
 	lease := session.arm()
 	defer session.disarm(lease)
+	if a.sessions.isLost(session) { // Closed since acquire; nothing was written.
+		return Result{}, notAccepted("The provider closed the connection", previousID, httpFallback)
+	}
 
-	writeCtx, stopWrite := context.WithTimeout(ctx, websocketWriteTimeout)
-	err = connection.Write(writeCtx, websocket.MessageText, create)
-	stopWrite()
-	if err != nil {
+	sentAt, answered := time.Now(), false
+	defer func() {
+		if large && !answered && ctx.Err() == nil {
+			a.sessions.pauseLargeUploads(target.ProviderID)
+			a.sessions.log().Warn("large WebSocket message was not answered", "provider", target.ProviderID,
+				"bytes", size, "elapsed_ms", time.Since(sentAt).Milliseconds(), "pause_ms", largeUploadPause.Milliseconds())
+		}
+	}()
+	if partial, err := a.writeMessage(ctx, connection, create); err != nil {
+		if partial && ctx.Err() != nil {
+			return Result{}, cancelledBeforeCreate(ctx)
+		}
+		if !closedHere(err) {
+			lease.awaitLoss()
+		}
+		if partial {
+			return Result{}, notAccepted(err.Error(), previousID, httpFallback)
+		}
 		return Result{}, wrapContext(ctx, &Error{Code: ErrorCodeConnection, Message: err.Error()})
 	}
 	probeErrors, stopProbe := a.probeWebSocket(ctx, session)
@@ -93,7 +125,7 @@ func (a *HTTPAdapter) streamResponsesWebSocket(ctx context.Context, target Targe
 				}
 				continue
 			}
-			writeCtx, stopWrite := context.WithTimeout(ctx, websocketWriteTimeout)
+			writeCtx, stopWrite := context.WithTimeout(ctx, a.websocketWriteTimeout)
 			err := connection.Write(writeCtx, websocket.MessageText, mustJSON(struct {
 				Type       string `json:"type"`
 				ResponseID string `json:"response_id"`
@@ -127,6 +159,9 @@ func (a *HTTPAdapter) streamResponsesWebSocket(ctx context.Context, target Targe
 			if terminal != nil {
 				return missingAck()
 			}
+			if large && !answered && websocket.CloseStatus(err) == websocket.StatusMessageTooBig {
+				return result, notAccepted("The provider refused the size of the message", previousID, httpFallback)
+			}
 			if websocket.CloseStatus(err) != -1 {
 				err = &Error{Code: ErrorCodeStreamIncomplete, Message: "upstream WebSocket closed before a terminal event"}
 			}
@@ -135,6 +170,7 @@ func (a *HTTPAdapter) streamResponsesWebSocket(ctx context.Context, target Targe
 		if frame.kind != websocket.MessageText {
 			return result, &Error{Code: ErrorCodeInvalidStream, Message: "Expected a text WebSocket event"}
 		}
+		answered = true
 		if len(data) > maxSSEEventBytes {
 			return result, &Error{Code: ErrorCodeInvalidStream, Message: "upstream WebSocket event exceeds bounded size"}
 		}
@@ -224,10 +260,6 @@ func (a *HTTPAdapter) streamResponsesWebSocket(ctx context.Context, target Targe
 		}
 	}
 }
-
-// websocketWriteTimeout bounds one upstream WebSocket write, matching the
-// downstream write bound so neither side can hold a lease indefinitely.
-const websocketWriteTimeout = 30 * time.Second
 
 func interruptFailureEvent(responseID, code, message string) Event {
 	return Event{Type: "response.interrupt.failed", Data: mustJSON(struct {

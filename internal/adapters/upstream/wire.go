@@ -183,9 +183,10 @@ type Error struct {
 	Code    string
 	Status  int
 	Message string
-	// WebSocketHTTPFallback is set only by a rejected handshake before create.
+	// WebSocketHTTPFallback is set only by a rejected handshake before create
+	// or by a create that provably did not reach the provider as a whole.
 	WebSocketHTTPFallback bool
-	// Set only for a proven local rejection before response.create, or a
+	// Set only for a proven rejection before a complete response.create, or a
 	// complete HTTP validation rejection with no output/billing.
 	RejectedBeforeExecution bool
 	// LimitHeaders are the upstream reset headers of an image-limit refusal.

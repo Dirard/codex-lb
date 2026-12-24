@@ -43,6 +43,7 @@ func (a *Adapter) callChatGPT(ctx context.Context, target *upstream.Target, body
 			}
 		}
 		result, err := a.call(ctx, *target, normalized, true, consume, firstUpstreamEvent)
+		result.OverHTTP = target.Capabilities.StreamTransport != upstream.TransportWebSocket
 		if result.Failed && result.ErrorCode == "audio_too_large" {
 			return result, chatGPTAudioLimit(err, result.Response)
 		}
@@ -151,7 +152,7 @@ func (a *Adapter) chatGPTWireBody(target *upstream.Target, body json.RawMessage,
 		}{{"user", text}})
 	}
 	websocket := target.Capabilities.StreamTransport == upstream.TransportWebSocket
-	if target.SSEToWebSocket && string(object["generate"]) == "true" {
+	if target.SSEToWebSocket && !websocket && string(object["generate"]) == "true" {
 		delete(object, "generate")
 	}
 	lite, err := application.NormalizeCodexResponsesLite(object, websocket, trustedLite)

@@ -652,16 +652,39 @@ sent one item at a time. In the observed incident these WebSocket uploads
 repeatedly failed before any response event, while HTTP requests for the same
 conversation succeeded. The upstream rejection size was never reported.
 
+Sending such histories over HTTP stopped the errors, but Codex then sends the
+whole history at every step: an answer over HTTP cannot be continued. Production
+steps of one chat took 28 to 71 seconds instead of 7 (December 2026).
+
+ChatGPT announces its real limit in the handshake header
+`x-codex-websocket-max-message-bytes`, 134217728 since December 2026. Earlier
+servers announced nothing and closed the connection with code 1009 above about
+16 MiB. codex-lb takes the announced value and assumes 14 MiB for a server that
+announces nothing. Codex sends messages in frames of at most 1 MiB, because no
+pong can pass inside a frame. codex-lb does the same.
+
 On an ordinary native Codex upgrade with a thread or session identifier,
-`x-codex-websocket-max-message-bytes: 14680064` advertises the existing 14 MiB
-transport threshold. Codex 0.177.3 checks this value before uploading a message.
-It can send the full request directly over HTTP and temporarily continue over
-HTTP. These upgrades use the client thread or session without generating
+the same header passes the limit on, capped by the memory share of a key: Codex
+learns over HTTP before the upload that a body does not fit. Codex 0.177.3 checks
+this value before uploading a message. It can send the full request directly over
+HTTP and continues over HTTP for five minutes. These upgrades use the client thread or session without generating
 another turn alias that could become stale on HTTP fallback. Explicit
 turn-state, session, thread, account and file checks still apply.
 
-Clients may still submit large frames. A full, independent ChatGPT generation
-above the threshold then uses HTTP/SSE upstream while the downstream socket
+A large upload can still fail. A message without its last frame, or refused with
+code 1009, did not run, so the same attempt goes over HTTP. For five minutes
+14 MiB apply again, so that failures cannot follow one another. The worst case is
+one additional upload every five minutes. Codex sends a small warm-up before the
+history. Its first large message therefore continues a response, which is gone
+together with the connection: codex-lb rebuilds the conversation from its stored
+history and sends it over HTTP. A failed handshake for a large history is handled
+like a failed upload.
+
+A history with audio that arrives over HTTP prefers a WebSocket as well. It
+follows the same limit, pause and single HTTP attempt.
+
+Clients may still submit larger frames. A full, independent ChatGPT generation
+above the limit then uses HTTP/SSE upstream while the downstream socket
 continues carrying events. A WebSocket delta referring to a recent large
 stateless response receives `previous_response_not_found` before dispatch so
 the client can send full history. Each worker tracks hashes of those response
@@ -671,8 +694,19 @@ a live upstream WebSocket.
 
 Small requests, real socket continuations, non-generating prewarms, explicit
 WebSocket mode and operations requiring a WebSocket keep their existing routes.
-The threshold does not reject the request or change the shared memory budget.
+The limit does not reject the request or change the shared memory budget.
 An ambiguous connection failure never triggers a second provider call.
+
+ChatGPT also closes connections between two turns, often within seconds after an
+answer. The log shows `provider closed a connection that held a conversation`
+with the close code, the idle time and the age of the connection. A Codex client
+then sends its history once and continues with parts. `provider announced its
+WebSocket message size` shows the limit in use, `large WebSocket message was not
+answered` a failed upload.
+
+Compression between Codex and codex-lb stays off. Measured on Base64 audio,
+deflate saves a quarter of the bytes at 50 MB/s, and inflating takes further
+server time. This pays off only on uplinks slower than about 5 MB/s.
 
 ## WebSocket liveness during long reasoning
 

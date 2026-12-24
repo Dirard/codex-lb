@@ -41,6 +41,8 @@ func (p *ProxyHandler) websocket(w http.ResponseWriter, r *http.Request) {
 	}
 	hint := p.proxy.WebSocketUploadHint(r.Context(), options)
 	if hint > 0 {
+		// Over HTTP a client learns before the upload that a body does not fit.
+		hint = int(min(int64(hint), p.bodies.Usage().KeyLimitBytes))
 		w.Header().Set("X-Codex-WebSocket-Max-Message-Bytes", strconv.Itoa(hint))
 	}
 	// A client switching transports uses its thread/session, without a second stale alias.
