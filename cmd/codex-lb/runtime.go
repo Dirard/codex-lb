@@ -49,6 +49,7 @@ type runtime struct {
 	automations    *application.AutomationsService
 	videos         *application.VideoService
 	rollups        *application.UsageRollupService
+	modelRechecks  *application.ModelRecheckService
 	backups        *application.BackupService
 	backgroundCtx  context.Context
 	stopBackground context.CancelFunc
@@ -211,6 +212,7 @@ func openRuntime(ctx context.Context, cfg config, logger *slog.Logger) (*runtime
 	warmups.ResolvePrice = proxy.ResolvePrice
 	warmups.Diagnostics = proxy.Diagnostics
 	warmups.ConfigureAccountAdmission(proxy)
+	warmups.Observe = data.store.RecordModelObservation
 	api.ConfigureWarmups(warmups)
 	videos.ConfigureAdmission(proxy)
 	videos.ConfigureLogger(logger)
@@ -242,6 +244,7 @@ func openRuntime(ctx context.Context, cfg config, logger *slog.Logger) (*runtime
 	r := &runtime{data: data, accounts: accounts, tokens: tokens, provider: adapter, videos: videos,
 		proxy: proxy, transport: transport, cancel: cancel, config: cfg, logger: logger,
 		usage: usage, catalog: catalog, automations: automations, rollups: rollups, backups: backupService,
+		modelRechecks: application.NewModelRecheckService(data.store, warmups, time.Now),
 		backgroundCtx: backgroundCtx, stopBackground: stopBackground,
 		metrics: registry, capacity: capacity, started: openedAt, backupFiles: backupFiles,
 		retireStart: make(chan struct{}), retired: make(chan struct{})}
@@ -335,7 +338,12 @@ func (r *runtime) startBackground() {
 			return
 		default:
 		}
-		r.background.Add(10)
+		r.background.Add(11)
+		go func() {
+			defer r.background.Done()
+			r.modelRechecks.Run(r.backgroundCtx, application.BackgroundSchedule{
+				InitialDelay: startupJitter(time.Minute, time.Minute), Report: r.reporter.report})
+		}()
 		go func() {
 			defer r.background.Done()
 			r.videos.RunSweep(r.backgroundCtx, application.BackgroundSchedule{Report: r.reporter.report})

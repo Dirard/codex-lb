@@ -58,6 +58,8 @@ type WarmupService struct {
 	ResolvePrice          func(context.Context, domain.Account, string) (pricing.Price, error)
 	Diagnostics           DiagnosticRecorder
 	accountAdmissionProxy *Proxy
+	// Observe records which model the account got, when it is set.
+	Observe func(context.Context, domain.ModelObservation) error
 }
 
 func (s *WarmupService) ConfigureAccountAdmission(proxy *Proxy) { s.accountAdmissionProxy = proxy }
@@ -213,6 +215,12 @@ func (s *WarmupService) executeWarmup(ctx context.Context, accountID string, gen
 	}
 	if callErr != nil {
 		return callErr
+	}
+	if observation := observedModel(account, responseRequest{Model: model}, result, started); observation != nil && s.Observe != nil {
+		// The answer is accounted; a lost observation is made again by the next one.
+		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		defer cancel()
+		_ = s.Observe(cleanup, *observation)
 	}
 	return nil
 }

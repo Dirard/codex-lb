@@ -53,6 +53,9 @@ type responseRequest struct {
 	Omitted []recordingSum
 	// SkipAudioRefusers leaves no account rather than one known to refuse audio.
 	SkipAudioRefusers bool
+	// Holder is the account that holds the conversation of a moved turn: it
+	// takes the turn back with the rights of an owner.
+	Holder            string
 	FilePinned        bool
 	CompactionTrigger bool
 	// ImageGeneration selects among subscription accounts without model-catalog

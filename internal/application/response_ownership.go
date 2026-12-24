@@ -200,7 +200,7 @@ func (p *Proxy) accountCandidates(ctx context.Context, keyID string, request *re
 		if err != nil {
 			return nil, err
 		}
-		entry := accountCandidate{account: account, price: price}
+		entry := accountCandidate{account: account, price: price, holder: account.ID == request.Holder}
 		if quotaMapped && account.Kind == domain.AccountChatGPT {
 			policy := settings.AdditionalQuotaRoutingPolicies[quotaDefinition.QuotaKey]
 			if policy == "" {
@@ -280,7 +280,7 @@ func (p *Proxy) accountCandidates(ctx context.Context, keyID string, request *re
 			return nil, domain.ErrNoAccounts
 		}
 	}
-	return choices, nil
+	return choices, p.identify(ctx, choices, settings, model)
 }
 
 func (p *Proxy) selectAccountAdmitted(ctx context.Context, keyID string, request *responseRequest, settings domain.RuntimeSettings, route CapabilityRoute, owner *domain.Continuation, previous domain.Account, excluded map[string]bool, confirmedOwner, streamWork bool, preferredAccountID ...string) (domain.Account, pricing.Price, *accountLease, error) {

@@ -288,13 +288,30 @@ type accountListView struct {
 	CapacityMonthly         *float64           `json:"capacityCreditsMonthly"`
 	RemainingMonthly        *float64           `json:"remainingCreditsMonthly"`
 	*accountUsageDetails
-	AvailableResetCredits    *int               `json:"availableResetCredits"`
-	ResetCreditNearestExpiry *time.Time         `json:"resetCreditNearestExpiresAt"`
-	RequestUsage             usageSummary       `json:"requestUsage"`
-	Groups                   []string           `json:"groups"`
-	Usage7d                  accountUsage7dView `json:"usage7d"`
-	ResetCreditsObservedAt   *time.Time         `json:"resetCreditsObservedAt"`
-	Subscription             *subscriptionView  `json:"subscription"`
+	AvailableResetCredits    *int                   `json:"availableResetCredits"`
+	ResetCreditNearestExpiry *time.Time             `json:"resetCreditNearestExpiresAt"`
+	RequestUsage             usageSummary           `json:"requestUsage"`
+	Groups                   []string               `json:"groups"`
+	Usage7d                  accountUsage7dView     `json:"usage7d"`
+	ResetCreditsObservedAt   *time.Time             `json:"resetCreditsObservedAt"`
+	Subscription             *subscriptionView      `json:"subscription"`
+	SubstitutedModels        []substitutedModelView `json:"substitutedModels"`
+}
+
+// substitutedModelView is a model that ChatGPT answers with a weaker one on
+// the account.
+type substitutedModelView struct {
+	Model     string    `json:"model"`
+	Since     time.Time `json:"since"`
+	CheckedAt time.Time `json:"checkedAt"`
+}
+
+func substitutedModelsView(checks []domain.ModelCheck) []substitutedModelView {
+	views := make([]substitutedModelView, 0, len(checks))
+	for _, check := range checks {
+		views = append(views, substitutedModelView{check.Model, check.ChangedAt, check.SentAt})
+	}
+	return views
 }
 
 // subscriptionView is the account's last subscription read from ChatGPT.
@@ -330,7 +347,7 @@ func (s *Server) listAccounts(w http.ResponseWriter, r *http.Request) {
 	for _, entry := range views.Accounts {
 		account := entry.Account
 		view := accountListView{Account: account, DisplayName: account.Alias, RequestUsage: summarizeUsage(entry.Totals),
-			Groups: entry.GroupIDs, Usage7d: accountUsage7dView{Requests: entry.Usage7d.Requests,
+			Groups: entry.GroupIDs, SubstitutedModels: substitutedModelsView(entry.SubstitutedModels), Usage7d: accountUsage7dView{Requests: entry.Usage7d.Requests,
 				TotalTokens: entry.Usage7d.InputTokens + entry.Usage7d.OutputTokens, CostUSD: entry.Usage7d.CostUSD}}
 		view.Status = application.EffectiveAccountQuotaStatus(account, entry.Quotas, entry.Credits, entry.RefusalAt, now)
 		if entry.Credential != nil {

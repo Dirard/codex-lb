@@ -44,12 +44,20 @@ type audioFixture struct {
 	hold              chan struct{}
 	httpStatus        int
 	accounts, inputs  []string
-	heard             map[string]bool // responses whose conversation has audio
-	breaking          bool            // answers fail after their first item
-	uplinks           []string        // transport of every upstream call
+	heard             map[string]bool    // responses whose conversation has audio
+	breaking          bool               // answers fail after their first item
+	uplinks           []string           // transport of every upstream call
+	topP              map[string]float64 // by account; absent accounts do not report it
+	lateTopP          bool               // only the terminal event reports it
+	overloaded        string             // account that answers 503
 }
 
-func newAudioFixture(t *testing.T) *audioFixture {
+const fixtureQueueTimeout = 300 * time.Millisecond
+
+func newAudioFixture(t *testing.T) *audioFixture { t.Helper(); return newTimedAudioFixture(t, 0) }
+
+// newTimedAudioFixture ends every answer after timeout, 0 for the default.
+func newTimedAudioFixture(t *testing.T, timeout time.Duration) *audioFixture {
 	t.Helper()
 	f := &audioFixture{refuse: map[string]bool{"wire-account": true}, exhausted: map[string]bool{}, message: audioRefusalText, heard: map[string]bool{}, hold: make(chan struct{})}
 	upstream := httptest.NewServer(http.HandlerFunc(f.upstream))
@@ -58,7 +66,7 @@ func newAudioFixture(t *testing.T) *audioFixture {
 	var proxy *application.Proxy
 	f.server, f.store, proxy = wireFixtureWithProxyConfig(t, wireProvider(func(ctx context.Context, target application.ResponseTarget, body json.RawMessage, emit func(application.ResponseEvent) error) (application.ResponseResult, error) {
 		return adapter.Respond(ctx, target, body, emit)
-	}), application.ProxyConfig{MaxStreams: 4, MaxQueued: 4, QueueTimeout: 300 * time.Millisecond})
+	}), application.ProxyConfig{MaxStreams: 4, MaxQueued: 4, QueueTimeout: fixtureQueueTimeout, ResponseTimeout: timeout})
 	f.proxy = proxy
 	adapter = provider.New(f.store, fixedTokenSource{}, nil, provider.Config{HTTPClient: upstream.Client(), ChatGPTBaseURL: upstream.URL})
 	t.Cleanup(func() { adapter.Close() })
@@ -113,6 +121,9 @@ func (f *audioFixture) upstream(w http.ResponseWriter, r *http.Request) {
 		if f.exhausted[account] {
 			return []string{`{"type":"error","status":429,"error":{"type":"usage_limit_reached","code":"usage_limit_reached","message":"Synthetic quota refusal"}}`}
 		}
+		if f.overloaded == account {
+			return []string{`{"type":"error","status":503,"error":{"type":"server_error","code":"server_is_overloaded","message":"Synthetic overload"}}`}
+		}
 		if f.forgets && request.Previous != "" {
 			return []string{`{"type":"error","status":400,"error":{"type":"invalid_request_error","code":"previous_response_not_found","param":"previous_response_id","message":"Previous response not found."}}`}
 		}
@@ -125,14 +136,25 @@ func (f *audioFixture) upstream(w http.ResponseWriter, r *http.Request) {
 		}
 		f.heard[fmt.Sprintf("resp_%d", n)] = audio
 		item := fmt.Sprintf(`{"type":"message","id":"msg_%d","role":"assistant","content":[{"type":"output_text","text":"answer %d"}]}`, n, n)
-		if f.breaking {
-			return append(telemetry, fmt.Sprintf(`{"type":"response.created","response":{"id":"resp_%d","status":"in_progress"}}`, n),
-				`{"type":"response.output_item.done","output_index":0,"item":`+item+`}`,
-				fmt.Sprintf(`{"type":"response.failed","response":{"id":"resp_%d","status":"failed","error":{"code":"server_error","message":"synthetic"}}}`, n))
+		early, late := "", ""
+		if value, ok := f.topP[account]; ok {
+			late = fmt.Sprintf(`"top_p":%g,`, value)
+			if !f.lateTopP {
+				early = late
+			}
 		}
-		return append(telemetry, fmt.Sprintf(`{"type":"response.created","response":{"id":"resp_%d","status":"in_progress"}}`, n),
+		if f.breaking {
+			usage := ""
+			if late != "" {
+				usage = `,"usage":{"input_tokens":10,"output_tokens":10,"total_tokens":20}`
+			}
+			return append(telemetry, fmt.Sprintf(`{"type":"response.created","response":{%s"id":"resp_%d","status":"in_progress"}}`, early, n),
+				`{"type":"response.output_item.done","output_index":0,"item":`+item+`}`,
+				fmt.Sprintf(`{"type":"response.failed","response":{"id":"resp_%d","status":"failed","error":{"code":"server_error","message":"synthetic"}%s}}`, n, usage))
+		}
+		return append(telemetry, fmt.Sprintf(`{"type":"response.created","response":{%s"id":"resp_%d","status":"in_progress"}}`, early, n),
 			`{"type":"response.output_item.done","output_index":0,"item":`+item+`}`,
-			fmt.Sprintf(`{"type":"response.completed","response":{"id":"resp_%d","status":"completed","output":[%s],"usage":{"input_tokens":10,"output_tokens":10,"total_tokens":20}}}`, n, item))
+			fmt.Sprintf(`{"type":"response.completed","response":{`+late+`"id":"resp_%d","status":"completed","output":[%s],"usage":{"input_tokens":10,"output_tokens":10,"total_tokens":20}}}`, n, item))
 	}
 	if r.Header.Get("Upgrade") == "" {
 		body, _ := io.ReadAll(r.Body)
@@ -161,7 +183,7 @@ func (f *audioFixture) upstream(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		events := answer(frame)
-		if strings.Contains(string(frame), "HOLD") && account == "backup-account" {
+		if strings.Contains(string(frame), "HOLD ANYWHERE") || strings.Contains(string(frame), "HOLD") && account == "backup-account" {
 			<-f.hold
 		}
 		for _, event := range events {

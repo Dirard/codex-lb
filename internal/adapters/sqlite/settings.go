@@ -48,7 +48,8 @@ func (s *Store) LoadSettings(ctx context.Context) (domain.RuntimeSettings, error
 	 proxy_account_response_create_limit,proxy_account_stream_limit,
 	 proxy_account_stream_recovery_reserve,proxy_api_key_fair_share_congestion_threshold_pct,
 	 weekly_pace_working_days,weekly_pace_smoothing_minutes,openai_cache_affinity_max_age_seconds,
-	 sticky_reallocation_primary_budget_threshold_pct,sticky_reallocation_secondary_budget_threshold_pct,codex_client_version
+	 sticky_reallocation_primary_budget_threshold_pct,sticky_reallocation_secondary_budget_threshold_pct,codex_client_version,
+ avoid_substituted_models
  FROM runtime_settings WHERE id=1`).Scan(&v.APIKeyAuthEnabled, &v.HideUpstreamQuotaFromKeys,
 		&v.StickyThreadsEnabled, &v.TOTPRequiredOnLogin, &v.ProhibitFastMode,
 		&v.PreferEarlierResetAccounts, &v.PreferEarlierResetWindow,
@@ -62,7 +63,8 @@ func (s *Store) LoadSettings(ctx context.Context) (domain.RuntimeSettings, error
 		&v.LimitWarmupStaggeredIdleEnabled, &additionalPolicies, &v.Version,
 		&retention, &historyRetention, &createOverride, &streamOverride, &reserveOverride, &fairShareOverride,
 		&v.WeeklyPaceWorkingDays, &v.WeeklyPaceSmoothingMinutes, &v.OpenAICacheAffinityMaxAgeSeconds,
-		&v.StickyReallocationPrimaryBudgetThresholdPct, &v.StickyReallocationSecondaryBudgetThresholdPct, &v.CodexClientVersion)
+		&v.StickyReallocationPrimaryBudgetThresholdPct, &v.StickyReallocationSecondaryBudgetThresholdPct, &v.CodexClientVersion,
+		&v.AvoidSubstitutedModels)
 	if err != nil {
 		return v, err
 	}
@@ -225,7 +227,8 @@ func (s *Store) SaveSettings(ctx context.Context, v domain.RuntimeSettings) erro
 	 proxy_account_response_create_limit=?,proxy_account_stream_limit=?,
 	 proxy_account_stream_recovery_reserve=?,proxy_api_key_fair_share_congestion_threshold_pct=?,
 	 weekly_pace_working_days=?,weekly_pace_smoothing_minutes=?,openai_cache_affinity_max_age_seconds=?,
-	 sticky_reallocation_primary_budget_threshold_pct=?,sticky_reallocation_secondary_budget_threshold_pct=?,codex_client_version=?,version=version+1
+	 sticky_reallocation_primary_budget_threshold_pct=?,sticky_reallocation_secondary_budget_threshold_pct=?,codex_client_version=?,
+	 avoid_substituted_models=?,version=version+1
  WHERE id=1 AND version=?`, boolInt(v.APIKeyAuthEnabled), boolInt(v.HideUpstreamQuotaFromKeys),
 			boolInt(v.StickyThreadsEnabled), boolInt(v.TOTPRequiredOnLogin), boolInt(v.ProhibitFastMode),
 			boolInt(v.PreferEarlierResetAccounts), v.PreferEarlierResetWindow,
@@ -242,7 +245,7 @@ func (s *Store) SaveSettings(ctx context.Context, v domain.RuntimeSettings) erro
 			nullableIntValue(v.ProxyAccountStreamRecoveryReserveOverride), nullableIntValue(v.ProxyApiKeyFairShareCongestionThresholdPctOverride),
 			v.WeeklyPaceWorkingDays, v.WeeklyPaceSmoothingMinutes,
 			v.OpenAICacheAffinityMaxAgeSeconds, v.StickyReallocationPrimaryBudgetThresholdPct, v.StickyReallocationSecondaryBudgetThresholdPct,
-			v.CodexClientVersion, v.Version)
+			v.CodexClientVersion, boolInt(v.AvoidSubstitutedModels), v.Version)
 		if err != nil {
 			return err
 		}

@@ -17,7 +17,7 @@ import (
 func TestAudioRefusalsAreScopedAndNeverEmptyTheChoice(t *testing.T) {
 	now := time.Date(2026, 12, 21, 8, 0, 0, 0, time.UTC)
 	first, second := domain.Account{ID: "a"}, domain.Account{ID: "b"}
-	var refusals audioRefusals
+	var refusals accountRefusals
 	choices := []accountCandidate{{account: first}, {account: second}}
 	ids := func(model string, at time.Time) string {
 		out := ""
@@ -26,7 +26,7 @@ func TestAudioRefusalsAreScopedAndNeverEmptyTheChoice(t *testing.T) {
 		}
 		return out
 	}
-	refusals.remember(first, "gpt-6.3-astra", now)
+	refusals.remember(first, "gpt-6.3-astra", now, audioRefusalTTL)
 	if got := ids("gpt-6.3-astra", now); got != "b" {
 		t.Fatalf("the refusing account stayed: %q", got)
 	}
@@ -41,7 +41,7 @@ func TestAudioRefusalsAreScopedAndNeverEmptyTheChoice(t *testing.T) {
 	if got := refusals.accepting([]accountCandidate{{account: renewed}, {account: second}}, "gpt-6.3-astra", now, false); len(got) != 2 {
 		t.Fatalf("a re-authorized account inherited the refusal: %+v", got)
 	}
-	refusals.remember(second, "gpt-6.3-astra", now)
+	refusals.remember(second, "gpt-6.3-astra", now, audioRefusalTTL)
 	if got := ids("gpt-6.3-astra", now); got != "ab" {
 		t.Fatalf("no account left to ask: %q", got)
 	}

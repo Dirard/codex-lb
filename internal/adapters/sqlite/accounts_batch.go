@@ -24,7 +24,7 @@ func (s *Store) ListAccountViews(ctx context.Context, now time.Time) (domain.Acc
 		return domain.AccountViews{}, ErrInvalid
 	}
 	return analyticsRead(ctx, s, func(r *rollupRead) (domain.AccountViews, error) {
-		views, err := listAccountViewsTx(ctx, r.tx)
+		views, err := listAccountViewsTx(ctx, r.tx, now)
 		if err != nil {
 			return domain.AccountViews{}, err
 		}
@@ -34,7 +34,7 @@ func (s *Store) ListAccountViews(ctx context.Context, now time.Time) (domain.Acc
 		}
 		return sums.result(views, true), nil
 	}, func(tx *sql.Tx) (domain.AccountViews, error) {
-		views, err := listAccountViewsTx(ctx, tx)
+		views, err := listAccountViewsTx(ctx, tx, now)
 		if err != nil {
 			return domain.AccountViews{}, err
 		}
@@ -48,9 +48,9 @@ func (s *Store) ListAccountViews(ctx context.Context, now time.Time) (domain.Acc
 
 // listAccountViewsTx is the step "batch-read the entities": the overview's
 // account health read (accounts, quotas, credits, refusals, memberships) plus
-// additional quotas, lifetime totals and token ciphertexts, eight statements
-// for any number of accounts.
-func listAccountViewsTx(ctx context.Context, tx *sql.Tx) ([]domain.AccountView, error) {
+// additional quotas, lifetime totals, token ciphertexts and model checks, nine
+// statements for any number of accounts.
+func listAccountViewsTx(ctx context.Context, tx *sql.Tx, now time.Time) ([]domain.AccountView, error) {
 	health, err := listAccountHealth(ctx, tx)
 	if err != nil {
 		return nil, err
@@ -126,7 +126,17 @@ func listAccountViewsTx(ctx context.Context, tx *sql.Tx) ([]domain.AccountView, 
 			views[i].Credential = &c
 		}
 	}
-	return views, closeRows(rows)
+	if err := closeRows(rows); err != nil {
+		return nil, err
+	}
+	checks, err := listModelChecks(ctx, tx, "")
+	if err != nil {
+		return nil, err
+	}
+	for i := range views {
+		views[i].SubstitutedModels = checks.Substituted(views[i].Account.ID, views[i].Account.Generation, now)
+	}
+	return views, nil
 }
 
 // accountUsageCell sums one account over the window: rollup or image

@@ -191,7 +191,7 @@ func accountViewsCase(now time.Time) rollupReadCase {
 	return rollupReadCase{
 		name: fmt.Sprintf("accounts list %s", now.Format(time.RFC3339Nano)),
 		rollup: func(ctx context.Context, r *rollupRead) (any, error) {
-			views, err := listAccountViewsTx(ctx, r.tx)
+			views, err := listAccountViewsTx(ctx, r.tx, now)
 			if err != nil {
 				return nil, err
 			}
@@ -200,7 +200,7 @@ func accountViewsCase(now time.Time) rollupReadCase {
 			return sums.result(views, true), err
 		},
 		oracle: func(ctx context.Context, tx *sql.Tx) (any, error) {
-			views, err := listAccountViewsTx(ctx, tx)
+			views, err := listAccountViewsTx(ctx, tx, now)
 			if err != nil {
 				return nil, err
 			}

@@ -250,6 +250,7 @@ type RuntimeSettings struct {
 	ProhibitFastMode                                           bool              `json:"prohibitFastMode"`
 	PreferEarlierResetAccounts                                 bool              `json:"preferEarlierResetAccounts"`
 	PreferEarlierResetWindow                                   string            `json:"preferEarlierResetWindow"`
+	AvoidSubstitutedModels                                     bool              `json:"avoidSubstitutedModels"`
 	ShowResetCreditBadges                                      bool              `json:"showResetCreditBadges"`
 	ShowResetCreditExpiryBadge                                 bool              `json:"showResetCreditExpiryBadge"`
 	ImportWithoutOverwrite                                     bool              `json:"importWithoutOverwrite"`

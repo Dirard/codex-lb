@@ -57,13 +57,15 @@ const MaxResponsePreludeEvents = 8
 const MaxResponsePreludeEventBytes = 16 << 20 // Same event boundary as the upstream transports.
 
 type ResponseResult struct {
-	ResponseID           string
-	Response             json.RawMessage
-	Usage                domain.UsageAmount
-	UsageKnown           bool
-	UsageReported        bool
-	AllowMissingUsage    bool
-	ServiceTier          string
+	ResponseID        string
+	Response          json.RawMessage
+	Usage             domain.UsageAmount
+	UsageKnown        bool
+	UsageReported     bool
+	AllowMissingUsage bool
+	ServiceTier       string
+	// TopP is the value that ChatGPT reports for the answer, nil when it is unknown.
+	TopP                 *float64
 	Failed               bool
 	ErrorCode            string
 	OutputObserved       bool

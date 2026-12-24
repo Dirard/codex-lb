@@ -490,6 +490,7 @@ export function createDashboardSettings(
 		httpDownstreamTransportPolicy: "smart",
 		preferEarlierResetAccounts: false,
 		preferEarlierResetWindow: "secondary",
+		avoidSubstitutedModels: true,
 		showResetCreditBadges: true,
 		showResetCreditExpiryBadge: true,
 		routingStrategy: "usage_weighted",
