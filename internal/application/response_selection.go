@@ -20,6 +20,10 @@ type accountCandidate struct {
 	secondaryKnown               bool
 	primaryReset, secondaryReset *time.Time
 	last                         uint64
+	// identity is the model the account gets for the requested name.
+	identity domain.ModelIdentity
+	// owned marks the account that already holds the conversation.
+	owned bool
 }
 
 func (c accountCandidate) weeklyUsed() float64 {
@@ -57,6 +61,13 @@ func planCapacity(plan string) float64 {
 	default:
 		return 1134
 	}
+}
+
+// withinReallocationThresholds reports whether an account may take over
+// conversations of other accounts.
+func withinReallocationThresholds(c accountCandidate, settings domain.RuntimeSettings) bool {
+	return c.primary <= settings.StickyReallocationPrimaryBudgetThresholdPct &&
+		(!c.secondaryKnown || c.secondary <= settings.StickyReallocationSecondaryBudgetThresholdPct)
 }
 
 func lessUsage(a, b accountCandidate) bool {
@@ -142,17 +153,13 @@ func (p *Proxy) chooseAccount(choices []accountCandidate, settings domain.Runtim
 			}
 		}
 		if pinned != nil {
-			healthy := func(c accountCandidate) bool {
-				return c.primary <= settings.StickyReallocationPrimaryBudgetThresholdPct &&
-					(!c.secondaryKnown || c.secondary <= settings.StickyReallocationSecondaryBudgetThresholdPct)
-			}
-			if healthy(*pinned) {
+			if withinReallocationThresholds(*pinned, settings) {
 				p.lastSelected[pinned.account.ID] = p.nextAccount.Add(1)
 				return *pinned, nil
 			}
 			filtered = choices[:0]
 			for _, choice := range choices {
-				if healthy(choice) {
+				if withinReallocationThresholds(choice, settings) {
 					filtered = append(filtered, choice)
 				}
 			}

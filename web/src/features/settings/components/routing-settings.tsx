@@ -1046,6 +1046,19 @@ export function RoutingSettings({
             </div>
           </div>
 
+          <div className="flex items-center justify-between gap-3 p-3">
+            <div>
+              <p className="text-sm font-medium">{t("settings.routing.avoidSubstituted.label")}</p>
+              <p className="text-xs text-muted-foreground">{t("settings.routing.avoidSubstituted.description")}</p>
+            </div>
+            <Switch
+              aria-label={t("settings.routing.avoidSubstituted.label")}
+              checked={settings.avoidSubstitutedModels}
+              disabled={busy}
+              onCheckedChange={(checked) => save({ avoidSubstitutedModels: checked })}
+            />
+          </div>
+
           <div className="flex flex-col gap-3 p-3 sm:flex-row sm:items-center sm:justify-between">
             <div>
               <p className="text-sm font-medium">{t("settings.routing.workingDays.label")}</p>

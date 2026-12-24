@@ -15,6 +15,7 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { SubscriptionRemaining } from "@/features/accounts/components/subscription-remaining";
+import { SubstitutedModelsMark } from "@/features/accounts/components/substituted-models";
 import type { AccountRoutingPolicy, AccountSummary } from "@/features/accounts/schemas";
 import { accountLabel } from "@/features/accounts/sorting";
 import { useDateDisplayFormatStore } from "@/hooks/use-date-format";
@@ -244,6 +245,7 @@ export function AccountsTable({
                 <td className="px-2 py-2">
                   <StatusBadge status={normalizeStatus(account.status)} />
                   {reason ? <p className="mt-0.5 max-w-[10rem] text-[11px] text-muted-foreground">{reason}</p> : null}
+                  <SubstitutedModelsMark models={account.substitutedModels} />
                 </td>
                 <td className="px-2 py-2">
                   {account.groups.length === 0 ? (

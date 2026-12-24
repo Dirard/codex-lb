@@ -17,6 +17,8 @@ type ResponseFinalization struct {
 	Continuation *Continuation
 	Aliases      []Continuation
 	Bounds       ContinuationBounds
+	// Observation is what a successful answer tells about its account's model.
+	Observation *ModelObservation
 }
 
 // AccountOutcome is the provider health result of a settled or retained attempt.

@@ -24,6 +24,8 @@ type AccountView struct {
 	Credential *AccountCredential
 	// Usage7d covers the AccountUsageWindowDuration ending at the read.
 	Usage7d AccountUsageWindow
+	// SubstitutedModels are the models the account gets a substitute for.
+	SubstitutedModels []ModelCheck
 }
 
 // AccountUsageWindow sums the requests the reports count over a window.

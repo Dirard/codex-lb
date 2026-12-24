@@ -44,9 +44,11 @@ type audioFixture struct {
 	hold              chan struct{}
 	httpStatus        int
 	accounts, inputs  []string
-	heard             map[string]bool // responses whose conversation has audio
-	breaking          bool            // answers fail after their first item
-	uplinks           []string        // transport of every upstream call
+	heard             map[string]bool    // responses whose conversation has audio
+	breaking          bool               // answers fail after their first item
+	uplinks           []string           // transport of every upstream call
+	topP              map[string]float64 // by account; absent accounts do not report it
+	lateTopP          bool               // only the terminal event reports it
 }
 
 func newAudioFixture(t *testing.T) *audioFixture {
@@ -130,9 +132,16 @@ func (f *audioFixture) upstream(w http.ResponseWriter, r *http.Request) {
 				`{"type":"response.output_item.done","output_index":0,"item":`+item+`}`,
 				fmt.Sprintf(`{"type":"response.failed","response":{"id":"resp_%d","status":"failed","error":{"code":"server_error","message":"synthetic"}}}`, n))
 		}
-		return append(telemetry, fmt.Sprintf(`{"type":"response.created","response":{"id":"resp_%d","status":"in_progress"}}`, n),
+		early, late := "", ""
+		if value, ok := f.topP[account]; ok {
+			late = fmt.Sprintf(`"top_p":%g,`, value)
+			if !f.lateTopP {
+				early = late
+			}
+		}
+		return append(telemetry, fmt.Sprintf(`{"type":"response.created","response":{%s"id":"resp_%d","status":"in_progress"}}`, early, n),
 			`{"type":"response.output_item.done","output_index":0,"item":`+item+`}`,
-			fmt.Sprintf(`{"type":"response.completed","response":{"id":"resp_%d","status":"completed","output":[%s],"usage":{"input_tokens":10,"output_tokens":10,"total_tokens":20}}}`, n, item))
+			fmt.Sprintf(`{"type":"response.completed","response":{`+late+`"id":"resp_%d","status":"completed","output":[%s],"usage":{"input_tokens":10,"output_tokens":10,"total_tokens":20}}}`, n, item))
 	}
 	if r.Header.Get("Upgrade") == "" {
 		body, _ := io.ReadAll(r.Body)

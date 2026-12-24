@@ -28,6 +28,7 @@ type ProxyStore interface {
 	ScopedOwnerAccounts
 	CapabilityLineageStore
 	AffinityRoutingStore
+	ModelChecks
 }
 
 type ProxyConfig struct {
@@ -269,6 +270,17 @@ func (p *Proxy) Respond(ctx context.Context, options ResponseOptions, body json.
 	var account domain.Account
 	var price pricing.Price
 	var accountLease *accountLease
+	defer func() { accountLease.release() }()
+	var moved *departure
+	if owner != nil && fileOwnerID == "" {
+		if moved = p.leaveSubstitute(ctx, key.ID, request, settings, route, *owner, pinned, storedHistory); moved != nil {
+			// From here on the turn is one whose owner refused quota.
+			left := *owner
+			left.QuotaRefused = true
+			owner, request = &left, moved.request
+			account, price, accountLease = moved.account, moved.price, moved.lease
+		}
+	}
 	if owner != nil && owner.QuotaRefused {
 		// The replay below is built before dispatch and needs the history now.
 		if history, err = storedHistory.get(); err != nil {
@@ -276,7 +288,9 @@ func (p *Proxy) Respond(ctx context.Context, options ResponseOptions, body json.
 		}
 		request.ResponsesLite = request.ResponsesLite || inputUsesResponsesLite(history.Items)
 	}
-	if fileOwnerID != "" && owner == nil {
+	if moved != nil {
+		// The account is chosen.
+	} else if fileOwnerID != "" && owner == nil {
 		account, err = p.store.ScopedAccountForOwner(ctx, key.ID, fileOwnerID, time.Now())
 		if err != nil || account.Generation != fileOwner.AccountGeneration || account.RouteRevision != fileOwner.RouteRevision {
 			p.retireRequiredSocket(route, fileOwnerID, key.ID)
@@ -314,7 +328,6 @@ func (p *Proxy) Respond(ctx context.Context, options ResponseOptions, body json.
 	if err != nil {
 		return ResponseResult{}, err
 	}
-	defer func() { accountLease.release() }()
 	if request.CompactionTrigger && account.Kind != domain.AccountChatGPT {
 		return ResponseResult{}, compactionUnsupported()
 	}
@@ -638,6 +651,9 @@ func (p *Proxy) Respond(ctx context.Context, options ResponseOptions, body json.
 		safeZero := !output.visible && !result.OutputObserved && uncharged && (quota || audioRefused || imageLimitRefusal(result, callErr) || missingPreviousResponse(result, callErr))
 		plan, settleErr := p.settlement(id, options, account, request, price, result, callErr, safeZero, started, attemptAt, queueMS, output.firstEventMS, output.firstTokenMS)
 		settled := !plan.RetainUncertain
+		if settleErr == nil && callErr == nil && !result.Failed {
+			plan.Observation = observedModel(account, request, result, attemptAt)
+		}
 		if settleErr == nil && capabilityErr == nil && (quota || settled && callErr == nil && !result.Failed) {
 			plan.Outcome = &domain.AccountOutcome{AccountID: account.ID, QuotaRefused: quota, Success: !quota}
 			if quota && owner != nil && owner.AccountID == account.ID && !account.StickyOnly {

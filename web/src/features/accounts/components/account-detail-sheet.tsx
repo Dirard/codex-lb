@@ -13,6 +13,7 @@ import { AccountGroupsEditor } from "@/features/accounts/components/account-grou
 import { AccountActions } from "@/features/accounts/components/account-actions";
 import { AccountTokenInfo } from "@/features/accounts/components/account-token-info";
 import { AccountUsagePanel } from "@/features/accounts/components/account-usage-panel";
+import { SubstitutedModels } from "@/features/accounts/components/substituted-models";
 import type { CheckedResetCredits } from "@/features/accounts/hooks/use-accounts";
 import type { AccountRoutingPolicy, AccountSummary } from "@/features/accounts/schemas";
 import { useAccountTrends } from "@/features/accounts/hooks/use-accounts";
@@ -177,6 +178,7 @@ function AccountDetailContent({
         </SheetDescription>
       </SheetHeader>
 
+      <SubstitutedModels models={account.substitutedModels} />
       <AccountUsagePanel
         account={account}
         trends={trends}

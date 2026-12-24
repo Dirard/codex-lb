@@ -33,7 +33,7 @@ ChatGPT answers `gpt-6.3-astra` with a weaker model on some accounts and still n
 ### Connected groups
 
 1. Upstream result
-   - `internal/adapters/provider/provider.go#Adapter.call` sees every event and the terminal response of both transports, also for requests that do not stream.
+   - `internal/adapters/provider/chatgpt_request.go#Adapter.callChatGPT` sees every event and the terminal response of both transports, also for requests that do not stream.
 2. Entry and orchestration
    - `Proxy.Respond` treats an owner with `QuotaRefused` as one that must be left: it loads the history, selects another account, builds the body with `replayBody` and drops the turn state.
 3. Selection
@@ -75,9 +75,10 @@ runtime_settings
  - avoid_substituted_models INTEGER NOT NULL DEFAULT 1
 
 Files And Functions:
- - planned: internal/domain/model_check.go - observation, record and verdict
- - planned: internal/adapters/sqlite/model_checks_schema.go, model_checks.go - migration 59 and storage
- - existing: internal/adapters/provider/provider.go#Adapter.call - `ResponseResult.TopP`
+ - existing: internal/domain/model_check.go - observation, record and verdict
+ - existing: internal/adapters/sqlite/model_checks_schema.go, model_checks.go - migration 59 and storage
+ - existing: internal/adapters/provider/served_model.go, chatgpt_request.go#Adapter.callChatGPT - `ResponseResult.TopP`
+ - existing: internal/application/substituted_models.go#observedModel - which answers count
  - existing: internal/adapters/sqlite/finalize.go#Store.FinalizeResponse - isolated step
  - existing: internal/application/warmups.go#WarmupService - the same observation for synthetic requests
 
@@ -90,8 +91,8 @@ internal/adapters/sqlite/model_checks_test.go
    requirements: R2
  - description: migration 59 on a database of schema 58 keeps the settings and turns the option on
    requirements: R2
-internal/adapters/provider/model_identity_test.go
- - description: the value comes from the startup event and from the terminal response, over SSE, WebSocket and without streaming
+internal/adapters/httpapi/model_check_test.go
+ - description: through the real provider adapter the value comes from the startup event and from the terminal response, over SSE, WebSocket and without streaming; audio, a client's `top_p` and a failed answer do not count
    requirements: R1
 
 ### 2. Prefer accounts with the real model for new work
@@ -154,20 +155,20 @@ Requirements:
 `GET /api/accounts` SHALL list per account the models it gets a substitute for, any model and not only Astra, with the time since when and the time of the last check. The read SHALL stay at a fixed number of statements. The dashboard SHALL mark such an account in the table and explain it in the detail sheet. The option SHALL be a switch in the routing settings, on by default.
 
 Tests:
-internal/adapters/httpapi/model_check_test.go
+internal/adapters/httpapi/accounts_list_test.go
  - description: the list names the model, `since` and `checkedAt`, and an empty list otherwise
    requirements: R8
-web/src/features/accounts/components/accounts-table.test.tsx, substituted-models.test.tsx; web/src/features/settings/components/routing-settings.test.tsx
+web/src/features/accounts/components/accounts-page.test.tsx, substituted-models.test.tsx; web/src/features/settings/components/routing-settings.test.tsx
  - description: the mark, the explanation and the switch
    requirements: R8
 
 ## Implementation checklist
 
-1. [ ] OpenSpec change `avoid-substituted-models` and the AGENTS.md failover invariant.
-2. [ ] Observation: provider result, domain verdict, migration 59, storage and finalization (R1 to R3).
-3. [ ] Selection of new work (R4) and the move of existing chats (R5, R6).
-4. [ ] Recheck job and the option (R7).
-5. [ ] Accounts API and dashboard (R8).
+1. [x] OpenSpec change `avoid-substituted-models` and the AGENTS.md failover invariant.
+2. [x] Observation: provider result, domain verdict, migration 59, storage and finalization (R1 to R3).
+3. [x] Selection of new work (R4) and the move of existing chats (R5, R6).
+4. [x] Recheck job and the option (R7).
+5. [x] Accounts API and dashboard (R8).
 6. [ ] Review, gates, release notes `go-v1.26.0`, archive the OpenSpec change, merge and publish. The owner updates the server.
 
 ## Open questions

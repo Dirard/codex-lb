@@ -77,6 +77,19 @@ describe("AccountsPage", () => {
     expect(rowIds()).toEqual(["acc_limited", "acc_reauth", "acc_paused"]);
   });
 
+  it("marks an account that gets a weaker model and explains it in the sheet", async () => {
+    const user = userEvent.setup();
+    const substitutedModels = [{ model: "gpt-6.3-astra", since: "2026-12-24T10:00:00Z", checkedAt: "2026-12-24T12:00:00Z" }];
+    mockList([createAccountSummary({ ...accounts[0], substitutedModels }), accounts[1]]);
+    renderWithProviders(<AccountsPage />);
+
+    const mark = await screen.findByTestId("substituted-models-mark");
+    expect(mark).toHaveTextContent("Weaker model:gpt-6.3-astra");
+    expect(mark.closest("tr")).toHaveAttribute("data-account-id", "acc_team");
+    await user.click(screen.getByRole("button", { name: "team@example.com" }));
+    expect(await screen.findByRole("region", { name: "Weaker model from ChatGPT" })).toHaveTextContent("gpt-6.3-astra");
+  });
+
   it("shows a skeleton, then a retryable error that keeps the previous rows", async () => {
     const user = userEvent.setup();
     let fail = false;

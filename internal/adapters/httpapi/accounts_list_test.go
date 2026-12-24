@@ -145,8 +145,9 @@ func perAccountResetCreditsView(ctx context.Context, usage *application.AccountU
 // accountsListUsage is an offline usage client that counts provider calls and
 // returns two reset credits.
 type accountsListUsage struct {
-	calls   atomic.Int64
-	expires time.Time
+	calls         atomic.Int64
+	expires       time.Time
+	substitutedAt time.Time
 }
 
 func (u *accountsListUsage) FetchUsage(context.Context, string, string) (application.UsageSnapshot, error) {
@@ -351,6 +352,17 @@ func seedAccountsListFixture(t *testing.T, server *Server, store *sqlite.Store, 
 	if err := store.DeleteAccount(ctx, "acct-gone", false); err != nil {
 		t.Fatal(err)
 	}
+	usage.substitutedAt = now.Add(-5 * time.Hour).Truncate(time.Second)
+	for _, answer := range []domain.ModelObservation{
+		{AccountID: "acct-alpha", Model: "gpt-6.2-sol", TopP: 1, SentAt: usage.substitutedAt},
+		{AccountID: "acct-beta", Model: "gpt-6.2-sol", TopP: 0.98, SentAt: usage.substitutedAt},
+		{AccountID: "acct-beta", Model: "gpt-6.2-sol", TopP: 0.98, SentAt: usage.substitutedAt.Add(time.Hour)},
+		{AccountID: "acct-beta", Model: "gpt-6-luna", TopP: 0.98, SentAt: usage.substitutedAt},
+	} {
+		if err := store.RecordModelObservation(ctx, answer); err != nil {
+			t.Fatal(err)
+		}
+	}
 	service := application.NewAccountUsageService(store, cipherTokenSource{cipher: server.cipher}, usage, &noPins{}, time.Now)
 	service.ConfigureSubscriptions(usage)
 	for _, id := range []string{"acct-alpha", "acct-beta"} {
@@ -397,7 +409,7 @@ func TestAccountsListKeepsEveryExistingField(t *testing.T) {
 	if len(got) != 6 || len(got) != len(want) {
 		t.Fatalf("%d accounts, oracle %d", len(got), len(want))
 	}
-	added := []string{"groups", "resetCreditsObservedAt", "subscription", "usage7d"}
+	added := []string{"groups", "resetCreditsObservedAt", "subscription", "substitutedModels", "usage7d"}
 	for i := range want {
 		id := want[i]["accountId"]
 		if got[i]["accountId"] != id {
@@ -455,6 +467,14 @@ func TestAccountsListKeepsEveryExistingField(t *testing.T) {
 	subscription, _ := alpha["subscription"].(map[string]any)
 	if subscription == nil || subscription["activeUntil"] != usage.expires.Format(time.RFC3339) || subscription["willRenew"] != false || subscription["observedAt"] == nil {
 		t.Errorf("alpha subscription = %v", alpha["subscription"])
+	}
+	// Beta gets a weaker model for one name; alpha shows that the name has a better one.
+	if got, want := byID["acct-beta"]["substitutedModels"], []any{map[string]any{"model": "gpt-6.2-sol",
+		"since": usage.substitutedAt.Format(time.RFC3339), "checkedAt": usage.substitutedAt.Add(time.Hour).Format(time.RFC3339)}}; !reflect.DeepEqual(got, want) {
+		t.Errorf("beta substituted models = %v, want %v", got, want)
+	}
+	if got := alpha["substitutedModels"]; !reflect.DeepEqual(got, []any{}) {
+		t.Errorf("alpha substituted models = %v", got)
 	}
 	if byID["acct-beta"]["subscription"] != nil {
 		t.Errorf("beta has no read but subscription %v", byID["acct-beta"]["subscription"])

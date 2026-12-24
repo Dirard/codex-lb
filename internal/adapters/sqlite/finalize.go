@@ -34,6 +34,15 @@ func (s *Store) FinalizeResponse(ctx context.Context, f domain.ResponseFinalizat
 		} else if _, err := settleUsageTx(ctx, tx, f.ReservationID, f.Settlement); err != nil {
 			return err
 		}
+		if f.Observation != nil {
+			// A lost observation is repeated by the next answer; it must not
+			// affect what this one costs or owns.
+			if _, fatal := isolated(ctx, tx, "finalize_observation", func() error {
+				return recordModelObservationTx(ctx, tx, *f.Observation)
+			}); fatal != nil {
+				return fatal
+			}
+		}
 		if outcome := f.Outcome; outcome != nil {
 			stepErr, fatal := isolated(ctx, tx, "finalize_outcome", func() error {
 				if outcome.AccountID == "" || outcome.QuotaRefused == outcome.Success {

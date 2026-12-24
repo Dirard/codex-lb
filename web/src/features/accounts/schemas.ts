@@ -84,6 +84,14 @@ export const AccountSubscriptionSchema = z.object({
 
 export type AccountSubscription = z.infer<typeof AccountSubscriptionSchema>;
 
+const SubstitutedModelSchema = z.object({
+  model: z.string(),
+  since: z.iso.datetime({ offset: true }),
+  checkedAt: z.iso.datetime({ offset: true }),
+});
+
+export type SubstitutedModel = z.infer<typeof SubstitutedModelSchema>;
+
 export const AccountSummarySchema = z.object({
   accountId: z.string(),
   chatgptAccountId: z.string().nullable().optional(),
@@ -122,6 +130,8 @@ export const AccountSummarySchema = z.object({
   limitWarmupEnabled: z.boolean().default(false),
   /** Conversations started on the account stay on it when its limit runs out. */
   stickyOnly: z.boolean().default(false),
+  /** Models that ChatGPT answers with a weaker one on the account. */
+  substitutedModels: z.array(SubstitutedModelSchema).default([]),
   limitWarmup: AccountLimitWarmupStatusSchema.nullable().optional(),
   availableResetCredits: z.number().nullable().optional(),
   resetCreditNearestExpiresAt: z.iso.datetime({ offset: true }).nullable().optional(),
