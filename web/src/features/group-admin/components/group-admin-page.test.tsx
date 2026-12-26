@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import App from "@/App";
 import { useAuthStore } from "@/features/auth/hooks/use-auth";
+import { useDateDisplayFormatStore } from "@/hooks/use-date-format";
 import { createApiKey } from "@/test/mocks/factories";
 import {
   createGroupAdminAccounts,
@@ -15,6 +16,7 @@ import {
 } from "@/test/mocks/group-admin-factories";
 import { createOwnerKeyPage } from "@/test/mocks/key-page-factories";
 import { renderWithProviders } from "@/test/utils";
+import { formatDateTimeInline } from "@/utils/formatters";
 
 function response(data: unknown, status = 200) {
   return new Response(data === undefined ? null : JSON.stringify(data), {
@@ -59,6 +61,7 @@ type Call = { method: string; path: string; body: unknown; authorization: string
 function mockGroupPortal(routes: {
   session?: (method: string) => unknown;
   summary?: () => Response;
+  accounts?: () => Response;
   keyPage?: (keyId: string) => Response;
   write?: (method: string, path: string, body: unknown) => Response;
 } = {}) {
@@ -77,7 +80,7 @@ function mockGroupPortal(routes: {
       return response(routes.session?.(method) ?? GROUP_SESSION);
     }
     if (path.startsWith("/api/key-reports/group?")) return routes.summary?.() ?? response(createGroupAdminSummary(groupKeys()));
-    if (path === "/api/key-reports/group/accounts") return response(createGroupAdminAccounts());
+    if (path === "/api/key-reports/group/accounts") return routes.accounts?.() ?? response(createGroupAdminAccounts());
     const page = /^\/api\/key-reports\/group\/keys\/([^/?]+)\/page\?/.exec(path);
     if (page) {
       const keyId = decodeURIComponent(page[1]);
@@ -233,6 +236,45 @@ describe("group dashboard", () => {
     expect(within(accounts[1]).getByText("Model source")).toBeInTheDocument();
     expect(within(accounts[1]).getByText("Rate limited")).toBeInTheDocument();
     expectOnlyReportRoutes(calls);
+  });
+
+  it("reports the models that accounts of the group get a weaker one for, and marks these accounts (R18)", async () => {
+    useDateDisplayFormatStore.setState({ dateDisplayFormat: "iso8601" });
+    const summary = createGroupAdminSummary(groupKeys());
+    summary.group.substitutedModels = [
+      { model: "gpt-6.2-sol", substituted: 1, genuine: 0, unknown: 0 },
+      { model: "gpt-6.3-astra", substituted: 2, genuine: 1, unknown: 3 },
+    ];
+    const since = "2026-12-24T11:00:00Z";
+    const checkedAt = "2026-12-25T08:54:00Z";
+    const calls = mockGroupPortal({
+      summary: () => response(summary),
+      accounts: () => response(createGroupAdminAccounts([{ model: "gpt-6.3-astra", since, checkedAt }])),
+    });
+    const user = await openDashboard();
+    const notice = screen.getByRole("region", { name: "Weaker model from ChatGPT" });
+    const models = within(notice).getAllByRole("listitem").map((item) => item.textContent);
+    expect(models).toEqual([
+      "gpt-6.2-solAccounts with the weaker model: 1, with the full model: 0",
+      "gpt-6.3-astraAccounts with the weaker model: 2, with the full model: 1 · no recent answer: 3",
+    ]);
+
+    await user.click(screen.getByRole("tab", { name: "Accounts" }));
+    const accounts = await screen.findAllByTestId("group-account-row");
+    expect(within(accounts[0]).getByTestId("substituted-models-mark")).toHaveTextContent(
+      `Weaker model:gpt-6.3-astrasince ${formatDateTimeInline(since, "iso8601")}, last seen ${formatDateTimeInline(checkedAt, "iso8601")}`,
+    );
+    expect(within(accounts[1]).queryByTestId("substituted-models-mark")).not.toBeInTheDocument();
+    expectOnlyReportRoutes(calls);
+  });
+
+  it("shows neither the notice nor a mark without substitutes", async () => {
+    mockGroupPortal();
+    const user = await openDashboard();
+    expect(screen.queryByRole("region", { name: "Weaker model from ChatGPT" })).not.toBeInTheDocument();
+    await user.click(screen.getByRole("tab", { name: "Accounts" }));
+    await screen.findAllByTestId("group-account-row");
+    expect(screen.queryByTestId("substituted-models-mark")).not.toBeInTheDocument();
   });
 
   it("opens a key's page in group mode with account labels, cost by account and lifetime", async () => {

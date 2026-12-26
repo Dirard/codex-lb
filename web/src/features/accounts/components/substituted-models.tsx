@@ -9,9 +9,13 @@ type SubstitutedModelsProps = {
   models: SubstitutedModel[];
 };
 
-/** The models of one table row that ChatGPT answers with a weaker one. */
-export function SubstitutedModelsMark({ models }: SubstitutedModelsProps) {
+/**
+ * The models of one table row that ChatGPT answers with a weaker one, with
+ * the dates where no detail sheet shows them.
+ */
+export function SubstitutedModelsMark({ models, dates = false }: SubstitutedModelsProps & { dates?: boolean }) {
   const { t } = useTranslation();
+  const dateDisplayFormat = useDateDisplayFormatStore((s) => s.dateDisplayFormat);
   if (models.length === 0) {
     return null;
   }
@@ -25,7 +29,17 @@ export function SubstitutedModelsMark({ models }: SubstitutedModelsProps) {
       <span>
         {t("accounts.substitutedModels.mark")}
         {models.map((entry) => (
-          <span key={entry.model} className="block whitespace-nowrap">{entry.model}</span>
+          <span key={entry.model} className="block">
+            <span className="whitespace-nowrap">{entry.model}</span>
+            {dates ? (
+              <span className="block text-muted-foreground">
+                {t("accounts.substitutedModels.dates", {
+                  since: formatDateTimeInline(entry.since, dateDisplayFormat),
+                  checked: formatDateTimeInline(entry.checkedAt, dateDisplayFormat),
+                })}
+              </span>
+            ) : null}
+          </span>
         ))}
       </span>
     </p>

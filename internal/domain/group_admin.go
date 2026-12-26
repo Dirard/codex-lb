@@ -190,6 +190,18 @@ type GroupAdminGroup struct {
 	Name         string      `json:"name"`
 	Limits       []LimitRule `json:"limits"`
 	AccountCount int         `json:"accountCount"`
+	// SubstitutedModels are the models that accounts of the group currently
+	// get a substitute for (R18).
+	SubstitutedModels []GroupSubstitutedModel `json:"substitutedModels"`
+}
+
+// GroupSubstitutedModel counts a group's ChatGPT accounts by the model they
+// currently get for one model name.
+type GroupSubstitutedModel struct {
+	Model       string `json:"model"`
+	Substituted int    `json:"substituted"`
+	Genuine     int    `json:"genuine"`
+	Unknown     int    `json:"unknown"`
 }
 
 // GroupAdminKey is one key of the group as its administrator sees and edits
@@ -223,6 +235,16 @@ type GroupAdminAccount struct {
 	Status    string            `json:"status"`
 	Primary   *GroupAdminWindow `json:"primary"`
 	Secondary *GroupAdminWindow `json:"secondary"`
+	// SubstitutedModels are the models the account currently gets a
+	// substitute for (R18).
+	SubstitutedModels []GroupAdminSubstitutedModel `json:"substitutedModels"`
+}
+
+// GroupAdminSubstitutedModel is one model an account gets a substitute for.
+type GroupAdminSubstitutedModel struct {
+	Model     string    `json:"model"`
+	Since     time.Time `json:"since"`
+	CheckedAt time.Time `json:"checkedAt"`
 }
 
 // GroupAdminWindow is one quota window's use and reset.

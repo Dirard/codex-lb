@@ -154,7 +154,7 @@ account list --compute the verdicts--> `substitutedModels` per account --render-
 Requirements:
 
   R8:
-`GET /api/accounts` SHALL list per account the models it gets a substitute for, any model and not only Astra, with the time since when and the time of the last check. The read SHALL stay at a fixed number of statements. The dashboard SHALL, whatever the option is, mark such an account in the table and explain it in the detail sheet. The option SHALL be a switch in the routing settings, on by default.
+`GET /api/accounts` SHALL list per account the models it gets a substitute for, any model and not only Astra, with the time since when and the time of the last check. The read SHALL stay at a fixed number of statements. The dashboard SHALL, whatever the option is, mark such an account in the table and explain it in the detail sheet. The option SHALL be a switch in the routing settings, on by default. Group administrators see their group's part by R18 of `specs/group-admin-keys.md`.
 
 Tests:
 internal/adapters/httpapi/accounts_list_test.go

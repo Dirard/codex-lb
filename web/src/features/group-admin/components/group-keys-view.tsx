@@ -8,6 +8,7 @@ import { ApiKeyCreatedDialog } from "@/features/api-keys/components/api-key-crea
 import { GroupKeyActions } from "@/features/group-admin/components/group-key-actions";
 import { GroupKeyEditorDialog } from "@/features/group-admin/components/group-key-editor-dialog";
 import { GroupKeysTable } from "@/features/group-admin/components/group-keys-table";
+import { GroupSubstitutedModels } from "@/features/group-admin/components/group-substituted-models";
 import { useGroupSummary } from "@/features/group-admin/hooks/use-group-admin";
 import type { GroupAdminSummary } from "@/features/group-admin/schemas";
 import { limitTemplateLabel } from "@/features/groups/groups-format";
@@ -163,6 +164,7 @@ export function GroupKeysView({
         query.isError ? null : <KeyPageSkeleton />
       ) : (
         <>
+          <GroupSubstitutedModels models={data.group.substitutedModels} />
           <GroupKpis data={data} />
           <GroupRemaining data={data} />
           <SectionCard

@@ -7,7 +7,7 @@ import {
   GroupKeyUpdateRequestSchema,
 } from "@/features/group-admin/schemas";
 import { keyReportSessionOf } from "@/features/key-reports/api";
-import { createGroupAdminKey, createGroupAdminSummary } from "@/test/mocks/group-admin-factories";
+import { createGroupAdminAccounts, createGroupAdminKey, createGroupAdminSummary } from "@/test/mocks/group-admin-factories";
 
 describe("group administrator write bodies (R9)", () => {
   it("accept only the whitelisted fields", () => {
@@ -39,6 +39,15 @@ describe("group administrator responses", () => {
     expect(parsed.keys[0].allowedModels).toEqual([]);
     expect(parsed.keys[0].limitOverrides).toEqual([]);
     expect(GroupAdminAccountsSchema.parse({ accounts: null }).accounts).toEqual([]);
+  });
+
+  it("read a server without the substituted models as none (R18)", () => {
+    const summary = createGroupAdminSummary([]);
+    const accounts = createGroupAdminAccounts();
+    delete summary.group.substitutedModels;
+    for (const account of accounts.accounts ?? []) delete account.substitutedModels;
+    expect(GroupAdminSummarySchema.parse(summary).group.substitutedModels).toEqual([]);
+    expect(GroupAdminAccountsSchema.parse(accounts).accounts.map((account) => account.substitutedModels)).toEqual([[], []]);
   });
 });
 

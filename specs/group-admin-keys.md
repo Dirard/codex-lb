@@ -139,12 +139,13 @@ Every route under `/api/key-reports/group` SHALL authenticate with the report-se
 - the period summary with the previous-period comparison and daily totals (date and total only);
 - one row per non-deleted, non-internal key in the group, forks included. Each row has: id, name, prefix, status, parent id, `groupAdmin`, `isCurrent`, expiry, creation, last use, allowed models, allowed reasoning efforts, own limits, request pool, period measures (requests, errors, cost), maximum limit percentage, and `editable`;
 - the group's remaining pool;
-- the model ids offered by the key editor.
+- the model ids offered by the key editor;
+- the models that accounts of the group currently get a substitute for (R18).
 
 The summary SHALL take a fixed number of reads, independent of the number of keys.
 
   R6:
-`GET /api/key-reports/group/accounts` SHALL return each non-deleted account of the group with: label, kind (`chatgpt` or `source`), plan, effective status, and the 5-hour and weekly used percentage with reset time. It SHALL NOT return account or source ids, e-mails, tokens, ChatGPT ids or base URLs.
+`GET /api/key-reports/group/accounts` SHALL return each non-deleted account of the group with: label, kind (`chatgpt` or `source`), plan, effective status, the 5-hour and weekly used percentage with reset time, and the models it gets a substitute for (R18). It SHALL NOT return account or source ids, e-mails, tokens, ChatGPT ids or base URLs.
 
   R7:
 `GET /api/key-reports/group/keys/{id}/page` and `/requests` SHALL serve the key page in scope `group_admin` for any non-deleted, non-internal key of the group, and 404 `key_not_found` for any other id.
@@ -157,9 +158,16 @@ The target key SHALL be resolved on the server from the path id and the session'
   R8:
 An account label SHALL be the account's alias when set. Otherwise it SHALL be the e-mail masked to its first two local characters, `…` and the domain (`ab…@example.com`). Otherwise it SHALL be `ChatGPT account`. A model source SHALL be labelled by its name wherever it is. A request or cost row served by a ChatGPT account outside the group's current membership SHALL carry the label `Other account`.
 
+  R18:
+Whether an account gets a substitute for a model SHALL be judged by R3 of `specs/substituted-model-routing.md` with the observations of all accounts, whatever the routing option is.
+- `group.substitutedModels` of the summary SHALL list, in name order, each model that at least one ChatGPT account of the group gets a substitute for, with the number of the group's ChatGPT accounts by verdict: `substituted`, `genuine` and `unknown`.
+- `substitutedModels` of an account SHALL list its models with `since` and `checkedAt`.
+- Both SHALL be empty lists when there is nothing to report, and SHALL NOT name or count an account outside the group.
+
 Execution Logic:
 - `GroupAdminService.authorize(ctx, key)` reloads nothing new. The session already revalidated the key, so it checks `key.GroupAdmin && key.GroupID != nil && key.Fork == nil`.
 - The summary validates the period with the key page's `newKeyPagePeriod`, then reuses `KeyUsageReportService.Report` with `GroupIDs = [group]` and keeps only each day's date and total. It adds key properties from `ListAPIKeysOfGroup`, the pool from `keyPagePool(group, entities, history)`, and the model list from the model catalog that the admin picker uses.
+- The substitutes come from one more read, `ModelChecks("")`, in the summary and in the accounts list. `domain.ModelChecks.InGroup` counts the verdicts of the group's accounts per model.
 - The accounts list is built from `OverviewEntities.Accounts`, filtered to `account_group_accounts` membership. Quotas go through the same effective-window helpers as the overview.
 - The key page adds `domain.KeyPageGroupAdmin`. `buildKeyPage` treats it like the owner, except for the group list, pool, lifetime and labelled cost-by-account rows. `KeyRequestRowOf` fills only `AccountLabel` for this scope. `KeyAccountCostRow.AccountID` stays nil.
 
@@ -171,7 +179,7 @@ GroupAdminSession
 
 GroupAdminSummary
  - generatedAt: time
- - group: object # {id, name, limits: LimitRule[], accountCount}
+ - group: object # {id, name, limits: LimitRule[], accountCount, substitutedModels: {model, substituted, genuine, unknown}[]}
  - period: ReportPeriod
  - summary: UsageMeasures
  - previous: UsageMeasures|null
@@ -195,6 +203,7 @@ GroupAdminKey
 GroupAdminAccount
  - label, kind, planType, status: string
  - primary, secondary: object|null # {usedPercent, resetAt}
+ - substitutedModels: object[] # {model, since, checkedAt}
 
 Tests:
 internal/adapters/httpapi/group_admin_test.go
@@ -206,6 +215,8 @@ internal/adapters/httpapi/group_admin_test.go
    requirements: R6, R8
  - description: the key page of another key in the group has `accountLabel`, `byAccount` labels and `lifetime` but no `accountId`, `clientIp`, `conversationId`, `useragent` or `errorMessage`; a key of another group answers 404
    requirements: R7, R8
+ - description: an account of the group with a reduced value is marked in the list and counted in the summary by the full value of an account outside the group, which is neither named nor counted; both are empty after a full answer
+   requirements: R18
  - description: a 730-day period opens the summary and a key page, a 731-day period is refused by both with the same error, and summary days carry no series
    requirements: R5
 
@@ -315,7 +326,8 @@ Requirements:
 After key sign-in the dashboard SHALL show the group dashboard when the session role is `group_admin`, and the owner key page otherwise. The group dashboard SHALL NOT mount the administrator navigation or issue requests outside `/api/key-reports/`. It SHALL contain the following parts.
 - a group header with the group's current name from the polled summary and the sign-out action;
 - the Keys view: period picker, KPIs, the group remaining, the keys table with create and per-key actions for editable keys, and the created-key dialog that shows the secret once;
-- the Accounts view;
+- the Accounts view, which marks accounts that get a substitute with the models and dates (R18);
+- in the Keys view, a notice above the period figures with the models of `group.substitutedModels` and the numbers of accounts, shown only when there are any;
 - the key page in `group` mode.
 
 A 401 SHALL end the session. A 403 `group_admin_required` SHALL re-read the session and fall back to the owner page.
@@ -343,6 +355,8 @@ Tests:
  - description: both editors keep Save for a stored own rule above a lowered group rule and block a raised one
    requirements: R17
  - description: the group header shows the summary's current group name after a rename
+   requirements: R15
+ - description: the notice and the account marks show the models, and neither appears without substitutes or with a server that does not send the fields
    requirements: R15
 web/src/__integration__/go-runtime.test.ts
  - description: the administrator marks a key; the key signs in as group admin, reads the summary, the accounts and another key's redacted page, creates a key, gets 400 for an own limit above the group and deletes the key
@@ -377,6 +391,10 @@ web/src/__integration__/go-runtime.test.ts
 7. [x] Contract test in `go-runtime.test.ts` (R1, R3, R5–R7, R9, R13).
 8. [x] Gates (`make check`, `make web-check`, `make web-deps build`, `make test-web-contract`) and browser check of the group dashboard on a local binary with temporary data.
 9. [x] Release notes `go-v1.21.0`, archive the OpenSpec change and sync the delta, update this spec's checklist, merge and publish.
+10. [ ] Substituted models for group administrators (R18, OpenSpec change `show-substituted-models-to-group-admins`).
+   - `domain.ModelChecks.InGroup`; `ModelChecks` in `GroupAdminStore`; the two fields.
+   - The notice in the Keys view, the marks in the Accounts view, texts in three languages.
+   - Domain, route, dashboard and contract tests; gates; release notes `go-v1.27.0`; archive the change.
 
 ## Open questions
 
@@ -405,3 +423,6 @@ None blocking.
   - a browser check on a local binary with synthetic data confirmed the dashboard: summary, key page with masked and "Other account" labels and a $10/day own limit, and the accounts view;
   - a review workflow (four reviewers, a skeptic per dimension, one fixer) confirmed 10 of 15 findings, and all 10 are fixed with regression tests;
   - the Accounts-tab highlight seen once in the browser check did not reproduce in review.
+- 2026-12-26: the owner asked for the sign of silent routing on the group administrator's report page. It is shown twice: as a notice in the report, which opens first, and at the account, where the administrator of the pool sees it too. Mapping was skipped: both routes, the verdict and the mark exist, and this change joins them.
+- 2026-12-26: the notice counts accounts without a fresh answer separately. Otherwise «1 weaker, 1 full» in a group of three would read as a complete picture.
+- 2026-12-26: requests are not marked. `account_model_checks` keeps the latest value per account and model, so a mark on an old request would be a guess.

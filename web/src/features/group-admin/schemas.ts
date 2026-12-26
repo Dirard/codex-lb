@@ -1,5 +1,6 @@
 import { z } from "zod";
 
+import { SubstitutedModelSchema } from "@/features/accounts/schemas";
 import {
   LimitOverridesSchema,
   LimitRuleCreateSchema,
@@ -53,6 +54,14 @@ const GroupAdminDaySchema = z.object({
   total: UsageMeasuresSchema,
 });
 
+/** The group's ChatGPT accounts by the model they currently get for one name (R18). */
+const GroupSubstitutedModelSchema = z.object({
+  model: z.string(),
+  substituted: z.number().int().nonnegative(),
+  genuine: z.number().int().nonnegative(),
+  unknown: z.number().int().nonnegative(),
+});
+
 /** GET /api/key-reports/group: the group's period, keys and remaining pool in one snapshot (R5). */
 export const GroupAdminSummarySchema = z.object({
   generatedAt: z.string(),
@@ -62,6 +71,8 @@ export const GroupAdminSummarySchema = z.object({
     /** Each key's limits; a key's own limits may only be lower (R13). */
     limits: LimitOverridesSchema,
     accountCount: z.number().int().nonnegative(),
+    /** Models that accounts of the group get a weaker one for. */
+    substitutedModels: list(GroupSubstitutedModelSchema),
   }),
   period: KeyReportPeriodSchema,
   summary: UsageMeasuresSchema,
@@ -86,6 +97,7 @@ export const GroupAdminAccountSchema = z.object({
   status: z.string(),
   primary: QuotaWindowSchema.nullish().transform((value) => value ?? null),
   secondary: QuotaWindowSchema.nullish().transform((value) => value ?? null),
+  substitutedModels: list(SubstitutedModelSchema),
 });
 
 export const GroupAdminAccountsSchema = z.object({
@@ -127,6 +139,7 @@ export const GroupKeyUpdateResponseSchema = z.object({ id: z.string() }).loose()
 export type GroupAdminKeyRow = z.infer<typeof GroupAdminKeyRowSchema>;
 export type GroupAdminKey = z.infer<typeof GroupAdminKeySchema>;
 export type GroupAdminSummary = z.infer<typeof GroupAdminSummarySchema>;
+export type GroupSubstitutedModel = z.infer<typeof GroupSubstitutedModelSchema>;
 export type GroupAdminAccount = z.infer<typeof GroupAdminAccountSchema>;
 export type GroupAdminAccounts = z.infer<typeof GroupAdminAccountsSchema>;
 export type GroupKeyCreateRequest = z.infer<typeof GroupKeyCreateRequestSchema>;

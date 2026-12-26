@@ -13,6 +13,7 @@ import (
 // GroupAdminStore is the storage the group-administrator use cases need
 // (specs/group-admin-keys.md use cases 2 and 3).
 type GroupAdminStore interface {
+	ModelChecks
 	GetAPIKey(context.Context, string) (domain.APIKey, error)
 	GetStoredAPIKey(context.Context, string) (domain.APIKey, error)
 	// All writes recheck the authenticated administrator in their transaction.
@@ -119,6 +120,10 @@ func (s *GroupAdminService) Summary(ctx context.Context, admin domain.APIKey, p 
 	if err != nil {
 		return domain.GroupAdminSummary{}, err
 	}
+	checks, err := s.store.ModelChecks(ctx, "")
+	if err != nil {
+		return domain.GroupAdminSummary{}, err
+	}
 	summary := domain.GroupAdminSummary{GeneratedAt: now, Period: report.Period, Summary: report.Summary, Previous: report.Previous,
 		Daily: make([]domain.GroupAdminDay, 0, len(report.Daily)), Keys: []domain.GroupAdminKey{},
 		Pool: keyPagePool(&groupID, entities, history, now), Models: []string{}}
@@ -126,8 +131,12 @@ func (s *GroupAdminService) Summary(ctx context.Context, admin domain.APIKey, p 
 	for _, day := range report.Daily {
 		summary.Daily = append(summary.Daily, domain.GroupAdminDay{Date: day.Date, Total: day.Total})
 	}
+	members := []domain.Account{}
+	for _, entry := range membersOfGroup(entities, groupID) {
+		members = append(members, entry.Account)
+	}
 	summary.Group = domain.GroupAdminGroup{ID: group.ID, Name: group.Name, Limits: nonNilRules(group.Limits),
-		AccountCount: len(membersOfGroup(entities, groupID))}
+		AccountCount: len(members), SubstitutedModels: checks.InGroup(members, now)}
 	measured := make(map[string]domain.KeyReportRow, len(report.Keys))
 	for _, row := range report.Keys {
 		measured[row.ID] = row
@@ -174,8 +183,8 @@ func membersOfGroup(entities domain.OverviewEntities, groupID string) []domain.O
 }
 
 // Accounts is GET /api/key-reports/group/accounts (R6): each account of the
-// group with a masked label, its plan, effective status and quota windows,
-// without any identifier.
+// group with a masked label, its plan, effective status, quota windows and the
+// models it gets a substitute for (R18), without any identifier.
 func (s *GroupAdminService) Accounts(ctx context.Context, admin domain.APIKey) ([]domain.GroupAdminAccount, error) {
 	groupID, err := s.Group(admin)
 	if err != nil {
@@ -186,16 +195,24 @@ func (s *GroupAdminService) Accounts(ctx context.Context, admin domain.APIKey) (
 	if err != nil {
 		return nil, err
 	}
+	checks, err := s.store.ModelChecks(ctx, "")
+	if err != nil {
+		return nil, err
+	}
 	accounts := []domain.GroupAdminAccount{}
 	for _, entry := range membersOfGroup(entities, groupID) {
 		account := entry.Account
 		row := domain.GroupAdminAccount{Label: domain.MaskedAccountLabel(account), Kind: "chatgpt", PlanType: account.PlanType,
-			Status: string(EffectiveAccountQuotaStatus(account, entry.Quotas, entry.Credits, entry.RefusalAt, now))}
+			Status:            string(EffectiveAccountQuotaStatus(account, entry.Quotas, entry.Credits, entry.RefusalAt, now)),
+			SubstitutedModels: []domain.GroupAdminSubstitutedModel{}}
 		if account.Kind == domain.AccountExternal {
 			row.Kind, row.PlanType = "source", ""
 		}
 		primary, long := selectionQuotaWindows(account, entry.Quotas)
 		row.Primary, row.Secondary = groupAdminWindow(primary, now), groupAdminWindow(long, now)
+		for _, check := range checks.Substituted(account.ID, account.Generation, now) {
+			row.SubstitutedModels = append(row.SubstitutedModels, domain.GroupAdminSubstitutedModel{Model: check.Model, Since: check.ChangedAt, CheckedAt: check.SentAt})
+		}
 		accounts = append(accounts, row)
 	}
 	slices.SortStableFunc(accounts, func(a, b domain.GroupAdminAccount) int { return strings.Compare(a.Label, b.Label) })

@@ -251,7 +251,9 @@ describe.skipIf(!binary)("Go runtime dashboard contracts", () => {
     const summaryResponse = await call("/api/key-reports/group?timezone=UTC");
     expect(summaryResponse.status).toBe(200);
     expect(summaryResponse.headers.get("cache-control")).toBe("no-store");
-    const summary = GroupAdminSummarySchema.parse(await summaryResponse.json());
+    const summaryBody = await summaryResponse.json();
+    expect(summaryBody.group.substitutedModels).toEqual([]);
+    const summary = GroupAdminSummarySchema.parse(summaryBody);
     expect(summary.group).toMatchObject({ id: team.id, accountCount: 0 });
     expect(summary.keys.find((key) => key.id === lead.id)).toMatchObject({ isCurrent: true, groupAdmin: true, editable: false });
     expect(summary.keys.find((key) => key.id === member.id)).toMatchObject({ isCurrent: false, editable: true });

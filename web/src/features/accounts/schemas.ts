@@ -84,7 +84,7 @@ export const AccountSubscriptionSchema = z.object({
 
 export type AccountSubscription = z.infer<typeof AccountSubscriptionSchema>;
 
-const SubstitutedModelSchema = z.object({
+export const SubstitutedModelSchema = z.object({
   model: z.string(),
   since: z.iso.datetime({ offset: true }),
   checkedAt: z.iso.datetime({ offset: true }),
