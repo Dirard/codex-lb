@@ -3,21 +3,26 @@ import { useTranslation } from "react-i18next";
 
 import type { SubstitutedModel } from "@/features/accounts/schemas";
 import { useDateDisplayFormatStore } from "@/hooks/use-date-format";
+import { cn } from "@/lib/utils";
 import { formatDateTimeInline } from "@/utils/formatters";
 
 type SubstitutedModelsProps = {
   models: SubstitutedModel[];
 };
 
-/** The models of one table row that ChatGPT answers with a weaker one. */
-export function SubstitutedModelsMark({ models }: SubstitutedModelsProps) {
+/**
+ * The models of one table row that ChatGPT answers with a weaker one, with
+ * the dates where no detail sheet shows them.
+ */
+export function SubstitutedModelsMark({ models, dates = false }: SubstitutedModelsProps & { dates?: boolean }) {
   const { t } = useTranslation();
+  const dateDisplayFormat = useDateDisplayFormatStore((s) => s.dateDisplayFormat);
   if (models.length === 0) {
     return null;
   }
   return (
     <p
-      className="mt-0.5 flex items-start gap-1 text-[11px] text-amber-700 dark:text-amber-300"
+      className={cn("mt-0.5 flex items-start gap-1 text-[11px] text-amber-700 dark:text-amber-300", dates && "min-w-52")}
       title={t("accounts.substitutedModels.hint")}
       data-testid="substituted-models-mark"
     >
@@ -25,7 +30,17 @@ export function SubstitutedModelsMark({ models }: SubstitutedModelsProps) {
       <span>
         {t("accounts.substitutedModels.mark")}
         {models.map((entry) => (
-          <span key={entry.model} className="block whitespace-nowrap">{entry.model}</span>
+          <span key={entry.model} className="block">
+            <span className="whitespace-nowrap">{entry.model}</span>
+            {dates ? (
+              <span className="block text-muted-foreground">
+                {t("accounts.substitutedModels.dates", {
+                  since: formatDateTimeInline(entry.since, dateDisplayFormat),
+                  checked: formatDateTimeInline(entry.checkedAt, dateDisplayFormat),
+                })}
+              </span>
+            ) : null}
+          </span>
         ))}
       </span>
     </p>

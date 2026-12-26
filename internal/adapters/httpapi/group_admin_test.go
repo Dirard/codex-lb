@@ -227,6 +227,61 @@ func TestGroupAdminReadsItsGroupRedacted(t *testing.T) {
 	}
 }
 
+// The report and the accounts list tell a group administrator which models its
+// accounts get a weaker one for. An account outside the group proves the full
+// value but is neither counted nor named (R18).
+func TestGroupAdminSeesSubstitutedModelsOfItsAccounts(t *testing.T) {
+	f := newGroupAdminFixture(t)
+	f.markGroupAdmin(t, "a")
+	cookie := ownerLogin(t, f.handler, "synthetic-a")
+	start := time.Now().UTC().Add(-time.Hour).Truncate(time.Second)
+	observe := func(account, model string, topP float64, after time.Duration) {
+		t.Helper()
+		if err := f.store.RecordModelObservation(t.Context(), domain.ModelObservation{AccountID: account, Model: model, TopP: topP, SentAt: start.Add(after)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check := func(step, wantGroup, wantAccount string) {
+		t.Helper()
+		var summary struct {
+			Group struct {
+				SubstitutedModels json.RawMessage `json:"substitutedModels"`
+			} `json:"group"`
+		}
+		var list struct {
+			Accounts []struct {
+				Label             string          `json:"label"`
+				SubstitutedModels json.RawMessage `json:"substitutedModels"`
+			} `json:"accounts"`
+		}
+		report := f.call("GET", "/api/key-reports/group?timezone=UTC", "", cookie)
+		accounts := f.call("GET", "/api/key-reports/group/accounts", "", cookie)
+		if report.Code != 200 || accounts.Code != 200 || json.Unmarshal(report.Body.Bytes(), &summary) != nil || json.Unmarshal(accounts.Body.Bytes(), &list) != nil || len(list.Accounts) != 1 {
+			t.Fatalf("%s: %d %s, %d %s", step, report.Code, report.Body.String(), accounts.Code, accounts.Body.String())
+		}
+		if got := string(summary.Group.SubstitutedModels); got != wantGroup {
+			t.Errorf("%s: report %s, want %s", step, got, wantGroup)
+		}
+		if got := string(list.Accounts[0].SubstitutedModels); got != wantAccount || list.Accounts[0].Label != "sh…@example.invalid" {
+			t.Errorf("%s: account %s %s, want %s", step, list.Accounts[0].Label, got, wantAccount)
+		}
+		if strings.Contains(accounts.Body.String(), "acct-") || strings.Contains(report.Body.String(), "acct-") {
+			t.Errorf("%s: an account id is exposed", step)
+		}
+	}
+	observe("acct-shared", "gpt-6.3-astra", 0.98, 0)
+	check("no full value anywhere", `[]`, `[]`)
+	observe("acct-secret", "gpt-6.3-astra", 1, 0)
+	observe("acct-shared", "gpt-6.3-astra", 0.98, 30*time.Minute)
+	if got := f.call("PUT", "/api/settings", `{"avoidSubstitutedModels":false}`, f.admin); got.Code != 200 {
+		t.Fatalf("settings %d %s", got.Code, got.Body.String())
+	}
+	check("substituted", `[{"model":"gpt-6.3-astra","substituted":1,"genuine":0,"unknown":0}]`,
+		fmt.Sprintf(`[{"model":"gpt-6.3-astra","since":%q,"checkedAt":%q}]`, start.Format(time.RFC3339), start.Add(30*time.Minute).Format(time.RFC3339)))
+	observe("acct-shared", "gpt-6.3-astra", 1, 40*time.Minute)
+	check("genuine again", `[]`, `[]`)
+}
+
 // A group administrator creates, changes, rotates and deletes only plain
 // keys of its group, within the group's limits and with whitelisted fields
 // (R9-R13).

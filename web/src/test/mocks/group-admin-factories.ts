@@ -81,7 +81,7 @@ export function createGroupAdminSummary(
   );
   const summary: GroupAdminSummaryJson = {
     generatedAt: iso(0),
-    group: { id: "grp_a", name: "Team A", limits: [GROUP_WEEKLY_COST], accountCount: 2 },
+    group: { id: "grp_a", name: "Team A", limits: [GROUP_WEEKLY_COST], accountCount: 2, substitutedModels: [] },
     period: {
       start: range.from,
       end: range.to,
@@ -109,7 +109,9 @@ export function createGroupAdminSummary(
 }
 
 /** GET /api/key-reports/group/accounts: labels only, no ids or e-mails. */
-export function createGroupAdminAccounts(): GroupAdminAccountsJson {
+export function createGroupAdminAccounts(
+  substitutedModels: NonNullable<GroupAdminAccountsJson["accounts"]>[number]["substitutedModels"] = [],
+): GroupAdminAccountsJson {
   const accounts: GroupAdminAccountsJson = {
     accounts: [
       {
@@ -119,6 +121,7 @@ export function createGroupAdminAccounts(): GroupAdminAccountsJson {
         status: "active",
         primary: { usedPercent: 35, resetAt: iso(120) },
         secondary: { usedPercent: 62, resetAt: iso(3 * 24 * 60) },
+        substitutedModels,
       },
       {
         label: "Partner source",

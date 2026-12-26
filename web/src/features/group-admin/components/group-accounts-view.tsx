@@ -4,6 +4,7 @@ import { AlertMessage } from "@/components/alert-message";
 import { StatusBadge } from "@/components/status-badge";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
+import { SubstitutedModelsMark } from "@/features/accounts/components/substituted-models";
 import { LimitUsageBar } from "@/features/api-keys/components/api-key-limit-usage";
 import { useGroupAccounts } from "@/features/group-admin/hooks/use-group-admin";
 import type { GroupAdminAccount } from "@/features/group-admin/schemas";
@@ -34,8 +35,9 @@ function QuotaCell({ window, label }: { window: GroupAdminAccount["primary"]; la
 
 /**
  * The group's accounts (R6): label, kind, plan, status and the used share
- * of the 5-hour and weekly windows with their resets. Accounts carry labels
- * only, so the list is keyed by position.
+ * of the 5-hour and weekly windows with their resets, marked with the models
+ * the account gets a weaker one for (R18). Accounts carry labels only, so the
+ * list is keyed by position.
  */
 export function GroupAccountsView() {
   const { t } = useTranslation();
@@ -78,6 +80,7 @@ export function GroupAccountsView() {
                 <tr key={index} className="border-b last:border-0" data-testid="group-account-row">
                   <td className="max-w-64 px-3 py-2 text-xs">
                     <AccountLabel accountId={null} label={account.label} directory={undefined} />
+                    <SubstitutedModelsMark models={account.substitutedModels} dates />
                   </td>
                   <td className="px-3 py-2 text-xs">
                     {t(`groupAdmin.accounts.kinds.${account.kind}`, { defaultValue: account.kind })}

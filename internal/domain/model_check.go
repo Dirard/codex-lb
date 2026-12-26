@@ -74,6 +74,36 @@ func (checks ModelChecks) Substituted(accountID string, generation int64, now ti
 	return found
 }
 
+// InGroup counts, for every model that one of the group's ChatGPT accounts gets
+// a substitute for, how many of these accounts get which model, in model order
+// (specs/group-admin-keys.md R18). The verdicts compare with the accounts
+// outside the group too, but only the given ones are counted.
+func (checks ModelChecks) InGroup(accounts []Account, now time.Time) []GroupSubstitutedModel {
+	members := slices.DeleteFunc(slices.Clone(accounts), func(account Account) bool { return account.Kind == AccountExternal })
+	found := []GroupSubstitutedModel{}
+	for _, account := range members {
+		for _, check := range checks.Substituted(account.ID, account.Generation, now) {
+			if !slices.ContainsFunc(found, func(known GroupSubstitutedModel) bool { return known.Model == check.Model }) {
+				found = append(found, GroupSubstitutedModel{Model: check.Model})
+			}
+		}
+	}
+	for i := range found {
+		for _, account := range members {
+			switch checks.Identity(account.ID, account.Generation, found[i].Model, now) {
+			case ModelSubstituted:
+				found[i].Substituted++
+			case ModelGenuine:
+				found[i].Genuine++
+			default:
+				found[i].Unknown++
+			}
+		}
+	}
+	slices.SortFunc(found, func(a, b GroupSubstitutedModel) int { return strings.Compare(a.Model, b.Model) })
+	return found
+}
+
 func (checks ModelChecks) identity(check ModelCheck, generation int64, now time.Time) ModelIdentity {
 	switch {
 	case check.Generation != generation || now.Sub(check.SentAt) > ModelCheckFreshness:
