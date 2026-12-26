@@ -391,7 +391,7 @@ web/src/__integration__/go-runtime.test.ts
 7. [x] Contract test in `go-runtime.test.ts` (R1, R3, R5–R7, R9, R13).
 8. [x] Gates (`make check`, `make web-check`, `make web-deps build`, `make test-web-contract`) and browser check of the group dashboard on a local binary with temporary data.
 9. [x] Release notes `go-v1.21.0`, archive the OpenSpec change and sync the delta, update this spec's checklist, merge and publish.
-10. [ ] Substituted models for group administrators (R18, OpenSpec change `show-substituted-models-to-group-admins`).
+10. [x] Substituted models for group administrators (R18, OpenSpec change `show-substituted-models-to-group-admins`).
    - `domain.ModelChecks.InGroup`; `ModelChecks` in `GroupAdminStore`; the two fields.
    - The notice in the Keys view, the marks in the Accounts view, texts in three languages.
    - Domain, route, dashboard and contract tests; gates; release notes `go-v1.27.0`; archive the change.
@@ -424,5 +424,7 @@ None blocking.
   - a review workflow (four reviewers, a skeptic per dimension, one fixer) confirmed 10 of 15 findings, and all 10 are fixed with regression tests;
   - the Accounts-tab highlight seen once in the browser check did not reproduce in review.
 - 2026-12-26: the owner asked for the sign of silent routing on the group administrator's report page. It is shown twice: as a notice in the report, which opens first, and at the account, where the administrator of the pool sees it too. Mapping was skipped: both routes, the verdict and the mark exist, and this change joins them.
-- 2026-12-26: the notice counts accounts without a fresh answer separately. Otherwise «1 weaker, 1 full» in a group of three would read as a complete picture.
+- 2026-12-26: the notice counts accounts without a verdict separately. Otherwise «1 weaker, 1 full» in a group of three would read as a complete picture.
 - 2026-12-26: requests are not marked. `account_model_checks` keeps the latest value per account and model, so a mark on an old request would be a guess.
+- 2026-12-26 (review): accounts without a verdict are «not known», not «no recent answer». Answers in chats with audio or with an own `top_p` are left out of the evidence, so such an account may have answered a minute ago.
+- 2026-12-26 verification: all gates passed locally; a browser check on a local binary with made-up accounts showed the notice and the marks in light and dark and on a phone. A review workflow (three reviewers, a skeptic per dimension) confirmed that one wording defect.

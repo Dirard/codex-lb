@@ -3,6 +3,7 @@ import { useTranslation } from "react-i18next";
 
 import type { SubstitutedModel } from "@/features/accounts/schemas";
 import { useDateDisplayFormatStore } from "@/hooks/use-date-format";
+import { cn } from "@/lib/utils";
 import { formatDateTimeInline } from "@/utils/formatters";
 
 type SubstitutedModelsProps = {
@@ -21,7 +22,7 @@ export function SubstitutedModelsMark({ models, dates = false }: SubstitutedMode
   }
   return (
     <p
-      className="mt-0.5 flex items-start gap-1 text-[11px] text-amber-700 dark:text-amber-300"
+      className={cn("mt-0.5 flex items-start gap-1 text-[11px] text-amber-700 dark:text-amber-300", dates && "min-w-52")}
       title={t("accounts.substitutedModels.hint")}
       data-testid="substituted-models-mark"
     >

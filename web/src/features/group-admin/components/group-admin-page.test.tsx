@@ -256,7 +256,7 @@ describe("group dashboard", () => {
     const models = within(notice).getAllByRole("listitem").map((item) => item.textContent);
     expect(models).toEqual([
       "gpt-6.2-solAccounts with the weaker model: 1, with the full model: 0",
-      "gpt-6.3-astraAccounts with the weaker model: 2, with the full model: 1 · no recent answer: 3",
+      "gpt-6.3-astraAccounts with the weaker model: 2, with the full model: 1 · not known: 3",
     ]);
 
     await user.click(screen.getByRole("tab", { name: "Accounts" }));

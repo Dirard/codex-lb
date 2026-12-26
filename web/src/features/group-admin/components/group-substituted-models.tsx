@@ -7,7 +7,8 @@ import { CurrentBadge } from "@/features/key-page/components/section-card";
 /**
  * The notice of the group's report (R18): the models that accounts of the
  * group currently get a weaker one for, and on how many of them. Accounts
- * without a recent answer are named, so that the numbers add up.
+ * about which nothing current is known are counted too, so that the numbers
+ * add up; they may have answered, but only in ways that prove nothing.
  */
 export function GroupSubstitutedModels({ models }: { models: GroupSubstitutedModel[] }) {
   const { t } = useTranslation();
