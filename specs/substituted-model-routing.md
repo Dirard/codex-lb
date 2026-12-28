@@ -4,7 +4,7 @@
 
 ## Title and scope
 
-ChatGPT answers `gpt-6.3-astra` with a weaker model on some accounts and still names it `gpt-6.3-astra`. codex-lb recognizes such an account by the `top_p` of its ordinary answers, shows it in the dashboard, and sends Astra requests, new and existing chats alike, to accounts that get the real model while there are any. An account that therefore gets no Astra traffic is asked with one tiny text request every three hours, so that it returns once OpenAI restores the model.
+ChatGPT answers `gpt-6.3-astra` with a weaker model on some accounts and still names it `gpt-6.3-astra`. codex-lb recognizes such an account by the `top_p` of its ordinary answers, shows it in the dashboard, and sends Astra requests, new and existing chats alike, to accounts that get the real model while there are any. An account that therefore gets no Astra traffic is asked with one tiny text request every three hours, so that it returns once OpenAI restores the model. A paused account is asked the same way about every model that can be judged, so that its operator sees when the real models are back.
 
 ## Planning anchor
 
@@ -23,6 +23,7 @@ ChatGPT answers `gpt-6.3-astra` with a weaker model on some accounts and still n
 - Changed assumption: «A conversation leaves a usable account only after a refusal». An Astra chat now also leaves an account that gets a weaker model, once, before anything is sent.
 - Non-local: upstream result, finalization, SQLite schema, account selection, replay, a background job, settings, accounts API, dashboard, the AGENTS.md failover invariant, OpenSpec and release notes.
 - OpenSpec change `avoid-substituted-models`: ADDED «An account that gets a substituted model is recognized and avoided»; MODIFIED «Preserve active owner continuity and distinguish quota errors» and «The account list is read in a fixed number of statements».
+- OpenSpec change `check-models-on-paused-accounts` (2026-12-28): MODIFIED «An account that gets a substituted model is recognized and avoided» for paused accounts.
 - Impacted specs in `specs/`:
   - `specs/audio-capable-routing.md`: audio refusals are handled as before. Action: `reuse`.
   - `specs/chat-account-continuity.md`: the rules for a replay on another account are reused as they are. Action: `reuse`.
@@ -135,17 +136,38 @@ internal/adapters/httpapi/model_check_test.go
 
 ### 4. Ask accounts that get no Astra traffic
 
-| every 10 minutes: substituted accounts --keep active ones whose last answer is older than 3 hours--> due accounts --send one short text request each--> new observation |
+```text
+| every 10 minutes: accounts with quota left
+[
+  active --keep the `-astra` models it gets a substitute for--> models to check,
+  paused --keep the models whose answers can be judged--> models to check
+]
+  --keep those without an answer for 3 hours--> due models --send one short text request each--> new observation |
+```
 
 Requirements:
 
   R7:
-While the option is on, the runtime SHALL send an active ChatGPT account with quota left one short text request with effort `low` for each `-astra` model that it got a substitute for and that it has not answered for 3 hours. The requests SHALL be sent one after another and accounted like warm-ups. After a failed request the same account and model SHALL be left alone for 30 minutes. An account with traffic, with the genuine model or without a verdict SHALL NOT be asked.
+While the option is on, the runtime SHALL send an active ChatGPT account with quota left one short text request with effort `low` for each `-astra` model that it got a substitute for and that it has not answered for 3 hours. The requests SHALL be sent one after another and accounted like warm-ups. After a failed request the same account and model SHALL be left alone for 30 minutes. An active account with traffic, with the genuine model or without a verdict SHALL NOT be asked.
+
+  R9:
+While the option is on, a paused ChatGPT account whose last known usage leaves quota or purchased credits SHALL be asked with the same request about every model that its current generation has answered and that some account, itself included, answered with a full value within the last 30 days. The name of the model, the account's own latest value and the age of that value SHALL NOT matter. A model SHALL be asked about when it has not been answered for 3 hours, and at most once in 3 hours whatever the outcome, except that a restart or update forgets the attempts that got no answer. The account SHALL stay paused and get no other request.
+
+Files And Functions:
+ - existing: internal/application/model_rechecks.go#ModelRecheckService.recheck - the job
+ - existing: internal/domain/model_check.go#ModelChecks.Comparable - the models of an account whose answers can be judged
 
 Tests:
 internal/application/model_check_test.go
- - description: only due, active and substituted accounts with quota left are asked; a failure is not repeated at once; nothing is sent with the option off
+ - description: of the active accounts only due and substituted ones with quota left are asked; a failure is not repeated at once; nothing is sent with the option off
    requirements: R7
+ - description: a paused account is asked about Astra and Sol, after a good, a bad and a very old answer; a model nobody answers in full, a former generation, a recent answer and a used up week keep it silent; a failure is repeated only after 3 hours; purchased credits keep a used up account askable
+   requirements: R9
+ - description: slow answers do not shorten the time between two requests to an account and model
+   requirements: R7, R9
+internal/adapters/httpapi/model_check_test.go
+ - description: with the real store and provider adapter a paused account gets one request per model, stays paused, and its mark follows the answer
+   requirements: R9
 
 ### 5. Show it in the dashboard
 
@@ -172,6 +194,8 @@ web/src/features/accounts/components/accounts-page.test.tsx, substituted-models.
 4. [x] Recheck job and the option (R7).
 5. [x] Accounts API and dashboard (R8).
 6. [x] Review, gates, release notes `go-v1.26.0`, archive the OpenSpec change, merge and publish. The owner updates the server.
+7. [x] OpenSpec change `check-models-on-paused-accounts`; ask paused accounts (R9) and say so at the switch.
+8. [x] Review, gates, release notes `go-v1.28.0`, archive the OpenSpec change, merge and publish. The owner updates the server.
 
 ## Open questions
 
@@ -191,3 +215,8 @@ web/src/features/accounts/components/accounts-page.test.tsx, substituted-models.
 - 2026-12-24, review: a failed moved turn is not repeated on the owner within the same request, because it may have run. The account is left alone for five minutes instead, and the client's retry goes to the owner.
 - 2026-12-24, review: accounts whose subscription quota is used up but that have purchased credits stay eligible, as for every other request.
 - 2026-12-24, second review: the memory of failed moves and of accounts that chats left belongs to one process, like the memory of audio refusals. An update forgets it, which costs at most one more move per chat.
+- 2026-12-28: paused accounts are asked too (owner: «сделай чтобы проба бралась даже с аккаунта который на паузе»). The owner rests an account to get the real models back and must see whether it helped.
+- 2026-12-28: a paused account is asked about Sol as well and also after a good answer. An active account shows both by its traffic; a paused one has none, and the value can return for a single chat only.
+- 2026-12-28: a failure on a paused account waits 3 hours instead of 30 minutes. Its usage is not polled, so a refusal does not change its status and would otherwise be repeated all day. One process remembers the attempt; a restart forgets it, which costs one more request per model.
+- 2026-12-28: no separate switch. The option already governs every such request, and only accounts whose models can be judged are asked.
+- 2026-12-28: "Force probe" stays disabled for paused accounts. It asks a Luna model and says nothing about Astra.

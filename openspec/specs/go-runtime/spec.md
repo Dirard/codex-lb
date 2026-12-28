@@ -3745,9 +3745,11 @@ The setting `avoidSubstitutedModels` SHALL be on by default. While it is on, the
 - A moved turn that the other account refuses SHALL be able to return to the account that holds the chat with that account's admission rights, recovery reserve included.
 - When a moved turn fails without a refusal of quota or audio, the chat SHALL stay on its account for five minutes, so that the client's retry is answered there, and no other chat SHALL be moved to the account that failed.
 - No chat SHALL be moved to an account that a chat left because of a substitute within the last three hours, so that values that change back and forth do not move chats each time.
-- An active account that got a substitute, has subscription quota or purchased credits left, and has not answered the model for three hours SHALL get one short text request, accounted like a warm-up. A failed one SHALL NOT be repeated for 30 minutes. Other accounts SHALL NOT be asked.
+- An active account that got a substitute, has subscription quota or purchased credits left, and has not answered the model for three hours SHALL get one short text request, accounted like a warm-up. A failed one SHALL NOT be repeated for 30 minutes. Other active accounts SHALL NOT be asked.
 
-Models with other names SHALL only be reported.
+Models with other names SHALL only be reported, except that paused accounts are asked about them as follows.
+
+While the setting is on, a paused account SHALL be asked with the same short text request about every model, Astra or not, that its current generation has answered and that some account, itself included, answered with a full value within the last 30 days, whatever its own latest value is and however old it is. It SHALL be asked about a model when it has not answered it for three hours, and at most once in three hours whatever the outcome, except that a restart or update forgets the attempts that got no answer. It SHALL NOT be asked while its last known usage leaves neither subscription quota nor purchased credits. The request SHALL NOT end the pause or give the account other work.
 
 The dashboard SHALL mark an account that gets a substitute in the accounts table with the names of the models, whatever the setting is. The detail sheet SHALL show since when and when each was last seen. The routing settings SHALL offer the setting as a switch.
 
@@ -3786,6 +3788,13 @@ The dashboard SHALL mark an account that gets a substitute in the accounts table
 - **GIVEN** an affected account that gets no Astra requests any more
 - **WHEN** the request after three hours is answered with a full value
 - **THEN** the mark disappears and the account gets new Astra chats again
+
+#### Scenario: The operator pauses an affected account
+- **GIVEN** a paused account whose last answers of `gpt-6.3-astra` and `gpt-6.2-sol` had a reduced value
+- **WHEN** it has not answered them for three hours
+- **THEN** it gets one short request for each of them, stays paused and gets no other request
+- **AND** a full value removes the mark, a reduced one keeps it with the time of the new check
+- **AND** both models are asked about again three hours later, whatever the answers were
 
 #### Scenario: Upgrade from schema 58
 - **WHEN** a runtime with schema 59 opens a database of schema 58

@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"codex-lb/internal/application"
 	"codex-lb/internal/domain"
 	"codex-lb/internal/domain/pricing"
 )
@@ -546,4 +547,65 @@ func TestAstraChatThatCannotMoveStays(t *testing.T) {
 		}
 		f.wantCalls(t, "wire-account", "wire-account")
 	})
+}
+
+// A paused account shows which models it gets although it has no traffic, and
+// stays paused (R9).
+func TestPausedAccountIsAskedAboutItsModels(t *testing.T) {
+	f := newSubstituteFixture(t)
+	models := []string{"gpt-6.2-sol", "gpt-6.3-astra"}
+	answered := time.Now().Add(-25 * time.Hour)
+	for account, topP := range map[string]float64{"wire-account": 0.98, "backup-account": 1} {
+		for _, model := range models {
+			if err := f.store.RecordModelObservation(t.Context(), domain.ModelObservation{AccountID: account, Model: model, TopP: topP, SentAt: answered}); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	f.change(t, "wire-account", func(a *domain.Account) { a.Status = domain.AccountPaused })
+	warmups := application.NewWarmupService(f.store, f.adapter, f.store, f.proxy, nil, time.Now)
+	warmups.ResolvePrice = f.proxy.ResolvePrice
+	warmups.ConfigureAccountAdmission(f.proxy)
+	warmups.Observe = f.store.RecordModelObservation
+	// check runs the job once, as after a restart, when later has passed.
+	check := func(later time.Duration, requests int, want domain.ModelIdentity) {
+		t.Helper()
+		before := len(f.calls())
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		defer cancel()
+		application.NewModelRecheckService(f.store, warmups, func() time.Time { return time.Now().Add(later) }).Run(ctx,
+			application.BackgroundSchedule{Report: func(_ string, _ time.Duration, err error) {
+				if err != nil {
+					t.Error(err)
+				}
+				cancel()
+			}})
+		if got := f.calls()[before:]; len(got) != requests || slices.Contains(got, "backup-account") {
+			t.Fatalf("asked %v, want %d requests to the paused account", got, requests)
+		}
+		for _, model := range models {
+			if got := f.identity(t, "wire-account", model); got != want {
+				t.Errorf("%s: identity %d, want %d", model, got, want)
+			}
+		}
+		if account, err := f.store.GetAccount(t.Context(), "wire-account"); err != nil || account.Status != domain.AccountPaused {
+			t.Fatalf("status %s: %v", account.Status, err)
+		}
+	}
+	if got := f.identity(t, "wire-account", models[0]); got != domain.ModelUnknown {
+		t.Fatalf("identity %d after a day without an answer", got)
+	}
+	check(0, 2, domain.ModelSubstituted)
+	for i, model := range models {
+		if body := f.bodies[i]; !strings.Contains(body, `"model":"`+model+`"`) || !strings.Contains(body, `"effort":"low"`) {
+			t.Errorf("request %d: %s", i, body)
+		}
+	}
+	check(0, 0, domain.ModelSubstituted)
+	f.set(func() { f.topP["wire-account"] = 1 })
+	check(3*time.Hour, 2, domain.ModelGenuine)
+	check(3*time.Hour, 2, domain.ModelGenuine)
+	if account := f.turn(t, "one", astra(audioRequest(plainMessage))); account != "backup-account" {
+		t.Fatalf("a chat went to %s", account)
+	}
 }

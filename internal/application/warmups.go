@@ -94,8 +94,8 @@ func warmupEligible(account domain.Account) bool {
 	case domain.AccountReauthRequired, domain.AccountDeactivated:
 		return false
 	}
-	// Paused is allowed only on the explicit admin paths that call this
-	// service; those callers already enforced their own includePaused policy.
+	// Paused is allowed: every caller applies its own policy to paused accounts,
+	// the admin paths and the model rechecks (specs/substituted-model-routing.md R9).
 	return true
 }
 

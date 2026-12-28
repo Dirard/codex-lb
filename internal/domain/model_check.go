@@ -74,6 +74,27 @@ func (checks ModelChecks) Substituted(accountID string, generation int64, now ti
 	return found
 }
 
+// Comparable lists the checks of models on the account whose next answer gives
+// a verdict, whatever the recorded value is and however old, in model order.
+func (checks ModelChecks) Comparable(accountID string, generation int64, now time.Time) []ModelCheck {
+	var found []ModelCheck
+	for _, check := range checks {
+		if check.AccountID == accountID && check.Generation == generation && checks.answeredInFull(check.Model, now) {
+			found = append(found, check)
+		}
+	}
+	slices.SortFunc(found, func(a, b ModelCheck) int { return strings.Compare(a.Model, b.Model) })
+	return found
+}
+
+// answeredInFull reports whether some account answered the model with a full
+// value recently enough to judge the answers of the others.
+func (checks ModelChecks) answeredInFull(model string, now time.Time) bool {
+	return slices.ContainsFunc(checks, func(check ModelCheck) bool {
+		return check.Model == model && check.FullAt != nil && now.Sub(*check.FullAt) <= modelReferenceAge
+	})
+}
+
 // InGroup counts, for every model that one of the group's ChatGPT accounts gets
 // a substitute for, how many of these accounts get which model, in model order
 // (specs/group-admin-keys.md R18). The verdicts compare with the accounts
@@ -110,9 +131,7 @@ func (checks ModelChecks) identity(check ModelCheck, generation int64, now time.
 		return ModelUnknown
 	case fullTopP(check.TopP):
 		return ModelGenuine
-	case slices.ContainsFunc(checks, func(other ModelCheck) bool {
-		return other.Model == check.Model && other.FullAt != nil && now.Sub(*other.FullAt) <= modelReferenceAge
-	}):
+	case checks.answeredInFull(check.Model, now):
 		return ModelSubstituted
 	}
 	return ModelUnknown

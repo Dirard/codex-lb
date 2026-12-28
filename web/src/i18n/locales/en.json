@@ -1521,7 +1521,7 @@
   "settings.routing.preferEarlier.ariaLabel": "Prefer earlier reset accounts",
   "settings.routing.preferEarlier.windowAria": "Reset preference window",
   "settings.routing.avoidSubstituted.label": "Avoid accounts with a weaker Astra",
-  "settings.routing.avoidSubstituted.description": "ChatGPT answers Astra models with a weaker one on some accounts. Send Astra chats to accounts with the full model while one is free; a chat already started moves there once with its history. An avoided account is asked again with one tiny request every three hours.",
+  "settings.routing.avoidSubstituted.description": "ChatGPT answers Astra models with a weaker one on some accounts. Send Astra chats to accounts with the full model while one is free; a chat already started moves there once with its history. An avoided account is asked again with one tiny request every three hours. A paused account is asked too, about Astra and any other model that can be compared, and stays paused.",
   "settings.routing.promptCacheTtl.label": "Prompt-cache affinity TTL",
   "settings.routing.promptCacheTtl.description": "Keep OpenAI-style prompt-cache mappings warm for a bounded number of seconds.",
   "settings.routing.promptCacheTtl.save": "Save TTL",
