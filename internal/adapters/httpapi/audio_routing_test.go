@@ -39,6 +39,7 @@ type audioFixture struct {
 	textQuota         string
 	proxy             *application.Proxy
 	operations        *application.CodexOperations
+	adapter           *provider.Adapter
 	forgets           bool // named responses are unknown upstream
 	bodies            []string
 	hold              chan struct{}
@@ -70,6 +71,7 @@ func newTimedAudioFixture(t *testing.T, timeout time.Duration) *audioFixture {
 	f.proxy = proxy
 	adapter = provider.New(f.store, fixedTokenSource{}, nil, provider.Config{HTTPClient: upstream.Client(), ChatGPTBaseURL: upstream.URL})
 	t.Cleanup(func() { adapter.Close() })
+	f.adapter = adapter
 	ctx := context.Background()
 	account, err := f.store.GetAccount(ctx, "wire-account")
 	if err != nil {

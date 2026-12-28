@@ -48,6 +48,24 @@ func TestModelIdentityComparesAccounts(t *testing.T) {
 	if found := checks.Substituted("real", 2, now); len(found) != 0 {
 		t.Errorf("genuine account reported: %+v", found)
 	}
+	for name, test := range map[string]struct {
+		account    string
+		generation int64
+		want       []string
+	}{
+		"reduced":               {"weak", 2, []string{"gpt-6.2-sol", "gpt-6.3-astra"}},
+		"full":                  {"real", 2, []string{"gpt-6.3-astra"}},
+		"however old the value": {"old", 2, []string{"gpt-6.3-astra"}},
+		"former generation":     {"weak", 3, nil},
+	} {
+		var got []string
+		for _, check := range checks.Comparable(test.account, test.generation, now) {
+			got = append(got, check.Model)
+		}
+		if !slices.Equal(got, test.want) {
+			t.Errorf("%s: comparable models %v, want %v", name, got, test.want)
+		}
+	}
 	if !SteersSubstitutedModel("gpt-6.3-astra") || SteersSubstitutedModel("gpt-6.2-sol") || SteersSubstitutedModel("gpt-6.3-astra-mini") {
 		t.Error("only Astra models are steered")
 	}
